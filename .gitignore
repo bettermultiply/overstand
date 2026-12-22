@@ -1,0 +1,17 @@
+# Binaries
+bin/
+overstand
+standd
+*.exe
+*.test
+*.out
+
+# Local VM images & state
+*.raw
+*.qcow2
+*.img
+vmlinux
+bzImage
+*.sock
+*.log
+.overstand/
