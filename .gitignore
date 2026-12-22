@@ -1,7 +1,7 @@
-# Binaries
-bin/
-overstand
-standd
+# Root binaries & build output
+/bin/
+/overstand
+/standd
 *.exe
 *.test
 *.out
@@ -10,8 +10,8 @@ standd
 *.raw
 *.qcow2
 *.img
-vmlinux
-bzImage
+/vmlinux
+/bzImage
 *.sock
 *.log
 .overstand/

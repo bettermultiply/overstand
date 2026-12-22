@@ -1,0 +1,87 @@
+package main
+
+import (
+	"flag"
+	"log"
+	"net"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/bettermultiply/overstand/internal/guest"
+	"github.com/bettermultiply/overstand/internal/vsock"
+)
+
+func main() {
+	log.SetPrefix("[standd] ")
+	log.SetFlags(log.LstdFlags | log.Lmsgprefix)
+
+	cmdlineRaw, _ := os.ReadFile("/proc/cmdline")
+	cfg := guest.ParseKernelCmdline(string(cmdlineRaw))
+
+	var (
+		portFlag   = flag.Uint("port", uint(cfg.SSHVsockPort), "AF_VSOCK port to listen on")
+		sshdFlag   = flag.String("sshd-addr", cfg.SSHDAddr, "Local sshd TCP address to forward to")
+		tagFlag    = flag.String("workspace-tag", cfg.WorkspaceTag, "virtio-fs tag for read-only host workspace")
+		skipMounts = flag.Bool("skip-mounts", false, "Skip filesystem & authorized_keys setup (bridge only)")
+	)
+	flag.Parse()
+
+	cfg.SSHVsockPort = uint32(*portFlag)
+	cfg.SSHDAddr = *sshdFlag
+	cfg.WorkspaceTag = *tagFlag
+
+	if !*skipMounts {
+		guest.SetupBPFFileSystems()
+
+		if err := guest.SetupWorkspaceOverlay(cfg); err != nil {
+			log.Printf("warning: workspace overlay mount issue: %v", err)
+		} else {
+			log.Printf("mounted virtio-fs tag=%q (ro) + OverlayFS at %s", cfg.WorkspaceTag, cfg.WorkspaceDir)
+		}
+
+		if err := guest.InstallAuthorizedKey("/root", cfg.AuthorizedKey); err != nil {
+			log.Printf("warning: failed to install authorized_keys: %v", err)
+		}
+
+		if err := guest.EnsureSSHDRunning(cfg.SSHDAddr); err != nil {
+			log.Printf("warning: sshd check failed: %v", err)
+		}
+	}
+
+	ln, err := vsock.ListenAFVsock(cfg.SSHVsockPort)
+	if err != nil {
+		log.Fatalf("failed to listen on AF_VSOCK port %d: %v", cfg.SSHVsockPort, err)
+	}
+	defer ln.Close()
+	log.Printf("listening on AF_VSOCK port %d -> %s", cfg.SSHVsockPort, cfg.SSHDAddr)
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		<-sigCh
+		log.Printf("shutting down standd...")
+		_ = ln.Close()
+		os.Exit(0)
+	}()
+
+	for {
+		vsockConn, err := ln.Accept()
+		if err != nil {
+			log.Printf("accept error: %v", err)
+			time.Sleep(100 * time.Millisecond)
+			continue
+		}
+
+		go func() {
+			tcpConn, err := net.DialTimeout("tcp", cfg.SSHDAddr, 3*time.Second)
+			if err != nil {
+				log.Printf("dial local sshd (%s) failed: %v", cfg.SSHDAddr, err)
+				_ = vsockConn.Close()
+				return
+			}
+			vsock.ProxyConns(vsockConn, tcpConn)
+		}()
+	}
+}
