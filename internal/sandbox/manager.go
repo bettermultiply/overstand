@@ -29,27 +29,30 @@ const (
 
 // InstanceState is persisted as state.json per sandbox instance (daemon-optional design).
 type InstanceState struct {
-	Name          string    `json:"name"`
-	SSHAlias      string    `json:"ssh_alias"`
-	WorkDir       string    `json:"work_dir"`
-	CPUs          int       `json:"cpus"`
-	MemoryMiB     int64     `json:"memory_mib"`
-	CID           int64     `json:"cid"`
-	SSHVsockPort  uint32    `json:"ssh_vsock_port"`
-	InstanceDir   string    `json:"instance_dir"`
-	RuntimeDir    string    `json:"runtime_dir"`
-	RootfsCopy    string    `json:"rootfs_copy"`
-	KernelPath    string    `json:"kernel_path"`
-	InitramfsPath string    `json:"initramfs_path,omitempty"`
-	APISocket     string    `json:"api_socket"`
-	VsockSocket   string    `json:"vsock_socket"`
-	VirtiofsSock  string    `json:"virtiofs_socket"`
-	ConsoleLog    string    `json:"console_log"`
-	VirtiofsdLog  string    `json:"virtiofsd_log"`
-	CHLog         string    `json:"ch_log"`
-	VirtiofsdPID  int       `json:"virtiofsd_pid"`
-	CHPID         int       `json:"ch_pid"`
-	CreatedAt     time.Time `json:"created_at"`
+	Name           string    `json:"name"`
+	SSHAlias       string    `json:"ssh_alias"`
+	WorkDir        string    `json:"work_dir"`
+	Template       string    `json:"template,omitempty"`
+	OverstandBin   string    `json:"overstand_bin,omitempty"`
+	CPUs           int       `json:"cpus"`
+	MemoryMiB      int64     `json:"memory_mib"`
+	CID            int64     `json:"cid"`
+	SSHVsockPort   uint32    `json:"ssh_vsock_port"`
+	InstanceDir    string    `json:"instance_dir"`
+	RuntimeDir     string    `json:"runtime_dir"`
+	RootfsCopy     string    `json:"rootfs_copy"`
+	KernelPath     string    `json:"kernel_path"`
+	InitramfsPath  string    `json:"initramfs_path,omitempty"`
+	APISocket      string    `json:"api_socket"`
+	VsockSocket    string    `json:"vsock_socket"`
+	VirtiofsSock   string    `json:"virtiofs_socket"`
+	ConsoleLog     string    `json:"console_log"`
+	VirtiofsdLog   string    `json:"virtiofsd_log"`
+	CHLog          string    `json:"ch_log"`
+	VirtiofsdPID   int       `json:"virtiofsd_pid"`
+	CHPID          int       `json:"ch_pid"`
+	CreatedAt      time.Time `json:"created_at"`
+	ReusedExisting bool      `json:"-"`
 }
 
 // InstanceStatus enriches InstanceState with live runtime status.
@@ -63,6 +66,8 @@ type InstanceStatus struct {
 type UpOptions struct {
 	Name             string
 	WorkDir          string
+	Template         string
+	Recreate         bool
 	CPUs             int
 	MemoryMiB        int64
 	KernelPath       string
@@ -117,19 +122,17 @@ func NewDefaultManager() (*Manager, error) {
 	}, nil
 }
 
-// SSHAliasForName maps instance "default" -> "overstand" and "<name>" -> "overstand-<name>".
-func SSHAliasForName(name string) string {
-	if name == "" || name == DefaultInstanceName {
-		return "overstand"
-	}
-	return "overstand-" + name
+// SSHAliasForName always returns the canonical "overstand" SSH host alias so
+// agents never need to track or distinguish sandbox instance names.
+func SSHAliasForName(_ string) string {
+	return CanonicalSSHHost
 }
 
-// InstanceNameFromTarget resolves either an instance name ("default", "dev") or an SSH host alias
+// InstanceNameFromTarget resolves either an instance name ("default", "dev") or a legacy SSH host alias
 // ("overstand", "overstand-dev") back to its canonical instance name.
 func InstanceNameFromTarget(target string) string {
 	target = strings.TrimSpace(target)
-	if target == "" || target == "overstand" {
+	if target == "" || target == CanonicalSSHHost {
 		return DefaultInstanceName
 	}
 	if strings.HasPrefix(target, "overstand-") {
@@ -170,12 +173,43 @@ func (m *Manager) DefaultInitramfsPath() string {
 	return ""
 }
 
-// DefaultRootfsPath returns the default guest rootfs template path under StateRoot.
+// DefaultRootfsPath returns the default guest rootfs base path under StateRoot.
 func (m *Manager) DefaultRootfsPath() string {
 	if env := os.Getenv("OVERSTAND_ROOTFS"); env != "" {
 		return env
 	}
 	return filepath.Join(m.StateRoot, "images", "rootfs.raw")
+}
+
+// EnsureSSHConfig ensures the Ed25519 keypair exists and `Host overstand` is
+// registered in ~/.ssh/config. Keeping `Host overstand` persistent means
+// running `ssh overstand` when no sandbox is active immediately invokes
+// `overstand dial` and prints an actionable hint (`run 'overstand up' first`)
+// instead of falling through to a slow DNS resolution failure.
+func (m *Manager) EnsureSSHConfig(overstandBin string) error {
+	if overstandBin == "" {
+		exe, err := os.Executable()
+		if err != nil {
+			return fmt.Errorf("locate current overstand binary: %w", err)
+		}
+		overstandBin, _ = filepath.Abs(exe)
+	}
+	privKeyPath, _, err := sshconfig.EnsureKeypair(filepath.Join(m.StateRoot, "ssh"))
+	if err != nil {
+		return fmt.Errorf("prepare ssh keypair: %w", err)
+	}
+	return sshconfig.UpsertHost(m.SSHConfigPath, sshconfig.HostEntry{
+		Alias:        CanonicalSSHHost,
+		User:         "root",
+		IdentityFile: privKeyPath,
+		OverstandBin: overstandBin,
+		VsockPort:    vsock.DefaultSSHVsockPort,
+	})
+}
+
+// RemoveSSHConfig removes the managed `Host overstand` block from ~/.ssh/config.
+func (m *Manager) RemoveSSHConfig() error {
+	return sshconfig.RemoveHost(m.SSHConfigPath, CanonicalSSHHost)
 }
 
 // LoadState reads state.json for a named sandbox instance.
@@ -196,16 +230,13 @@ func (m *Manager) LoadState(nameOrHost string) (*InstanceState, error) {
 }
 
 // Up launches virtiofsd + Cloud Hypervisor, injects SSH access, and waits until ready.
+// If a healthy sandbox is already running for the target WorkDir and opts.Recreate is false,
+// Up is idempotent and returns the existing instance immediately.
 func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error) {
-	name := InstanceNameFromTarget(opts.Name)
-	if !isValidName(name) {
-		return nil, fmt.Errorf("invalid sandbox name %q (use letters, digits, '-' or '_')", name)
-	}
-
 	if opts.WorkDir == "" {
 		opts.WorkDir = "."
 	}
-	absWorkDir, err := filepath.Abs(opts.WorkDir)
+	absWorkDir, err := CanonicalDir(opts.WorkDir)
 	if err != nil {
 		return nil, fmt.Errorf("resolve work-dir %q: %w", opts.WorkDir, err)
 	}
@@ -218,6 +249,76 @@ func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error
 	}
 	if filepath.Clean(absWorkDir) == "/" {
 		return nil, errors.New("refusing to mount host root '/' as work-dir")
+	}
+
+	name := strings.TrimSpace(opts.Name)
+	if name == "" {
+		name = DeriveInstanceName(absWorkDir)
+	} else {
+		name = InstanceNameFromTarget(name)
+	}
+	if !isValidName(name) {
+		return nil, fmt.Errorf("invalid sandbox name %q (use letters, digits, '-' or '_')", name)
+	}
+
+	if opts.OverstandBin == "" {
+		exe, err := os.Executable()
+		if err != nil {
+			return nil, fmt.Errorf("locate current overstand binary: %w", err)
+		}
+		opts.OverstandBin, _ = filepath.Abs(exe)
+	}
+	if opts.WaitTimeout <= 0 {
+		opts.WaitTimeout = 30 * time.Second
+	}
+
+	// Idempotent reuse when the sandbox for this workspace is already running.
+	if existing, err := m.LoadState(name); err == nil {
+		if processAlive(existing.CHPID) && !opts.Recreate && existing.WorkDir == absWorkDir {
+			_ = m.EnsureSSHConfig(opts.OverstandBin)
+			if opts.WaitSSH {
+				probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+				err := vsock.ProbeSSHReady(probeCtx, existing.VsockSocket, existing.SSHVsockPort)
+				cancel()
+				if err == nil {
+					existing.ReusedExisting = true
+					return existing, nil
+				}
+			} else {
+				existing.ReusedExisting = true
+				return existing, nil
+			}
+		}
+		_ = m.Down(ctx, name)
+	}
+
+	// Resolve optional local template when no explicit --rootfs path was provided.
+	usedTemplate := ""
+	if opts.BaseRootfsPath == "" {
+		tplName := strings.TrimSpace(opts.Template)
+		if tplName == "" {
+			tplName = m.DefaultTemplateName()
+		}
+		if tplName != "" {
+			tpl, err := m.GetTemplate(tplName)
+			if err != nil {
+				return nil, err
+			}
+			usedTemplate = tpl.Name
+			opts.BaseRootfsPath = tpl.RootfsPath
+			if opts.KernelPath == "" && tpl.KernelPath != "" {
+				opts.KernelPath = tpl.KernelPath
+			}
+			if opts.InitramfsPath == "" && tpl.InitramfsPath != "" {
+				opts.InitramfsPath = tpl.InitramfsPath
+			}
+			if opts.CPUs <= 0 && tpl.DefaultCPUs > 0 {
+				opts.CPUs = tpl.DefaultCPUs
+			}
+			if opts.MemoryMiB <= 0 && tpl.DefaultMemMiB > 0 {
+				opts.MemoryMiB = tpl.DefaultMemMiB
+			}
+		}
 	}
 
 	if opts.CPUs <= 0 {
@@ -241,30 +342,13 @@ func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error
 	if opts.Virtiofsd == "" {
 		opts.Virtiofsd = resolveVirtiofsdBinary()
 	}
-	if opts.OverstandBin == "" {
-		exe, err := os.Executable()
-		if err != nil {
-			return nil, fmt.Errorf("locate current overstand binary: %w", err)
-		}
-		opts.OverstandBin, _ = filepath.Abs(exe)
-	}
-	if opts.WaitTimeout <= 0 {
-		opts.WaitTimeout = 30 * time.Second
-	}
 
-	if _, err := os.Stat(opts.KernelPath); err != nil {
-		return nil, fmt.Errorf("guest kernel not found at %s (run `scripts/build-guest-image.sh` or pass --kernel): %w", opts.KernelPath, err)
-	}
-	if _, err := os.Stat(opts.BaseRootfsPath); err != nil {
-		return nil, fmt.Errorf("guest rootfs not found at %s (run `scripts/build-guest-image.sh` or pass --rootfs): %w", opts.BaseRootfsPath, err)
-	}
+	// Ensure `Host overstand` is registered early so even if boot fails, subsequent
+	// `ssh overstand` calls go through `overstand dial` with clear feedback.
+	_ = m.EnsureSSHConfig(opts.OverstandBin)
 
-	if existing, err := m.LoadState(name); err == nil {
-		if processAlive(existing.CHPID) {
-			return nil, fmt.Errorf("sandbox %q is already running (pid %d, work-dir %s); run `overstand down` first",
-				name, existing.CHPID, existing.WorkDir)
-		}
-		_ = m.Down(ctx, name)
+	if err := m.preflightUpError(opts); err != nil {
+		return nil, err
 	}
 
 	instDir := m.instanceDir(name)
@@ -294,8 +378,10 @@ func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error
 
 	st := &InstanceState{
 		Name:          name,
-		SSHAlias:      SSHAliasForName(name),
+		SSHAlias:      CanonicalSSHHost,
 		WorkDir:       absWorkDir,
+		Template:      usedTemplate,
+		OverstandBin:  opts.OverstandBin,
 		CPUs:          opts.CPUs,
 		MemoryMiB:     opts.MemoryMiB,
 		CID:           cid,
@@ -317,7 +403,7 @@ func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error
 	cleanupOnErr := true
 	defer func() {
 		if cleanupOnErr {
-			_ = m.teardownState(context.Background(), st)
+			_ = m.teardownState(context.Background(), st, false)
 		}
 	}()
 
@@ -407,12 +493,12 @@ func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error
 		return nil, fmt.Errorf("cloud-hypervisor vm.boot: %w", err)
 	}
 
-	// 4. Persist state.json and register `Host overstand` in ~/.ssh/config.
+	// 4. Persist state.json and ensure canonical `Host overstand` in ~/.ssh/config.
 	if err := m.saveState(st); err != nil {
 		return nil, err
 	}
 	if err := sshconfig.UpsertHost(m.SSHConfigPath, sshconfig.HostEntry{
-		Alias:        st.SSHAlias,
+		Alias:        CanonicalSSHHost,
 		User:         "root",
 		IdentityFile: privKeyPath,
 		OverstandBin: opts.OverstandBin,
@@ -479,17 +565,18 @@ func buildVirtiofsdArgs(binPath, sockPath, sharedDir, sandboxMode string) []stri
 	return args
 }
 
-// Down stops and removes the named sandbox instance and cleans its ~/.ssh/config block.
+// Down stops and removes the named sandbox instance. It intentionally keeps
+// the single `Host overstand` stanza in ~/.ssh/config so `ssh overstand`
+// always returns a clear `overstand` message instead of a DNS error.
 func (m *Manager) Down(ctx context.Context, nameOrHost string) error {
 	name := InstanceNameFromTarget(nameOrHost)
 	st, err := m.LoadState(name)
 	if err != nil {
-		_ = sshconfig.RemoveHost(m.SSHConfigPath, SSHAliasForName(name))
 		_ = os.RemoveAll(m.runtimeDir(name))
 		_ = os.RemoveAll(m.instanceDir(name))
 		return err
 	}
-	return m.teardownState(ctx, st)
+	return m.teardownState(ctx, st, false)
 }
 
 // DownAll destroys every recorded sandbox instance.
@@ -508,9 +595,9 @@ func (m *Manager) DownAll(ctx context.Context) (int, error) {
 	return count, nil
 }
 
-func (m *Manager) teardownState(ctx context.Context, st *InstanceState) error {
+func (m *Manager) stopProcesses(ctx context.Context, st *InstanceState) {
 	if st == nil {
-		return nil
+		return
 	}
 	shutdownCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
@@ -523,15 +610,28 @@ func (m *Manager) teardownState(ctx context.Context, st *InstanceState) error {
 
 	terminatePID(st.CHPID, 2*time.Second)
 	terminatePID(st.VirtiofsdPID, 1*time.Second)
+}
 
-	if st.SSHAlias != "" {
-		_ = sshconfig.RemoveHost(m.SSHConfigPath, st.SSHAlias)
+func (m *Manager) teardownState(ctx context.Context, st *InstanceState, cleanSSH bool) error {
+	if st == nil {
+		return nil
 	}
+	m.stopProcesses(ctx, st)
+
 	if st.RuntimeDir != "" {
 		_ = os.RemoveAll(st.RuntimeDir)
 	}
 	if st.InstanceDir != "" {
 		_ = os.RemoveAll(st.InstanceDir)
+	}
+
+	// Remove any legacy non-canonical per-instance SSH alias immediately; only
+	// remove `Host overstand` when explicitly requested (cleanSSH=true).
+	if st.SSHAlias != "" && st.SSHAlias != CanonicalSSHHost {
+		_ = sshconfig.RemoveHost(m.SSHConfigPath, st.SSHAlias)
+	}
+	if cleanSSH {
+		_ = m.RemoveSSHConfig()
 	}
 	return nil
 }

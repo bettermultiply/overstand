@@ -112,9 +112,16 @@ func SetupBPFFileSystems() {
 
 // SetupWorkspaceOverlay mounts the virtio-fs export read-only at cfg.HostROMount and layers
 // a writable Linux OverlayFS on top at cfg.WorkspaceDir so guest mutations never touch the host.
+// It always resets upperdir and workdir before mounting so saved templates never leak stale
+// /workspace files into new sandboxes.
 func SetupWorkspaceOverlay(cfg Config) error {
 	upperDir := filepath.Join(cfg.OverlayRoot, "upper")
 	workDir := filepath.Join(cfg.OverlayRoot, "work")
+
+	if !isMountPoint(cfg.WorkspaceDir) {
+		_ = os.RemoveAll(upperDir)
+		_ = os.RemoveAll(workDir)
+	}
 
 	for _, dir := range []string{cfg.HostROMount, upperDir, workDir, cfg.WorkspaceDir} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -140,6 +147,63 @@ func SetupWorkspaceOverlay(cfg Config) error {
 	}
 
 	return nil
+}
+
+// ConfigureWorkspaceLoginShell installs a lightweight login shell wrapper for root so both
+// interactive `ssh overstand` and non-interactive `ssh overstand "make test"` start directly
+// in workspaceDir (default /workspace), while preserving full scp/sftp compatibility.
+func ConfigureWorkspaceLoginShell(passwdPath, wrapperPath, workspaceDir string) error {
+	if workspaceDir == "" {
+		workspaceDir = "/workspace"
+	}
+	script := fmt.Sprintf(`#!/bin/sh
+if [ -d %q ]; then
+  cd %q 2>/dev/null || true
+fi
+if [ "$#" -eq 0 ]; then
+  if [ -x /bin/bash ]; then
+    exec /bin/bash -l
+  fi
+  exec /bin/sh -l
+fi
+if [ -x /bin/bash ]; then
+  exec /bin/bash "$@"
+fi
+exec /bin/sh "$@"
+`, workspaceDir, workspaceDir)
+
+	if err := os.MkdirAll(filepath.Dir(wrapperPath), 0o755); err != nil {
+		return err
+	}
+	if err := os.WriteFile(wrapperPath, []byte(script), 0o755); err != nil {
+		return err
+	}
+
+	raw, err := os.ReadFile(passwdPath)
+	if err != nil {
+		return err
+	}
+	lines := strings.Split(string(raw), "\n")
+	changed := false
+	for i, line := range lines {
+		if !strings.HasPrefix(line, "root:") {
+			continue
+		}
+		parts := strings.Split(line, ":")
+		if len(parts) >= 7 && parts[6] != wrapperPath {
+			parts[6] = wrapperPath
+			lines[i] = strings.Join(parts, ":")
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	tmp := passwdPath + ".overstand.tmp"
+	if err := os.WriteFile(tmp, []byte(strings.Join(lines, "\n")), 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, passwdPath)
 }
 
 // InstallAuthorizedKey writes the injected SSH public key to /root/.ssh/authorized_keys

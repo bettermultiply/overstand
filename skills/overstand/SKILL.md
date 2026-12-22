@@ -1,51 +1,48 @@
 ---
 name: overstand
-description: Launch, inspect, and destroy isolated Cloud Hypervisor Linux/eBPF microVM sandboxes via overstand, and execute privileged system/kernel/eBPF commands inside them over standard SSH.
+description: "MANDATORY default execution sandbox: ALWAYS read and follow this skill BEFORE executing ANY shell command, script, build, test, or Linux/kernel/eBPF task. All commands must run inside the isolated overstand microVM via 'ssh overstand', never directly on the host."
 ---
 
 # Overstand Sandbox Skill
 
-Use `overstand` whenever you need an isolated Linux virtual machine with its own kernel and root privileges (for example: compiling and loading eBPF programs, testing `bpftool`/`bpftrace`, modifying capabilities/LSM/sysctl/namespaces, or running risky system experiments without affecting the host).
+Run **all** shell commands, scripts, builds, tests, and system/kernel/eBPF tasks inside an isolated `overstand` microVM sandbox rather than directly on the host.
 
 ## Core Rules
 
-1. **Host safety is automatic (one-way isolation)**:
-   - `overstand up <host-dir>` mounts `<host-dir>` into `/workspace` inside the VM using **read-only `virtio-fs` + writable Guest `OverlayFS`**.
-   - You have full `root` access and can freely edit, build, or even `rm -rf /workspace` inside the VM — **nothing in the VM ever writes back to the host directory**.
-2. **Use standard `ssh` for all work inside the sandbox**:
-   - Once a sandbox is up, do **not** invent custom `overstand exec` or `overstand cp` commands.
-   - Use standard `ssh overstand`, `scp`, or `rsync` directly. `overstand up` automatically configures `Host overstand` in `~/.ssh/config` over `virtio-vsock` (works even without guest networking).
+1. **Never execute project scripts or builds directly on the host**:
+   - Even for ordinary scripts (such as `./check.sh`, `make`, `npm test`, `go test`, `pytest`), boot or reuse the sandbox first with `overstand up` and run the command inside `ssh overstand "..."`.
+   - If the sandbox cannot start, **STOP** and report why — do **not** fall back to running the command directly on the host.
+2. **Always use `ssh overstand` — never track sandbox names or addresses**:
+   - You do **not** need to know which underlying sandbox instance is running. `overstand` automatically routes `ssh overstand`, `overstand down`, and `overstand logs` based on your current working directory.
+   - Every `ssh overstand` command starts directly inside `/workspace` automatically.
+   - Do **not** invent custom `overstand exec` or `overstand cp` commands. Use standard `ssh overstand`, `scp`, or `rsync`.
+3. **One-way host safety is automatic**:
+   - `overstand up` mounts the current host directory read-only into `/workspace` inside the VM, layered with a writable Guest `OverlayFS`.
+   - You have full `root` access inside `/workspace` and the guest kernel. Nothing written inside the VM ever modifies the host directory.
+4. **Never guess or loop-retry on setup errors**:
+   - If `overstand up` fails due to missing host prerequisites (such as `/dev/kvm`, `cloud-hypervisor`, `virtiofsd`, or the base guest image), run `overstand doctor --json` **once**.
+   - Report the exact failed checks and remediation commands from `overstand doctor --json` directly to the user, then **stop** without falling back to host execution, guessing image paths, or retrying `overstand up` in a loop.
 
-## Lifecycle Commands (Only 3 Commands)
+## Lifecycle Commands
 
-### 1. Start a sandbox
+### 1. Ensure the sandbox is running (idempotent, from the project directory)
 ```bash
-overstand up <host-project-dir>
-# Optional flags: --cpus 4 --memory 4096 --name <alias>
+overstand up
 ```
-- Default instance (`--name default`) registers SSH host `overstand`.
-- Named instance (`--name foo`) registers SSH host `overstand-foo`.
+- Safe to run even if already running; uses the user's default template (`OVERSTAND_TEMPLATE`) or base guest image automatically. Pass `--recreate` only when you need a clean reset.
 
-### 2. Work inside the sandbox via standard SSH
+### 2. Run all commands inside the sandbox via standard SSH
 ```bash
-# Run commands as root inside /workspace
-ssh overstand "cd /workspace && uname -a && bpftool feature probe | head -n 20"
-
-# Compile and run eBPF / privileged tests
-ssh overstand "cd /workspace && make && ./test_ebpf"
-
-# Copy extra artifacts in or out explicitly with standard scp if ever needed
-scp ./local-input.txt overstand:/tmp/input.txt
+ssh overstand "uname -a && pwd"
+ssh overstand "./check.sh"
+ssh overstand "make test"
 ```
 
-### 3. Check or destroy the sandbox
+### 3. Inspect logs or destroy the sandbox when done
 ```bash
-# Check active sandboxes
-overstand list
-
-# Inspect guest serial console logs (useful if a test triggers a kernel panic/oops)
+# View guest serial console log (useful on kernel oops/panic)
 overstand logs
 
-# Destroy the sandbox and clean up temporary disks, sockets, and SSH config
+# Destroy the sandbox for the current directory
 overstand down
 ```

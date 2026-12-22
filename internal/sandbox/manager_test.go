@@ -13,14 +13,23 @@ func TestInstanceNamingAndCloning(t *testing.T) {
 	if got := SSHAliasForName("default"); got != "overstand" {
 		t.Fatalf("expected overstand, got %q", got)
 	}
-	if got := SSHAliasForName("ebpf"); got != "overstand-ebpf" {
-		t.Fatalf("expected overstand-ebpf, got %q", got)
+	if got := SSHAliasForName("ebpf"); got != "overstand" {
+		t.Fatalf("expected canonical overstand alias, got %q", got)
 	}
 	if got := InstanceNameFromTarget("overstand"); got != "default" {
 		t.Fatalf("expected default, got %q", got)
 	}
 	if got := InstanceNameFromTarget("overstand-ebpf"); got != "ebpf" {
 		t.Fatalf("expected ebpf, got %q", got)
+	}
+
+	nameA := DeriveInstanceName("/tmp/projects/repo-a")
+	nameB := DeriveInstanceName("/tmp/projects/repo-b")
+	if nameA == nameB {
+		t.Fatalf("expected distinct derived names, both got %q", nameA)
+	}
+	if !isValidName(nameA) || !isValidName(nameB) {
+		t.Fatalf("derived names must be valid: %q, %q", nameA, nameB)
 	}
 
 	tmp := t.TempDir()
@@ -44,30 +53,25 @@ func TestInstanceNamingAndCloning(t *testing.T) {
 	}
 }
 
-func TestManagerFullLifecycleWithMockBinaries(t *testing.T) {
-	tmp := t.TempDir()
-	workDir := filepath.Join(tmp, "my-ebpf-repo")
-	if err := os.MkdirAll(workDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(workDir, "trace.bpf.c"), []byte("// ebpf code"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	kernel := filepath.Join(tmp, "vmlinux")
-	rootfs := filepath.Join(tmp, "rootfs.raw")
+func setupMockHarness(t *testing.T) (tmp, kernel, rootfs, mockCH, mockVirtiofsd string, mgr *Manager) {
+	t.Helper()
+	tmp = t.TempDir()
+	kernel = filepath.Join(tmp, "vmlinux")
+	rootfs = filepath.Join(tmp, "rootfs.raw")
 	if err := os.WriteFile(kernel, []byte("fake-kernel"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(rootfs, []byte("fake-rootfs"), 0o644); err != nil {
+	if err := os.WriteFile(rootfs, []byte("fake-rootfs-base"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	// Create mock virtiofsd script that verifies --readonly and creates the socket file.
-	mockVirtiofsd := filepath.Join(tmp, "mock-virtiofsd.py")
+	mockVirtiofsd = filepath.Join(tmp, "mock-virtiofsd.py")
 	vfsdScript := `#!/usr/bin/env python3
 import socket, sys, time
 args = sys.argv[1:]
+if "--version" in args or "--help" in args:
+    print("virtiofsd 1.15.0 (--shared-dir --readonly)")
+    sys.exit(0)
 assert "--readonly" in args, "virtiofsd must be started with --readonly"
 sock_path = args[args.index("--socket-path") + 1]
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -80,11 +84,10 @@ while True:
 		t.Fatal(err)
 	}
 
-	// Create mock cloud-hypervisor script implementing REST API + vsock mux handshake.
-	mockCH := filepath.Join(tmp, "mock-ch.py")
+	mockCH = filepath.Join(tmp, "mock-ch.py")
 	chScript := `#!/usr/bin/env python3
 import json, os, socket, sys, threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler
 import socketserver
 
 args = sys.argv[1:]
@@ -148,21 +151,164 @@ srv.serve_forever()
 		t.Fatal(err)
 	}
 
-	mgr := &Manager{
+	sockRoot, err := os.MkdirTemp("/tmp", "ost-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr = &Manager{
 		StateRoot:     filepath.Join(tmp, "state"),
-		SocketRoot:    filepath.Join("/tmp", "os-test-"+filepath.Base(tmp)),
+		SocketRoot:    sockRoot,
 		SSHConfigPath: filepath.Join(tmp, "ssh_config"),
 	}
-	defer os.RemoveAll(mgr.SocketRoot)
+	t.Cleanup(func() {
+		_ = os.RemoveAll(mgr.SocketRoot)
+	})
+	return tmp, kernel, rootfs, mockCH, mockVirtiofsd, mgr
+}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+func TestManagerFullLifecycleAndTransparentRouting(t *testing.T) {
+	tmp, kernel, rootfs, mockCH, mockVirtiofsd, mgr := setupMockHarness(t)
+
+	repoA := filepath.Join(tmp, "repo-a")
+	repoASub := filepath.Join(repoA, "pkg", "bpf")
+	repoB := filepath.Join(tmp, "repo-b")
+	outside := filepath.Join(tmp, "outside")
+	for _, d := range []string{repoASub, repoB, outside} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// Boot two concurrent sandboxes WITHOUT --name; both share Host overstand.
+	stA, err := mgr.Up(ctx, UpOptions{
+		WorkDir:         repoA,
+		CPUs:            2,
+		MemoryMiB:       1024,
+		KernelPath:      kernel,
+		BaseRootfsPath:  rootfs,
+		CloudHypervisor: mockCH,
+		Virtiofsd:       mockVirtiofsd,
+		OverstandBin:    "/usr/local/bin/overstand",
+		WaitSSH:         true,
+		WaitTimeout:     5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("mgr.Up repoA: %v", err)
+	}
+
+	// Calling Up a second time on repoA without --recreate must succeed idempotently.
+	stA2, err := mgr.Up(ctx, UpOptions{
+		WorkDir:         repoA,
+		KernelPath:      kernel,
+		BaseRootfsPath:  rootfs,
+		CloudHypervisor: mockCH,
+		Virtiofsd:       mockVirtiofsd,
+		OverstandBin:    "/usr/local/bin/overstand",
+		WaitSSH:         true,
+		WaitTimeout:     5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("idempotent mgr.Up repoA: %v", err)
+	}
+	if !stA2.ReusedExisting || stA2.CHPID != stA.CHPID {
+		t.Fatalf("expected ReusedExisting with same CHPID (%d), got %+v", stA.CHPID, stA2)
+	}
+
+	stB, err := mgr.Up(ctx, UpOptions{
+		WorkDir:         repoB,
+		CPUs:            2,
+		MemoryMiB:       1024,
+		KernelPath:      kernel,
+		BaseRootfsPath:  rootfs,
+		CloudHypervisor: mockCH,
+		Virtiofsd:       mockVirtiofsd,
+		OverstandBin:    "/usr/local/bin/overstand",
+		WaitSSH:         true,
+		WaitTimeout:     5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("mgr.Up repoB: %v", err)
+	}
+
+	if stA.Name == stB.Name {
+		t.Fatalf("expected distinct auto-derived names, got %q", stA.Name)
+	}
+	if stA.SSHAlias != "overstand" || stB.SSHAlias != "overstand" {
+		t.Fatalf("expected canonical SSH alias 'overstand', got %q and %q", stA.SSHAlias, stB.SSHAlias)
+	}
+
+	// Verify transparent routing by cwd.
+	gotA, err := mgr.ResolveInstance(ctx, ResolveOptions{ExplicitTarget: "overstand", Cwd: repoASub, RunningOnly: true})
+	if err != nil || gotA.Name != stA.Name {
+		t.Fatalf("expected repoA (%s), got %+v (err=%v)", stA.Name, gotA, err)
+	}
+	gotB, err := mgr.ResolveInstance(ctx, ResolveOptions{ExplicitTarget: "overstand", Cwd: repoB, RunningOnly: true})
+	if err != nil || gotB.Name != stB.Name {
+		t.Fatalf("expected repoB (%s), got %+v (err=%v)", stB.Name, gotB, err)
+	}
+
+	// Verify OVERSTAND_INSTANCE overrides cwd.
+	gotOverride, err := mgr.ResolveInstance(ctx, ResolveOptions{Cwd: repoASub, EnvInstance: stB.Name, RunningOnly: true})
+	if err != nil || gotOverride.Name != stB.Name {
+		t.Fatalf("expected env override repoB (%s), got %+v (err=%v)", stB.Name, gotOverride, err)
+	}
+
+	// Outside both workspaces with 2 active sandboxes -> fail cleanly listing workspaces.
+	if _, err := mgr.ResolveInstance(ctx, ResolveOptions{Cwd: outside, RunningOnly: true}); err == nil {
+		t.Fatal("expected ambiguous routing error when outside all workspaces with multiple sandboxes")
+	} else if !strings.Contains(err.Error(), stA.WorkDir) || !strings.Contains(err.Error(), stB.WorkDir) {
+		t.Fatalf("expected error to list both workspaces, got: %v", err)
+	}
+
+	// Destroying repoA keeps `Host overstand` in ssh_config.
+	if err := mgr.Down(ctx, stA.Name); err != nil {
+		t.Fatalf("mgr.Down stA: %v", err)
+	}
+
+	// With only 1 sandbox left, even `outside` falls back cleanly to repoB.
+	gotFallback, err := mgr.ResolveInstance(ctx, ResolveOptions{Cwd: outside, RunningOnly: true})
+	if err != nil || gotFallback.Name != stB.Name {
+		t.Fatalf("expected single-instance fallback to repoB, got %+v (err=%v)", gotFallback, err)
+	}
+
+	// Destroying the last sandbox keeps `Host overstand` in ssh_config so `ssh overstand`
+	// invokes `overstand dial` cleanly instead of failing on DNS resolution.
+	if err := mgr.Down(ctx, stB.Name); err != nil {
+		t.Fatalf("mgr.Down stB: %v", err)
+	}
+	sshCfgAfter, _ := os.ReadFile(mgr.SSHConfigPath)
+	if !strings.Contains(string(sshCfgAfter), "Host overstand") {
+		t.Fatalf("expected Host overstand kept for deterministic ProxyCommand error handling, got:\n%s", string(sshCfgAfter))
+	}
+
+	// Explicit RemoveSSHConfig cleans it when requested (--clean-ssh).
+	if err := mgr.RemoveSSHConfig(); err != nil {
+		t.Fatalf("RemoveSSHConfig: %v", err)
+	}
+	sshCfgCleaned, _ := os.ReadFile(mgr.SSHConfigPath)
+	if strings.Contains(string(sshCfgCleaned), "Host overstand") {
+		t.Fatalf("expected Host overstand removed after RemoveSSHConfig, got:\n%s", string(sshCfgCleaned))
+	}
+}
+
+func TestTemplateLifecycle(t *testing.T) {
+	tmp, kernel, rootfs, mockCH, mockVirtiofsd, mgr := setupMockHarness(t)
+
+	workDir := filepath.Join(tmp, "dev-proj")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
 	st, err := mgr.Up(ctx, UpOptions{
-		Name:            "default",
 		WorkDir:         workDir,
-		CPUs:            2,
-		MemoryMiB:       1024,
+		CPUs:            4,
+		MemoryMiB:       4096,
 		KernelPath:      kernel,
 		BaseRootfsPath:  rootfs,
 		CloudHypervisor: mockCH,
@@ -175,39 +321,161 @@ srv.serve_forever()
 		t.Fatalf("mgr.Up: %v", err)
 	}
 
-	if st.SSHAlias != "overstand" {
-		t.Fatalf("expected SSH alias 'overstand', got %q", st.SSHAlias)
+	// Simulate user customizing the guest disk inside the sandbox.
+	if err := os.WriteFile(st.RootfsCopy, []byte("customized-ebpf-dev-disk"), 0o600); err != nil {
+		t.Fatal(err)
 	}
 
-	sshCfgRaw, err := os.ReadFile(mgr.SSHConfigPath)
+	// Saving while running without --stop must fail with an actionable hint.
+	if _, err := mgr.SaveTemplate(ctx, SaveTemplateOptions{
+		Cwd:          workDir,
+		TemplateName: "dev",
+		Stop:         false,
+	}); err == nil || !strings.Contains(err.Error(), "--stop") {
+		t.Fatalf("expected --stop guidance error, got: %v", err)
+	}
+
+	// Saving with --stop succeeds, marks template rootfs read-only, and cleans up source sandbox.
+	meta, err := mgr.SaveTemplate(ctx, SaveTemplateOptions{
+		Cwd:          workDir,
+		TemplateName: "dev",
+		Description:  "Go + clang + bpftool",
+		Stop:         true,
+	})
+	if err != nil {
+		t.Fatalf("SaveTemplate: %v", err)
+	}
+	if meta.DefaultCPUs != 4 || meta.DefaultMemMiB != 4096 {
+		t.Fatalf("expected inherited defaults 4/4096, got %d/%d", meta.DefaultCPUs, meta.DefaultMemMiB)
+	}
+	info, err := os.Stat(meta.RootfsPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(sshCfgRaw), "Host overstand") {
-		t.Fatalf("expected Host overstand in ssh_config:\n%s", string(sshCfgRaw))
+	if info.Mode().Perm()&0o222 != 0 {
+		t.Fatalf("expected read-only template rootfs, got mode %o", info.Mode().Perm())
 	}
 
-	list, err := mgr.List(ctx)
+	// Booting a new sandbox from --template dev inherits disk contents and CPU/RAM defaults.
+	st2, err := mgr.Up(ctx, UpOptions{
+		WorkDir:         workDir,
+		Template:        "dev",
+		CloudHypervisor: mockCH,
+		Virtiofsd:       mockVirtiofsd,
+		OverstandBin:    "/usr/local/bin/overstand",
+		WaitSSH:         true,
+		WaitTimeout:     5 * time.Second,
+	})
 	if err != nil {
-		t.Fatalf("mgr.List: %v", err)
+		t.Fatalf("mgr.Up from template: %v", err)
 	}
-	if len(list) != 1 || list[0].Status != "running" || list[0].VMState != "Running" {
-		t.Fatalf("expected 1 running sandbox, got %+v", list)
-	}
+	defer func() { _ = mgr.Down(ctx, st2.Name) }()
 
-	if err := mgr.Down(ctx, "overstand"); err != nil {
-		t.Fatalf("mgr.Down: %v", err)
+	if st2.Template != "dev" || st2.CPUs != 4 || st2.MemoryMiB != 4096 {
+		t.Fatalf("unexpected template-backed state: %+v", st2)
 	}
-
-	listAfter, err := mgr.List(ctx)
+	gotDisk, err := os.ReadFile(st2.RootfsCopy)
 	if err != nil {
-		t.Fatalf("mgr.List after Down: %v", err)
+		t.Fatal(err)
 	}
-	if len(listAfter) != 0 {
-		t.Fatalf("expected 0 sandboxes after Down, got %+v", listAfter)
+	if string(gotDisk) != "customized-ebpf-dev-disk" {
+		t.Fatalf("expected cloned template disk, got %q", string(gotDisk))
 	}
-	sshCfgAfter, _ := os.ReadFile(mgr.SSHConfigPath)
-	if strings.Contains(string(sshCfgAfter), "Host overstand") {
-		t.Fatalf("expected ssh_config cleaned after Down, got:\n%s", string(sshCfgAfter))
+
+	// List & Remove template.
+	tpls, err := mgr.ListTemplates()
+	if err != nil || len(tpls) != 1 || tpls[0].Name != "dev" {
+		t.Fatalf("unexpected templates list: %+v (err=%v)", tpls, err)
+	}
+	if err := mgr.RemoveTemplate("dev"); err != nil {
+		t.Fatalf("RemoveTemplate: %v", err)
+	}
+	tplsAfter, _ := mgr.ListTemplates()
+	if len(tplsAfter) != 0 {
+		t.Fatalf("expected 0 templates after remove, got %+v", tplsAfter)
+	}
+}
+
+func TestDoctorAndPreflightGuidance(t *testing.T) {
+	tmp := t.TempDir()
+	mgr := &Manager{
+		StateRoot:     filepath.Join(tmp, "state"),
+		SocketRoot:    filepath.Join(tmp, "sock"),
+		SSHConfigPath: filepath.Join(tmp, "ssh_config"),
+	}
+
+	// 1. Missing everything: Doctor reports all failures in one pass with Remediation text.
+	rep := mgr.Doctor(DoctorOptions{
+		KVMPath:         filepath.Join(tmp, "no-kvm"),
+		CloudHypervisor: filepath.Join(tmp, "no-ch"),
+		Virtiofsd:       filepath.Join(tmp, "no-vfsd"),
+		KernelPath:      filepath.Join(tmp, "no-vmlinux"),
+		RootfsPath:      filepath.Join(tmp, "no-rootfs.raw"),
+		OverstandBin:    "/usr/local/bin/overstand",
+	})
+	if rep.OK {
+		t.Fatal("expected Doctor OK=false when prerequisites are missing")
+	}
+	failCount := 0
+	for _, c := range rep.Checks {
+		if c.Status == "fail" {
+			failCount++
+			if c.Remediation == "" {
+				t.Fatalf("failed check %q missing remediation guidance", c.ID)
+			}
+		}
+	}
+	if failCount < 5 {
+		t.Fatalf("expected at least 5 failed checks in single pass, got %d", failCount)
+	}
+	formatted := FormatDoctorReport(rep)
+	if !strings.Contains(formatted, "build-guest-image.sh") {
+		t.Fatalf("expected build-guest-image.sh guidance in formatted report:\n%s", formatted)
+	}
+
+	// 2. Ready environment: Doctor reports OK=true.
+	fakeKVM := filepath.Join(tmp, "fake-kvm")
+	fakeBin := filepath.Join(tmp, "fake-bin")
+	fakeKernel := filepath.Join(tmp, "vmlinux")
+	fakeRootfs := filepath.Join(tmp, "rootfs.raw")
+	if err := os.WriteFile(fakeKVM, []byte("ok"), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fakeBin, []byte("#!/bin/sh\necho ok\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{fakeKernel, fakeRootfs} {
+		if err := os.WriteFile(p, []byte("ok"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	repOK := mgr.Doctor(DoctorOptions{
+		KVMPath:         fakeKVM,
+		CloudHypervisor: fakeBin,
+		Virtiofsd:       fakeBin,
+		KernelPath:      fakeKernel,
+		RootfsPath:      fakeRootfs,
+		OverstandBin:    "/usr/local/bin/overstand",
+	})
+	if !repOK.OK {
+		t.Fatalf("expected Doctor OK=true, got:\n%s", FormatDoctorReport(repOK))
+	}
+
+	// 3. Up preflight reports both missing kernel and rootfs in one error.
+	workDir := filepath.Join(tmp, "proj")
+	_ = os.MkdirAll(workDir, 0o755)
+	_, err := mgr.Up(context.Background(), UpOptions{
+		WorkDir:         workDir,
+		CloudHypervisor: fakeBin,
+		Virtiofsd:       fakeBin,
+		KernelPath:      filepath.Join(tmp, "missing-vmlinux"),
+		BaseRootfsPath:  filepath.Join(tmp, "missing-rootfs.raw"),
+		OverstandBin:    "/usr/local/bin/overstand",
+	})
+	if err == nil {
+		t.Fatal("expected preflight error")
+	}
+	if !strings.Contains(err.Error(), "Guest kernel") || !strings.Contains(err.Error(), "Guest rootfs") || !strings.Contains(err.Error(), "overstand doctor") {
+		t.Fatalf("expected combined preflight error with doctor hint, got:\n%v", err)
 	}
 }

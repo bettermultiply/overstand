@@ -3,11 +3,24 @@ set -euo pipefail
 
 # Build an eBPF-ready Debian/Ubuntu guest kernel + initramfs + raw rootfs image with standd & sshd.
 # Output defaults to ~/.local/share/overstand/images/{vmlinux,initramfs.img,rootfs.raw}
+# (resolving the invoking user's HOME automatically even when executed via `sudo`).
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-OVERSTAND_HOME="${OVERSTAND_HOME:-${HOME}/.local/share/overstand}"
+TARGET_UID="$(id -u)"
+TARGET_GID="$(id -g)"
+TARGET_HOME="${HOME}"
+if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER}" != "root" ]; then
+  TARGET_UID="${SUDO_UID:-$(id -u "$SUDO_USER")}"
+  TARGET_GID="${SUDO_GID:-$(id -g "$SUDO_USER")}"
+  SUDO_HOME="$(getent passwd "$SUDO_USER" 2>/dev/null | cut -d: -f6 || true)"
+  if [ -n "$SUDO_HOME" ]; then
+    TARGET_HOME="$SUDO_HOME"
+  fi
+fi
+
+OVERSTAND_HOME="${OVERSTAND_HOME:-${TARGET_HOME}/.local/share/overstand}"
 IMAGE_DIR="${OVERSTAND_HOME}/images"
 IMAGE_SIZE_MIB="${IMAGE_SIZE_MIB:-4096}"
 DISTRO_SUITE="${DISTRO_SUITE:-bookworm}"
@@ -77,7 +90,6 @@ VMLINUZ_IN_CHROOT="$(ls "${MNTDIR}"/boot/vmlinuz-* | sort -V | tail -n 1)"
 INITRD_IN_CHROOT="$(ls "${MNTDIR}"/boot/initrd.img-* | sort -V | tail -n 1)"
 $SUDO cp "$VMLINUZ_IN_CHROOT" "${IMAGE_DIR}/vmlinux"
 $SUDO cp "$INITRD_IN_CHROOT" "${IMAGE_DIR}/initramfs.img"
-$SUDO chown "$(id -u):$(id -g)" "${IMAGE_DIR}/vmlinux" "${IMAGE_DIR}/initramfs.img"
 
 echo "==> Installing standd and configuring passwordless root SSH over vsock..."
 $SUDO install -m 0755 "$STANDD_BIN" "${MNTDIR}/usr/local/bin/standd"
@@ -93,6 +105,7 @@ PermitRootLogin prohibit-password
 PubkeyAuthentication yes
 PasswordAuthentication no
 UseDNS no
+Subsystem sftp internal-sftp -d /workspace
 EOF
 
 $SUDO tee "${MNTDIR}/etc/systemd/system/standd.service" >/dev/null << 'EOF'
@@ -118,9 +131,10 @@ $SUDO umount -lf "${MNTDIR}/proc" "${MNTDIR}/sys" "${MNTDIR}/dev"
 $SUDO umount "$MNTDIR"
 mv "$RAW_IMG" "${IMAGE_DIR}/rootfs.raw"
 chmod 0644 "${IMAGE_DIR}/rootfs.raw" "${IMAGE_DIR}/vmlinux" "${IMAGE_DIR}/initramfs.img"
+$SUDO chown -R "${TARGET_UID}:${TARGET_GID}" "$OVERSTAND_HOME"
 
 echo "==> Done!"
 echo "    Kernel    : ${IMAGE_DIR}/vmlinux"
 echo "    Initramfs : ${IMAGE_DIR}/initramfs.img"
 echo "    Rootfs    : ${IMAGE_DIR}/rootfs.raw"
-echo "Run 'overstand up ./your-project' to launch your sandbox."
+echo "Run 'overstand doctor' and then 'overstand up' inside any project directory."

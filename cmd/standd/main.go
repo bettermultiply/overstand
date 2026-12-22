@@ -43,6 +43,10 @@ func main() {
 			log.Printf("mounted virtio-fs tag=%q (ro) + OverlayFS at %s", cfg.WorkspaceTag, cfg.WorkspaceDir)
 		}
 
+		if err := guest.ConfigureWorkspaceLoginShell("/etc/passwd", "/usr/local/bin/overstand-shell", cfg.WorkspaceDir); err != nil {
+			log.Printf("warning: failed to configure workspace login shell: %v", err)
+		}
+
 		if err := guest.InstallAuthorizedKey("/root", cfg.AuthorizedKey); err != nil {
 			log.Printf("warning: failed to install authorized_keys: %v", err)
 		}
