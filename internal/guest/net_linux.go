@@ -206,3 +206,17 @@ func ServePortForward(vsockPort uint32) error {
 	}()
 	return nil
 }
+
+// SyncClock seeds the guest system clock from the host Unix timestamp when a
+// microVM boots without a CMOS RTC (avoiding 1970-01-01 TLS cert failures).
+func SyncClock(hostUnixSec int64) error {
+	if hostUnixSec <= 0 {
+		return nil
+	}
+	diff := time.Now().Unix() - hostUnixSec
+	if diff >= -5 && diff <= 5 {
+		return nil
+	}
+	tv := syscall.Timeval{Sec: hostUnixSec}
+	return syscall.Settimeofday(&tv)
+}

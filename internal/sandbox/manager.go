@@ -455,10 +455,7 @@ func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error
 	}()
 
 	// 1. Launch virtiofsd strictly with --readonly so the guest can never mutate host files.
-	sandboxMode := "namespace"
-	if os.Geteuid() != 0 {
-		sandboxMode = "none"
-	}
+	sandboxMode := detectVirtiofsdSandboxMode()
 	vfsArgs := buildVirtiofsdArgs(opts.Virtiofsd, vfsSock, absWorkDir, sandboxMode)
 	vfsPID, err := startDetachedProcess(opts.Virtiofsd, vfsArgs, st.VirtiofsdLog)
 	if err != nil {
@@ -470,7 +467,7 @@ func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error
 	err = waitForFile(sockCtx, vfsSock)
 	cancelSock()
 	if err != nil {
-		return nil, fmt.Errorf("virtiofsd socket did not appear (check %s): %w", st.VirtiofsdLog, err)
+		return nil, fmt.Errorf("virtiofsd socket did not appear: %w%s", err, formatLogTail("virtiofsd.log", st.VirtiofsdLog, 15))
 	}
 
 	// 2. Launch Cloud Hypervisor listening on apiSock.
@@ -485,14 +482,14 @@ func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error
 	err = ch.WaitReady(apiCtx)
 	cancelAPI()
 	if err != nil {
-		return nil, fmt.Errorf("cloud-hypervisor API not ready (check %s): %w", st.CHLog, err)
+		return nil, fmt.Errorf("cloud-hypervisor API not ready: %w%s", err, formatLogTail("cloud-hypervisor.log", st.CHLog, 15))
 	}
 
 	// 3. Configure and boot VM with direct kernel boot, virtio-fs (ro), vsock, and network params.
 	pubB64 := base64.RawURLEncoding.EncodeToString([]byte(pubKeyLine))
 	cmdline := fmt.Sprintf(
-		"console=ttyS0 root=/dev/vda rw quiet overstand.workspace_tag=%s overstand.ssh_port=%d overstand.net=%s overstand.net_port=%d overstand.fwd_port=%d overstand.pubkey=%s",
-		DefaultWorkspaceTag, st.SSHVsockPort, st.NetMode, st.NetVsockPort, st.FwdVsockPort, pubB64,
+		"console=ttyS0 root=/dev/vda rw quiet overstand.workspace_tag=%s overstand.ssh_port=%d overstand.net=%s overstand.net_port=%d overstand.fwd_port=%d overstand.time=%d overstand.pubkey=%s",
+		DefaultWorkspaceTag, st.SSHVsockPort, st.NetMode, st.NetVsockPort, st.FwdVsockPort, time.Now().Unix(), pubB64,
 	)
 
 	vmCfg := chclient.VmConfig{
@@ -537,10 +534,10 @@ func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error
 	}
 
 	if err := ch.CreateVM(ctx, vmCfg); err != nil {
-		return nil, fmt.Errorf("cloud-hypervisor vm.create: %w", err)
+		return nil, fmt.Errorf("cloud-hypervisor vm.create: %w%s%s", err, formatLogTail("cloud-hypervisor.log", st.CHLog, 15), formatLogTail("virtiofsd.log", st.VirtiofsdLog, 15))
 	}
 	if err := ch.BootVM(ctx); err != nil {
-		return nil, fmt.Errorf("cloud-hypervisor vm.boot: %w", err)
+		return nil, fmt.Errorf("cloud-hypervisor vm.boot: %w%s%s", err, formatLogTail("cloud-hypervisor.log", st.CHLog, 15), formatLogTail("virtiofsd.log", st.VirtiofsdLog, 15))
 	}
 
 	// 4. Persist state.json and ensure canonical `Host overstand *.overstand` in ~/.ssh/config.
@@ -576,7 +573,7 @@ func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error
 		err = waitForSSHReady(waitCtx, st.VsockSocket, st.SSHVsockPort)
 		cancelWait()
 		if err != nil {
-			return nil, fmt.Errorf("sandbox booted but SSH over vsock did not become ready (see %s): %w", st.ConsoleLog, err)
+			return nil, fmt.Errorf("sandbox booted but SSH over vsock did not become ready: %w%s", err, formatLogTail("console.log", st.ConsoleLog, 25))
 		}
 	}
 
@@ -674,7 +671,7 @@ func buildVirtiofsdArgs(binPath, sockPath, sharedDir, sandboxMode string) []stri
 		}
 	}
 	opts := fmt.Sprintf("source=%s,cache=auto", sharedDir)
-	if sandboxMode == "none" {
+	if sandboxMode == "none" || sandboxMode == "chroot" {
 		opts += ",sandbox=chroot"
 	} else {
 		opts += ",sandbox=namespace"
@@ -975,4 +972,45 @@ func resolveVirtiofsdBinary() string {
 		}
 	}
 	return "virtiofsd"
+}
+
+func formatLogTail(label, path string, maxLines int) string {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	text := strings.TrimSpace(string(raw))
+	if text == "" {
+		return ""
+	}
+	lines := strings.Split(text, "\n")
+	if len(lines) > maxLines {
+		lines = lines[len(lines)-maxLines:]
+	}
+	return fmt.Sprintf("\n--- %s (tail) ---\n%s", label, strings.Join(lines, "\n"))
+}
+
+// detectVirtiofsdSandboxMode picks the safest virtiofsd sandbox mode supported
+// by the current host environment:
+//   - non-root: "none" (unprivileged user namespaces often blocked on distros)
+//   - root on initramfs/rootfs (where pivot_root(., .) returns EINVAL): "chroot"
+//   - root on a normal mount root: "namespace"
+func detectVirtiofsdSandboxMode() string {
+	if os.Geteuid() != 0 {
+		return "none"
+	}
+	if raw, err := os.ReadFile("/proc/self/mountinfo"); err == nil {
+		rootMounts := 0
+		for _, line := range strings.Split(string(raw), "\n") {
+			fields := strings.Fields(line)
+			if len(fields) >= 5 && fields[4] == "/" {
+				rootMounts++
+			}
+		}
+		// Only a single "/" mount (initramfs rootfs) cannot pivot_root.
+		if rootMounts <= 1 {
+			return "chroot"
+		}
+	}
+	return "namespace"
 }

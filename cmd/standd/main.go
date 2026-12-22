@@ -40,6 +40,10 @@ func main() {
 
 	guest.LoadKernelModules()
 
+	if err := guest.SyncClock(cfg.HostTime); err != nil {
+		log.Printf("warning: failed to sync guest clock from host: %v", err)
+	}
+
 	if !*skipMounts {
 		guest.SetupBPFFileSystems()
 

@@ -82,3 +82,14 @@ func TestParseKernelCmdlineAndAuthorizedKey(t *testing.T) {
 		t.Fatalf("expected single host.overstand entry, got:\n%s", string(hostsRaw))
 	}
 }
+
+func TestParseKernelCmdlineHostTime(t *testing.T) {
+	cfg := ParseKernelCmdline("console=ttyS0 overstand.time=1766420911 overstand.net=user")
+	if cfg.HostTime != 1766420911 {
+		t.Fatalf("HostTime = %d, want 1766420911", cfg.HostTime)
+	}
+	cfgBad := ParseKernelCmdline("overstand.time=notanumber")
+	if cfgBad.HostTime != 0 {
+		t.Fatalf("HostTime = %d, want 0 for invalid value", cfgBad.HostTime)
+	}
+}

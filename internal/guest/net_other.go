@@ -13,3 +13,7 @@ func ServeUserNetwork(_ uint32) error {
 func ServePortForward(_ uint32) error {
 	return errors.New("guest port forwarding is only supported on Linux")
 }
+
+func SyncClock(int64) error {
+	return nil
+}

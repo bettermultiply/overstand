@@ -479,3 +479,17 @@ func TestDoctorAndPreflightGuidance(t *testing.T) {
 		t.Fatalf("expected combined preflight error with doctor hint, got:\n%v", err)
 	}
 }
+
+func TestFormatLogTail(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "virtiofsd.log")
+	if err := os.WriteFile(logPath, []byte("line1\nline2\nline3\nline4\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got := formatLogTail("virtiofsd.log", logPath, 2)
+	if !strings.Contains(got, "--- virtiofsd.log (tail) ---") || !strings.Contains(got, "line3\nline4") || strings.Contains(got, "line1") {
+		t.Fatalf("unexpected formatLogTail output: %q", got)
+	}
+	if empty := formatLogTail("missing.log", filepath.Join(t.TempDir(), "nope"), 5); empty != "" {
+		t.Fatalf("expected empty string for missing log, got %q", empty)
+	}
+}

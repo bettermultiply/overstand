@@ -27,6 +27,7 @@ type Config struct {
 	HostROMount   string
 	OverlayRoot   string
 	WorkspaceDir  string
+	HostTime      int64 // Unix seconds passed via overstand.time= to seed RTC-less microVMs
 }
 
 // DefaultConfig returns standard guest defaults matching `overstand up`.
@@ -83,6 +84,11 @@ func ParseKernelCmdline(cmdline string) Config {
 			b64 := strings.TrimPrefix(token, "overstand.pubkey=")
 			if raw, err := decodeBase64Flexible(b64); err == nil {
 				cfg.AuthorizedKey = strings.TrimSpace(string(raw))
+			}
+		case strings.HasPrefix(token, "overstand.time="):
+			v := strings.TrimPrefix(token, "overstand.time=")
+			if ts, err := strconv.ParseInt(v, 10, 64); err == nil && ts > 0 {
+				cfg.HostTime = ts
 			}
 		}
 	}
