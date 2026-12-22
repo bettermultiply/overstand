@@ -13,6 +13,10 @@ import (
 const (
 	// DefaultSSHVsockPort is the guest AF_VSOCK port where standd bridges to 127.0.0.1:22.
 	DefaultSSHVsockPort uint32 = 2222
+	// DefaultNetVsockPort is the guest AF_VSOCK port carrying length-prefixed IPv4 packets for eth0.
+	DefaultNetVsockPort uint32 = 2223
+	// DefaultFwdVsockPort is the guest AF_VSOCK port handling host-to-guest TCP port forwarding.
+	DefaultFwdVsockPort uint32 = 2224
 )
 
 type closeWriter interface {
@@ -129,6 +133,8 @@ func ProxyConns(a, b io.ReadWriteCloser) {
 		_, _ = io.Copy(b, a)
 		if cw, ok := b.(closeWriter); ok {
 			_ = cw.CloseWrite()
+		} else {
+			_ = b.Close()
 		}
 	}()
 
@@ -137,6 +143,8 @@ func ProxyConns(a, b io.ReadWriteCloser) {
 		_, _ = io.Copy(a, b)
 		if cw, ok := a.(closeWriter); ok {
 			_ = cw.CloseWrite()
+		} else {
+			_ = a.Close()
 		}
 	}()
 

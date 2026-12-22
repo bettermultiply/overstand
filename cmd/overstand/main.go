@@ -8,54 +8,67 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"text/tabwriter"
 	"time"
 
+	"github.com/bettermultiply/overstand/internal/netstack"
 	"github.com/bettermultiply/overstand/internal/sandbox"
 	"github.com/bettermultiply/overstand/internal/vsock"
 )
 
-const version = "v0.2.0"
+const version = "v0.3.0"
+
+// multiStringFlag allows repeating a flag like `-p 8080:80 -p 3000:3000`.
+type multiStringFlag []string
+
+func (m *multiStringFlag) String() string { return strings.Join(*m, ",") }
+func (m *multiStringFlag) Set(v string) error {
+	*m = append(*m, v)
+	return nil
+}
 
 func main() {
 	if len(os.Args) < 2 {
 		printUsage(os.Stdout)
-		os.Exit(0)
+		os.Exit(1)
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	sub := os.Args[1]
+	cmd := os.Args[1]
 	args := os.Args[2:]
 
 	var err error
-	switch sub {
+	switch cmd {
 	case "up":
 		err = runUp(ctx, args)
-	case "down", "rm", "stop":
+	case "down":
 		err = runDown(ctx, args)
-	case "list", "ls", "ps":
+	case "list", "ls":
 		err = runList(ctx, args)
 	case "logs":
 		err = runLogs(ctx, args)
+	case "env":
+		err = runEnv(ctx, args)
 	case "template", "tpl":
 		err = runTemplate(ctx, args)
 	case "doctor", "check":
 		err = runDoctor(args)
 	case "dial":
 		err = runDial(ctx, args)
+	case "net-daemon":
+		err = runNetDaemon(ctx, args)
 	case "version", "--version", "-v":
 		fmt.Printf("overstand %s\n", version)
-		return
-	case "help", "--help", "-h":
+	case "help", "-h", "--help":
 		printUsage(os.Stdout)
-		return
 	default:
-		fmt.Fprintf(os.Stderr, "unknown command %q\n\n", sub)
+		fmt.Fprintf(os.Stderr, "unknown command %q\n\n", cmd)
 		printUsage(os.Stderr)
-		os.Exit(2)
+		os.Exit(1)
 	}
 
 	if err != nil {
@@ -65,48 +78,64 @@ func main() {
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprintf(w, `overstand %s — Lightweight Cloud Hypervisor sandbox manager for AI agents
+	fmt.Fprintf(w, `overstand %s — Lightweight full-featured Cloud Hypervisor sandbox manager for AI agents
 
 Usage:
-  overstand doctor [--json]               Verify KVM, VMM binaries, SSH routing, and guest images
-  overstand up [work-dir] [flags]         Ensure an isolated sandbox is running for work-dir (idempotent)
-  overstand list [--json]                 List active sandboxes
-  overstand down [name] [--all]           Destroy the sandbox for the current directory (or --all)
-  overstand logs [name]                   Show guest serial console log
-  overstand template <save|list|rm> ...   Save and reuse customized local sandbox templates
+  overstand doctor [--json]                    Verify KVM, VMM binaries, SSH routing, and guest images
+  overstand up [work-dir] [flags]              Start or reuse an isolated sandbox (supports --name, --new, --net, -p)
+  overstand list [--json]                      List active sandboxes and their direct SSH aliases
+  overstand env [name]                         Print 'export OVERSTAND_INSTANCE=<name>' for shell/agent binding
+  overstand down [name] [--all]                Destroy the sandbox for the current directory (or --all)
+  overstand logs [name]                        Show guest serial console log
+  overstand template <build|save|list|rm> ...  Build (Overstandfile) or save reusable local templates
 
 Quickstart:
-  1. overstand doctor                     Check prerequisites (run 'sudo ./scripts/build-guest-image.sh' if base image is missing)
-  2. overstand up                         Start a sandbox bound to the current directory
-  3. ssh overstand                        Connect directly into /workspace via standard SSH
-  4. overstand template save --as dev --stop   (Optional) Save your configured environment as a reusable template
+  1. overstand doctor                          Check prerequisites
+  2. overstand up                              Start a networked sandbox bound to the current directory
+  3. ssh overstand                             Connect directly into /workspace via standard SSH
+  4. overstand up --name issue-42              Run a parallel sandbox in the same repo (connect via: ssh issue-42.overstand)
+  5. overstand template build -f templates/ebpf.Overstandfile --as ebpf   Build a reusable toolchain template
 `, version)
 }
 
 func runUp(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("up", flag.ContinueOnError)
 	var (
-		name      = fs.String("name", "", "Optional explicit sandbox name (defaults to an ID derived from work-dir)")
+		name      = fs.String("name", "", "Explicit sandbox name (enables parallel sandboxes in the same directory)")
+		newInst   = fs.Bool("new", false, "Create a new parallel sandbox for work-dir with an auto-generated name")
 		workDir   = fs.String("work-dir", "", "Host directory to mount read-only under OverlayFS /workspace")
 		template  = fs.String("template", "", "Saved local template name (or set OVERSTAND_TEMPLATE)")
 		recreate  = fs.Bool("recreate", false, "Destroy and recreate the sandbox if already running")
 		cpus      = fs.Int("cpus", 0, "Number of virtual CPUs (default: 2 or template default)")
 		memoryMiB = fs.Int64("memory", 0, "Guest RAM in MiB (default: 2048 or template default)")
+		netMode   = fs.String("net", "user", "Network mode: 'user' (rootless full outbound internet) or 'none' (offline)")
 		kernel    = fs.String("kernel", "", "Path to guest vmlinux/bzImage")
 		initramfs = fs.String("initramfs", "", "Optional path to guest initramfs")
 		rootfs    = fs.String("rootfs", "", "Path to base raw rootfs image")
-		netTap    = fs.String("net-tap", "", "Optional host TAP interface name for guest network access")
-		noWait    = fs.Bool("no-wait", false, "Do not wait for guest SSH over vsock readiness")
+		noWait    = fs.Bool("no-wait", false, "Return immediately after vm.boot without waiting for SSH readiness")
 		timeout   = fs.Duration("timeout", 25*time.Second, "Boot & SSH readiness timeout")
+		pubFlags  multiStringFlag
 	)
+	fs.Var(&pubFlags, "p", "Publish guest port to host: [hostIP:]hostPort:guestPort (repeatable)")
+	fs.Var(&pubFlags, "publish", "Publish guest port to host: [hostIP:]hostPort:guestPort (repeatable)")
 
 	boolFlags := map[string]bool{
 		"--no-wait": true, "-no-wait": true,
 		"--recreate": true, "-recreate": true,
+		"--new": true, "-new": true,
 		"-h": true, "--help": true,
 	}
 	if err := fs.Parse(reorderFlagsFirst(args, boolFlags)); err != nil {
 		return err
+	}
+
+	var ports []netstack.PortMapping
+	for _, raw := range pubFlags {
+		pm, err := netstack.ParsePortMapping(raw)
+		if err != nil {
+			return err
+		}
+		ports = append(ports, pm)
 	}
 
 	targetDir := *workDir
@@ -124,15 +153,17 @@ func runUp(ctx context.Context, args []string) error {
 
 	st, err := mgr.Up(ctx, sandbox.UpOptions{
 		Name:           *name,
+		NewInstance:    *newInst,
 		WorkDir:        targetDir,
 		Template:       *template,
 		Recreate:       *recreate,
 		CPUs:           *cpus,
 		MemoryMiB:      *memoryMiB,
+		NetMode:        *netMode,
+		Ports:          ports,
 		KernelPath:     *kernel,
 		InitramfsPath:  *initramfs,
 		BaseRootfsPath: *rootfs,
-		NetTap:         *netTap,
 		WaitSSH:        !*noWait,
 		WaitTimeout:    *timeout,
 	})
@@ -140,8 +171,10 @@ func runUp(ctx context.Context, args []string) error {
 		return err
 	}
 
+	directAlias := sandbox.DirectSSHAlias(st.Name)
 	if st.ReusedExisting {
-		fmt.Printf("Sandbox already running for %s (connect via: ssh %s; pass --recreate to reset).\n", st.WorkDir, st.SSHAlias)
+		fmt.Printf("Sandbox %q already running for %s (connect via: ssh %s or ssh %s; pass --recreate to reset or --new for a parallel sandbox).\n",
+			st.Name, st.WorkDir, st.SSHAlias, directAlias)
 		return nil
 	}
 
@@ -150,13 +183,21 @@ func runUp(ctx context.Context, args []string) error {
 		sourceLabel = fmt.Sprintf("template %q", st.Template)
 	}
 
-	fmt.Printf("Sandbox is ready!\n")
-	fmt.Printf("  Connect  : ssh %s  (starts directly in /workspace)\n", st.SSHAlias)
+	fmt.Printf("Sandbox %q is ready!\n", st.Name)
+	fmt.Printf("  Connect  : ssh %s   (direct: ssh %s)\n", st.SSHAlias, directAlias)
+	fmt.Printf("  Bind env : export OVERSTAND_INSTANCE=%s\n", st.Name)
 	fmt.Printf("  Workspace: %s -> /workspace (virtio-fs ro + guest OverlayFS)\n", st.WorkDir)
-	fmt.Printf("  Image    : %s (%d vCPU, %d MiB RAM)\n", sourceLabel, st.CPUs, st.MemoryMiB)
+	fmt.Printf("  Runtime  : %s (%d vCPU, %d MiB RAM, net=%s)\n", sourceLabel, st.CPUs, st.MemoryMiB, st.NetMode)
+	if len(st.Ports) > 0 {
+		var ps []string
+		for _, p := range st.Ports {
+			ps = append(ps, p.String())
+		}
+		fmt.Printf("  Ports    : %s\n", strings.Join(ps, ", "))
+	}
 
 	if templates, _ := mgr.ListTemplates(); len(templates) == 0 {
-		fmt.Printf("  Tip      : Customize inside `ssh overstand`, then run `overstand template save --as dev --stop` to reuse it.\n")
+		fmt.Printf("  Tip      : Build reusable toolchains with `overstand template build -f templates/ebpf.Overstandfile --as ebpf` or save this VM via `overstand template save --as dev --stop`.\n")
 	}
 	return nil
 }
@@ -166,7 +207,7 @@ func runDown(ctx context.Context, args []string) error {
 	var (
 		name     = fs.String("name", "", "Optional explicit sandbox name (defaults to current directory's sandbox)")
 		all      = fs.Bool("all", false, "Destroy all sandboxes")
-		cleanSSH = fs.Bool("clean-ssh", false, "Also remove the managed 'Host overstand' block from ~/.ssh/config")
+		cleanSSH = fs.Bool("clean-ssh", false, "Also remove the managed 'Host overstand *.overstand' block from ~/.ssh/config")
 	)
 	boolFlags := map[string]bool{
 		"--all": true, "-all": true,
@@ -207,7 +248,7 @@ func runDown(ctx context.Context, args []string) error {
 	if err != nil {
 		if *cleanSSH {
 			_ = mgr.RemoveSSHConfig()
-			fmt.Println("Removed managed 'Host overstand' block from SSH config.")
+			fmt.Println("Removed managed 'Host overstand *.overstand' block from SSH config.")
 			return nil
 		}
 		return err
@@ -219,15 +260,14 @@ func runDown(ctx context.Context, args []string) error {
 	if *cleanSSH {
 		_ = mgr.RemoveSSHConfig()
 	}
-	fmt.Printf("Sandbox for %s destroyed.\n", st.WorkDir)
+	fmt.Printf("Sandbox %q (%s) destroyed.\n", st.Name, st.WorkDir)
 	return nil
 }
 
 func runList(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("list", flag.ContinueOnError)
 	asJSON := fs.Bool("json", false, "Output JSON")
-	boolFlags := map[string]bool{"--json": true, "-json": true, "-h": true, "--help": true}
-	if err := fs.Parse(reorderFlagsFirst(args, boolFlags)); err != nil {
+	if err := fs.Parse(reorderFlagsFirst(args, map[string]bool{"--json": true, "-json": true, "-h": true, "--help": true})); err != nil {
 		return err
 	}
 
@@ -252,7 +292,7 @@ func runList(ctx context.Context, args []string) error {
 	}
 
 	tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "NAME\tSTATUS\tTEMPLATE\tCPUS\tMEM(MiB)\tWORK DIR\tAGE")
+	fmt.Fprintln(tw, "NAME\tSSH HOST\tSTATUS\tNET\tPORTS\tTEMPLATE\tWORK DIR\tAGE")
 	now := time.Now()
 	for _, it := range items {
 		age := now.Sub(it.CreatedAt).Round(time.Second)
@@ -260,10 +300,52 @@ func runList(ctx context.Context, args []string) error {
 		if tpl == "" {
 			tpl = "-"
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%d\t%d\t%s\t%s\n",
-			it.Name, it.Status, tpl, it.CPUs, it.MemoryMiB, it.WorkDir, age)
+		netMode := it.NetMode
+		if netMode == "" {
+			netMode = "user"
+		}
+		portsStr := "-"
+		if len(it.Ports) > 0 {
+			ps := make([]string, 0, len(it.Ports))
+			for _, p := range it.Ports {
+				ps = append(ps, p.String())
+			}
+			portsStr = strings.Join(ps, ",")
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+			it.Name, sandbox.DirectSSHAlias(it.Name), it.Status, netMode, portsStr, tpl, it.WorkDir, age)
 	}
 	return tw.Flush()
+}
+
+func runEnv(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("env", flag.ContinueOnError)
+	unset := fs.Bool("unset", false, "Print 'unset OVERSTAND_INSTANCE'")
+	if err := fs.Parse(reorderFlagsFirst(args, map[string]bool{"--unset": true, "-unset": true, "-h": true, "--help": true})); err != nil {
+		return err
+	}
+	if *unset {
+		fmt.Println("unset OVERSTAND_INSTANCE")
+		return nil
+	}
+	target := ""
+	if fs.NArg() > 0 {
+		target = fs.Arg(0)
+	}
+	mgr, err := sandbox.NewDefaultManager()
+	if err != nil {
+		return err
+	}
+	st, err := mgr.ResolveInstance(ctx, sandbox.ResolveOptions{
+		ExplicitTarget: target,
+		EnvInstance:    os.Getenv("OVERSTAND_INSTANCE"),
+		RunningOnly:    true,
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Printf("export OVERSTAND_INSTANCE=%s\n", st.Name)
+	return nil
 }
 
 func runLogs(ctx context.Context, args []string) error {
@@ -309,6 +391,8 @@ func runTemplate(ctx context.Context, args []string) error {
 	rest := args[1:]
 
 	switch sub {
+	case "build":
+		return runTemplateBuild(ctx, rest)
 	case "save":
 		return runTemplateSave(ctx, rest)
 	case "list", "ls":
@@ -326,16 +410,75 @@ func runTemplate(ctx context.Context, args []string) error {
 
 func printTemplateUsage(w io.Writer) {
 	fmt.Fprintf(w, `Usage:
+  overstand template build -f <Overstandfile> --as <name> [--force] [--net user|none] [--desc "..."]
   overstand template save [instance] --as <name> [--stop] [--force] [--desc "..."]
   overstand template list [--json]
   overstand template rm <name>
 
-Workflow for creating your first template:
-  1. overstand up
-  2. ssh overstand              # install toolchains / dotfiles inside the VM
-  3. overstand template save --as dev --stop
-  4. export OVERSTAND_TEMPLATE=dev   # or pass --template dev on 'overstand up'
+Examples:
+  # Declarative build (Dockerfile-style, recommended)
+  overstand template build -f templates/ebpf.Overstandfile --as ebpf
+
+  # Interactive snapshot
+  overstand up
+  ssh overstand              # install toolchains / dotfiles inside the VM
+  overstand template save --as dev --stop
+  export OVERSTAND_TEMPLATE=dev
 `)
+}
+
+func runTemplateBuild(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("template build", flag.ContinueOnError)
+	var (
+		filePath  = fs.String("f", "Overstandfile", "Path to Overstandfile")
+		fileLong  = fs.String("file", "", "Path to Overstandfile")
+		asName    = fs.String("as", "", "Template name to save as (required)")
+		desc      = fs.String("desc", "", "Optional short description (overrides DESC)")
+		force     = fs.Bool("force", false, "Overwrite existing template with the same name")
+		netMode   = fs.String("net", "user", "Network mode during build (user | none)")
+		cpus      = fs.Int("cpus", 0, "Override build/default vCPUs")
+		memoryMiB = fs.Int64("memory", 0, "Override build/default RAM in MiB")
+		timeout   = fs.Duration("timeout", 45*time.Second, "Boot & SSH readiness timeout")
+	)
+	boolFlags := map[string]bool{
+		"--force": true, "-force": true,
+		"-h": true, "--help": true,
+	}
+	if err := fs.Parse(reorderFlagsFirst(args, boolFlags)); err != nil {
+		return err
+	}
+
+	recipePath := *filePath
+	if *fileLong != "" {
+		recipePath = *fileLong
+	}
+	if *asName == "" {
+		return fmt.Errorf("missing required flag --as <template-name> (e.g. `overstand template build -f templates/ebpf.Overstandfile --as ebpf`)")
+	}
+
+	mgr, err := sandbox.NewDefaultManager()
+	if err != nil {
+		return err
+	}
+	meta, err := mgr.BuildTemplate(ctx, sandbox.BuildTemplateOptions{
+		RecipePath:   recipePath,
+		TemplateName: *asName,
+		Description:  *desc,
+		Force:        *force,
+		NetMode:      *netMode,
+		CPUs:         *cpus,
+		MemoryMiB:    *memoryMiB,
+		WaitTimeout:  *timeout,
+		Output:       os.Stdout,
+	})
+	if err != nil {
+		return err
+	}
+
+	fmt.Printf("Built template %q (%s)\n", meta.Name, meta.RootfsPath)
+	fmt.Printf("  Use it once : overstand up --template %s\n", meta.Name)
+	fmt.Printf("  Make default: export OVERSTAND_TEMPLATE=%s\n", meta.Name)
+	return nil
 }
 
 func runTemplateSave(ctx context.Context, args []string) error {
@@ -411,7 +554,7 @@ func runTemplateList(args []string) error {
 
 	if len(templates) == 0 {
 		fmt.Println("No saved templates yet.")
-		fmt.Println("Create one by running `overstand up`, customizing via `ssh overstand`, then `overstand template save --as dev --stop`.")
+		fmt.Println("Build one declaratively (`overstand template build -f templates/ebpf.Overstandfile --as ebpf`) or snapshot a sandbox (`overstand template save --as dev --stop`).")
 		return nil
 	}
 
@@ -479,7 +622,7 @@ func runDoctor(args []string) error {
 }
 
 // runDial is a plumbing subcommand used by OpenSSH ProxyCommand (`overstand dial %h --port 2222`).
-// It transparently resolves the target sandbox using OVERSTAND_INSTANCE -> cwd prefix -> single running instance.
+// It supports both `ssh overstand` (context-routed) and `ssh <name>.overstand` (direct routing).
 func runDial(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("dial", flag.ContinueOnError)
 	port := fs.Uint("port", uint(vsock.DefaultSSHVsockPort), "Target guest AF_VSOCK port")
@@ -511,38 +654,43 @@ func runDial(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	defer conn.Close()
+
 	return vsock.ProxyStdio(os.Stdin, os.Stdout, conn)
 }
 
-// reorderFlagsFirst allows positional arguments and flags in any order
-// (e.g., `overstand up ./repo --cpus 4` as well as `overstand up --cpus 4 ./repo`).
+// runNetDaemon is an internal detached helper spawned by `overstand up` to provide
+// rootless user-space IPv4 networking (gVisor netstack) and host-to-guest port forwarding.
+func runNetDaemon(ctx context.Context, args []string) error {
+	if len(args) == 0 {
+		return fmt.Errorf("usage: overstand net-daemon <instance-name>")
+	}
+	mgr, err := sandbox.NewDefaultManager()
+	if err != nil {
+		return err
+	}
+	return mgr.RunNetDaemon(ctx, args[0])
+}
+
+// reorderFlagsFirst allows positional args (like `overstand up ./myrepo --cpus 4`) to work
+// seamlessly with Go's standard library flag.FlagSet.
 func reorderFlagsFirst(args []string, boolFlags map[string]bool) []string {
-	var flags, pos []string
+	var flags, positional []string
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if a == "--" {
-			pos = append(pos, args[i:]...)
+			positional = append(positional, args[i+1:]...)
 			break
 		}
-		if len(a) > 1 && a[0] == '-' {
+		if strings.HasPrefix(a, "-") && a != "-" {
 			flags = append(flags, a)
-			// If flag doesn't contain '=' and isn't boolean, consume its value token too.
-			if !boolFlags[a] && !containsByte(a, '=') && i+1 < len(args) {
+			if !strings.Contains(a, "=") && !boolFlags[a] && i+1 < len(args) {
 				i++
 				flags = append(flags, args[i])
 			}
-		} else {
-			pos = append(pos, a)
+			continue
 		}
+		positional = append(positional, a)
 	}
-	return append(flags, pos...)
-}
-
-func containsByte(s string, b byte) bool {
-	for i := 0; i < len(s); i++ {
-		if s[i] == b {
-			return true
-		}
-	}
-	return false
+	return append(flags, positional...)
 }

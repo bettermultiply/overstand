@@ -1,0 +1,11 @@
+# Node.js development template
+# Build with: overstand template build -f templates/node.Overstandfile --as node
+FROM base
+DESC "Node.js & npm development environment"
+CPUS 2
+MEMORY 2048
+
+RUN apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      build-essential nodejs npm && \
+    rm -rf /var/lib/apt/lists/*

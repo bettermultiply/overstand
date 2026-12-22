@@ -10,7 +10,8 @@ import (
 
 // HostEntry describes a managed SSH config stanza for an overstand sandbox.
 type HostEntry struct {
-	Alias        string // e.g., "overstand" or "overstand-dev"
+	Alias        string // Marker identity, e.g. "overstand"
+	HostPattern  string // SSH Host pattern; defaults to "overstand *.overstand" when Alias == "overstand"
 	User         string // default "root"
 	IdentityFile string // path to generated ed25519 private key
 	OverstandBin string // absolute path to overstand binary for ProxyCommand
@@ -35,6 +36,14 @@ func RenderBlock(e HostEntry) string {
 	if port == 0 {
 		port = 2222
 	}
+	pattern := strings.TrimSpace(e.HostPattern)
+	if pattern == "" {
+		if e.Alias == "overstand" {
+			pattern = "overstand *.overstand"
+		} else {
+			pattern = e.Alias
+		}
+	}
 	return fmt.Sprintf(`%s
 Host %s
     User %s
@@ -44,7 +53,7 @@ Host %s
     StrictHostKeyChecking no
     UserKnownHostsFile /dev/null
     LogLevel ERROR
-%s`, beginMarker(e.Alias), e.Alias, user, e.IdentityFile, e.OverstandBin, port, endMarker(e.Alias))
+%s`, beginMarker(e.Alias), pattern, user, e.IdentityFile, e.OverstandBin, port, endMarker(e.Alias))
 }
 
 // UpsertHost inserts or replaces the managed SSH config block for entry.Alias in configPath.

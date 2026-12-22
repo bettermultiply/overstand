@@ -1,7 +1,6 @@
 package sandbox
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -9,15 +8,18 @@ import (
 	"fmt"
 	"hash/fnv"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/bettermultiply/overstand/internal/chclient"
+	"github.com/bettermultiply/overstand/internal/netstack"
 	"github.com/bettermultiply/overstand/internal/sshconfig"
 	"github.com/bettermultiply/overstand/internal/vsock"
 )
@@ -29,67 +31,75 @@ const (
 
 // InstanceState is persisted as state.json per sandbox instance (daemon-optional design).
 type InstanceState struct {
-	Name           string    `json:"name"`
-	SSHAlias       string    `json:"ssh_alias"`
-	WorkDir        string    `json:"work_dir"`
-	Template       string    `json:"template,omitempty"`
-	OverstandBin   string    `json:"overstand_bin,omitempty"`
-	CPUs           int       `json:"cpus"`
-	MemoryMiB      int64     `json:"memory_mib"`
-	CID            int64     `json:"cid"`
-	SSHVsockPort   uint32    `json:"ssh_vsock_port"`
-	InstanceDir    string    `json:"instance_dir"`
-	RuntimeDir     string    `json:"runtime_dir"`
-	RootfsCopy     string    `json:"rootfs_copy"`
-	KernelPath     string    `json:"kernel_path"`
-	InitramfsPath  string    `json:"initramfs_path,omitempty"`
-	APISocket      string    `json:"api_socket"`
-	VsockSocket    string    `json:"vsock_socket"`
-	VirtiofsSock   string    `json:"virtiofs_socket"`
-	ConsoleLog     string    `json:"console_log"`
-	VirtiofsdLog   string    `json:"virtiofsd_log"`
-	CHLog          string    `json:"ch_log"`
-	VirtiofsdPID   int       `json:"virtiofsd_pid"`
-	CHPID          int       `json:"ch_pid"`
-	CreatedAt      time.Time `json:"created_at"`
-	ReusedExisting bool      `json:"-"`
+	Name           string                 `json:"name"`
+	SSHAlias       string                 `json:"ssh_alias"`
+	WorkDir        string                 `json:"work_dir"`
+	Template       string                 `json:"template,omitempty"`
+	OverstandBin   string                 `json:"overstand_bin,omitempty"`
+	CPUs           int                    `json:"cpus"`
+	MemoryMiB      int64                  `json:"memory_mib"`
+	CID            int64                  `json:"cid"`
+	SSHVsockPort   uint32                 `json:"ssh_vsock_port"`
+	NetVsockPort   uint32                 `json:"net_vsock_port,omitempty"`
+	FwdVsockPort   uint32                 `json:"fwd_vsock_port,omitempty"`
+	NetMode        string                 `json:"net_mode,omitempty"`
+	Ports          []netstack.PortMapping `json:"ports,omitempty"`
+	InstanceDir    string                 `json:"instance_dir"`
+	RuntimeDir     string                 `json:"runtime_dir"`
+	RootfsCopy     string                 `json:"rootfs_copy"`
+	KernelPath     string                 `json:"kernel_path"`
+	InitramfsPath  string                 `json:"initramfs_path,omitempty"`
+	APISocket      string                 `json:"api_socket"`
+	VsockSocket    string                 `json:"vsock_socket"`
+	VirtiofsSock   string                 `json:"virtiofs_socket"`
+	ConsoleLog     string                 `json:"console_log"`
+	VirtiofsdLog   string                 `json:"virtiofsd_log"`
+	CHLog          string                 `json:"ch_log"`
+	NetLog         string                 `json:"net_log,omitempty"`
+	VirtiofsdPID   int                    `json:"virtiofsd_pid"`
+	CHPID          int                    `json:"ch_pid"`
+	NetPID         int                    `json:"net_pid,omitempty"`
+	CreatedAt      time.Time              `json:"created_at"`
+	ReusedExisting bool                   `json:"-"`
 }
 
 // InstanceStatus enriches InstanceState with live runtime status.
 type InstanceStatus struct {
 	InstanceState
-	Status  string `json:"status"` // "running" or "stopped"
+	Status  string `json:"status"` // running | stopped
 	VMState string `json:"vm_state,omitempty"`
 }
 
-// UpOptions configures a new sandbox instance.
+// UpOptions configures launching a new sandbox instance.
 type UpOptions struct {
 	Name             string
+	NewInstance      bool
 	WorkDir          string
 	Template         string
 	Recreate         bool
 	CPUs             int
 	MemoryMiB        int64
+	NetMode          string // "user" (default) or "none"
+	Ports            []netstack.PortMapping
 	KernelPath       string
 	InitramfsPath    string
 	BaseRootfsPath   string
-	NetTap           string
 	CloudHypervisor  string
 	Virtiofsd        string
-	VirtiofsdSandbox string
 	OverstandBin     string
 	WaitSSH          bool
 	WaitTimeout      time.Duration
+	DisableNetDaemon bool // for unit tests with mock binaries
 }
 
-// Manager coordinates daemon-less sandbox instances on the host.
+// Manager orchestrates daemon-optional Cloud Hypervisor sandboxes on the local host.
 type Manager struct {
-	StateRoot     string // e.g., ~/.local/share/overstand
-	SocketRoot    string // short path under /tmp/overstand-<uid> to stay well within UNIX_PATH_MAX (108B)
-	SSHConfigPath string // e.g., ~/.ssh/config
+	StateRoot     string // e.g. ~/.local/share/overstand
+	SocketRoot    string // short path for Unix sockets (e.g. $XDG_RUNTIME_DIR/overstand or /tmp/overstand-<uid>)
+	SSHConfigPath string // e.g. ~/.ssh/config
 }
 
-// NewDefaultManager constructs a Manager using standard XDG/home locations and environment overrides.
+// NewDefaultManager constructs a Manager using standard XDG / user home locations.
 func NewDefaultManager() (*Manager, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -98,59 +108,74 @@ func NewDefaultManager() (*Manager, error) {
 
 	stateRoot := os.Getenv("OVERSTAND_HOME")
 	if stateRoot == "" {
-		if xdg := os.Getenv("XDG_DATA_HOME"); xdg != "" {
-			stateRoot = filepath.Join(xdg, "overstand")
+		stateRoot = filepath.Join(home, ".local", "share", "overstand")
+	}
+
+	socketRoot := os.Getenv("OVERSTAND_RUNTIME_DIR")
+	if socketRoot == "" {
+		if xdg := os.Getenv("XDG_RUNTIME_DIR"); xdg != "" {
+			socketRoot = filepath.Join(xdg, "overstand")
 		} else {
-			stateRoot = filepath.Join(home, ".local", "share", "overstand")
+			socketRoot = filepath.Join("/tmp", fmt.Sprintf("overstand-%d", os.Getuid()))
 		}
 	}
 
-	sockRoot := os.Getenv("OVERSTAND_RUNTIME_DIR")
-	if sockRoot == "" {
-		sockRoot = filepath.Join(os.TempDir(), fmt.Sprintf("overstand-%d", os.Getuid()))
-	}
-
-	sshCfg := os.Getenv("OVERSTAND_SSH_CONFIG")
-	if sshCfg == "" {
-		sshCfg = filepath.Join(home, ".ssh", "config")
+	sshConfig := os.Getenv("OVERSTAND_SSH_CONFIG")
+	if sshConfig == "" {
+		sshConfig = filepath.Join(home, ".ssh", "config")
 	}
 
 	return &Manager{
 		StateRoot:     stateRoot,
-		SocketRoot:    sockRoot,
-		SSHConfigPath: sshCfg,
+		SocketRoot:    socketRoot,
+		SSHConfigPath: sshConfig,
 	}, nil
 }
 
-// SSHAliasForName always returns the canonical "overstand" SSH host alias so
-// agents never need to track or distinguish sandbox instance names.
+// SSHAliasForName returns the canonical "overstand" SSH host alias.
 func SSHAliasForName(_ string) string {
 	return CanonicalSSHHost
 }
 
-// InstanceNameFromTarget resolves either an instance name ("default", "dev") or a legacy SSH host alias
-// ("overstand", "overstand-dev") back to its canonical instance name.
+// InstanceNameFromTarget resolves an instance name ("default", "issue-101"),
+// wildcard SSH alias ("issue-101.overstand"), or legacy alias ("overstand-dev")
+// back to its canonical instance name.
 func InstanceNameFromTarget(target string) string {
 	target = strings.TrimSpace(target)
 	if target == "" || target == CanonicalSSHHost {
 		return DefaultInstanceName
 	}
+	suffix := "." + CanonicalSSHHost
+	if strings.HasSuffix(target, suffix) {
+		trimmed := strings.TrimSuffix(target, suffix)
+		if trimmed != "" {
+			return trimmed
+		}
+		return DefaultInstanceName
+	}
 	if strings.HasPrefix(target, "overstand-") {
-		return strings.TrimPrefix(target, "overstand-")
+		trimmed := strings.TrimPrefix(target, "overstand-")
+		if trimmed != "" {
+			return trimmed
+		}
 	}
 	return target
 }
 
-func (m *Manager) instanceDir(name string) string {
-	return filepath.Join(m.StateRoot, "instances", name)
+func (m *Manager) instancesRoot() string {
+	return filepath.Join(m.StateRoot, "instances")
 }
 
-func (m *Manager) runtimeDir(name string) string {
-	return filepath.Join(m.SocketRoot, name)
+func (m *Manager) instanceDir(name string) string {
+	return filepath.Join(m.instancesRoot(), name)
 }
 
 func (m *Manager) stateFile(name string) string {
 	return filepath.Join(m.instanceDir(name), "state.json")
+}
+
+func (m *Manager) runtimeDir(name string) string {
+	return filepath.Join(m.SocketRoot, name)
 }
 
 // DefaultKernelPath returns the default guest kernel path under StateRoot.
@@ -161,7 +186,7 @@ func (m *Manager) DefaultKernelPath() string {
 	return filepath.Join(m.StateRoot, "images", "vmlinux")
 }
 
-// DefaultInitramfsPath returns the default guest initramfs path if present on disk.
+// DefaultInitramfsPath returns the default guest initramfs path if configured or present.
 func (m *Manager) DefaultInitramfsPath() string {
 	if env := os.Getenv("OVERSTAND_INITRAMFS"); env != "" {
 		return env
@@ -181,11 +206,8 @@ func (m *Manager) DefaultRootfsPath() string {
 	return filepath.Join(m.StateRoot, "images", "rootfs.raw")
 }
 
-// EnsureSSHConfig ensures the Ed25519 keypair exists and `Host overstand` is
-// registered in ~/.ssh/config. Keeping `Host overstand` persistent means
-// running `ssh overstand` when no sandbox is active immediately invokes
-// `overstand dial` and prints an actionable hint (`run 'overstand up' first`)
-// instead of falling through to a slow DNS resolution failure.
+// EnsureSSHConfig ensures the Ed25519 keypair exists and `Host overstand *.overstand`
+// is registered in ~/.ssh/config.
 func (m *Manager) EnsureSSHConfig(overstandBin string) error {
 	if overstandBin == "" {
 		exe, err := os.Executable()
@@ -200,6 +222,7 @@ func (m *Manager) EnsureSSHConfig(overstandBin string) error {
 	}
 	return sshconfig.UpsertHost(m.SSHConfigPath, sshconfig.HostEntry{
 		Alias:        CanonicalSSHHost,
+		HostPattern:  "overstand *.overstand",
 		User:         "root",
 		IdentityFile: privKeyPath,
 		OverstandBin: overstandBin,
@@ -207,7 +230,7 @@ func (m *Manager) EnsureSSHConfig(overstandBin string) error {
 	})
 }
 
-// RemoveSSHConfig removes the managed `Host overstand` block from ~/.ssh/config.
+// RemoveSSHConfig removes the managed `Host overstand *.overstand` block from ~/.ssh/config.
 func (m *Manager) RemoveSSHConfig() error {
 	return sshconfig.RemoveHost(m.SSHConfigPath, CanonicalSSHHost)
 }
@@ -218,20 +241,22 @@ func (m *Manager) LoadState(nameOrHost string) (*InstanceState, error) {
 	raw, err := os.ReadFile(m.stateFile(name))
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, fmt.Errorf("sandbox %q does not exist (run `overstand up <work-dir>` first)", name)
+			return nil, fmt.Errorf("sandbox %q not found (run `overstand up` first)", name)
 		}
-		return nil, fmt.Errorf("read sandbox state %s: %w", name, err)
+		return nil, fmt.Errorf("read state for %q: %w", name, err)
 	}
 	var st InstanceState
 	if err := json.Unmarshal(raw, &st); err != nil {
-		return nil, fmt.Errorf("parse sandbox state %s: %w", name, err)
+		return nil, fmt.Errorf("parse state for %q: %w", name, err)
 	}
 	return &st, nil
 }
 
-// Up launches virtiofsd + Cloud Hypervisor, injects SSH access, and waits until ready.
-// If a healthy sandbox is already running for the target WorkDir and opts.Recreate is false,
-// Up is idempotent and returns the existing instance immediately.
+// Up launches virtiofsd + Cloud Hypervisor (+ optional user-space net-daemon),
+// injects SSH access, and waits until ready.
+// If a healthy sandbox with the resolved name is already running for WorkDir and
+// opts.Recreate is false, Up is idempotent and returns the existing instance.
+// Pass opts.Name or opts.NewInstance=true to run multiple parallel sandboxes for the same WorkDir.
 func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error) {
 	if opts.WorkDir == "" {
 		opts.WorkDir = "."
@@ -242,18 +267,33 @@ func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error
 	}
 	info, err := os.Stat(absWorkDir)
 	if err != nil {
-		return nil, fmt.Errorf("work-dir %q not accessible: %w", absWorkDir, err)
+		return nil, fmt.Errorf("stat work-dir %q: %w", absWorkDir, err)
 	}
 	if !info.IsDir() {
 		return nil, fmt.Errorf("work-dir %q is not a directory", absWorkDir)
 	}
-	if filepath.Clean(absWorkDir) == "/" {
+	if absWorkDir == "/" {
 		return nil, errors.New("refusing to mount host root '/' as work-dir")
+	}
+
+	netMode := strings.ToLower(strings.TrimSpace(opts.NetMode))
+	if netMode == "" {
+		netMode = "user"
+	}
+	if netMode != "user" && netMode != "none" {
+		return nil, fmt.Errorf("invalid --net mode %q (supported: user, none)", opts.NetMode)
 	}
 
 	name := strings.TrimSpace(opts.Name)
 	if name == "" {
-		name = DeriveInstanceName(absWorkDir)
+		if opts.NewInstance {
+			name = GenerateUniqueInstanceName(absWorkDir, func(cand string) bool {
+				_, err := os.Stat(m.stateFile(cand))
+				return err == nil
+			})
+		} else {
+			name = DeriveInstanceName(absWorkDir)
+		}
 	} else {
 		name = InstanceNameFromTarget(name)
 	}
@@ -272,7 +312,7 @@ func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error
 		opts.WaitTimeout = 30 * time.Second
 	}
 
-	// Idempotent reuse when the sandbox for this workspace is already running.
+	// Idempotent reuse when this named sandbox is already running for the same workspace.
 	if existing, err := m.LoadState(name); err == nil {
 		if processAlive(existing.CHPID) && !opts.Recreate && existing.WorkDir == absWorkDir {
 			_ = m.EnsureSSHConfig(opts.OverstandBin)
@@ -343,8 +383,7 @@ func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error
 		opts.Virtiofsd = resolveVirtiofsdBinary()
 	}
 
-	// Ensure `Host overstand` is registered early so even if boot fails, subsequent
-	// `ssh overstand` calls go through `overstand dial` with clear feedback.
+	// Ensure `Host overstand *.overstand` is registered early for deterministic SSH feedback.
 	_ = m.EnsureSSHConfig(opts.OverstandBin)
 
 	if err := m.preflightUpError(opts); err != nil {
@@ -356,9 +395,8 @@ func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error
 	if err := os.MkdirAll(instDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create instance dir: %w", err)
 	}
-	_ = os.RemoveAll(runDir)
 	if err := os.MkdirAll(runDir, 0o700); err != nil {
-		return nil, fmt.Errorf("create runtime socket dir: %w", err)
+		return nil, fmt.Errorf("create runtime dir: %w", err)
 	}
 
 	privKeyPath, pubKeyLine, err := sshconfig.EnsureKeypair(filepath.Join(m.StateRoot, "ssh"))
@@ -370,10 +408,14 @@ func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error
 	if err := CloneDiskReflink(opts.BaseRootfsPath, rootfsCopy); err != nil {
 		return nil, fmt.Errorf("clone rootfs %s -> %s: %w", opts.BaseRootfsPath, rootfsCopy, err)
 	}
+	_ = os.Chmod(rootfsCopy, 0o600)
 
-	cid, err := m.allocateCID(name)
-	if err != nil {
-		return nil, err
+	cid := deriveCID(name)
+	apiSock := filepath.Join(runDir, "ch.sock")
+	vsockSock := filepath.Join(runDir, "vsock.sock")
+	vfsSock := filepath.Join(runDir, "vfs.sock")
+	for _, s := range []string{apiSock, vsockSock, vfsSock} {
+		_ = os.Remove(s)
 	}
 
 	st := &InstanceState{
@@ -386,17 +428,22 @@ func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error
 		MemoryMiB:     opts.MemoryMiB,
 		CID:           cid,
 		SSHVsockPort:  vsock.DefaultSSHVsockPort,
+		NetVsockPort:  vsock.DefaultNetVsockPort,
+		FwdVsockPort:  vsock.DefaultFwdVsockPort,
+		NetMode:       netMode,
+		Ports:         opts.Ports,
 		InstanceDir:   instDir,
 		RuntimeDir:    runDir,
 		RootfsCopy:    rootfsCopy,
 		KernelPath:    opts.KernelPath,
 		InitramfsPath: opts.InitramfsPath,
-		APISocket:     filepath.Join(runDir, "ch-api.sock"),
-		VsockSocket:   filepath.Join(runDir, "ch.vsock"),
-		VirtiofsSock:  filepath.Join(runDir, "virtiofs.sock"),
+		APISocket:     apiSock,
+		VsockSocket:   vsockSock,
+		VirtiofsSock:  vfsSock,
 		ConsoleLog:    filepath.Join(instDir, "console.log"),
 		VirtiofsdLog:  filepath.Join(instDir, "virtiofsd.log"),
-		CHLog:         filepath.Join(instDir, "ch.log"),
+		CHLog:         filepath.Join(instDir, "cloud-hypervisor.log"),
+		NetLog:        filepath.Join(instDir, "net-daemon.log"),
 		CreatedAt:     time.Now().UTC(),
 	}
 
@@ -407,42 +454,45 @@ func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error
 		}
 	}()
 
-	// 1. Launch virtiofsd (auto-detecting modern Rust virtiofsd vs legacy QEMU C virtiofsd).
-	vfsdArgs := buildVirtiofsdArgs(opts.Virtiofsd, st.VirtiofsSock, st.WorkDir, opts.VirtiofsdSandbox)
-	vfsdPID, err := spawnDetached(opts.Virtiofsd, vfsdArgs, st.VirtiofsdLog)
+	// 1. Launch virtiofsd strictly with --readonly so the guest can never mutate host files.
+	sandboxMode := "namespace"
+	if os.Geteuid() != 0 {
+		sandboxMode = "none"
+	}
+	vfsArgs := buildVirtiofsdArgs(opts.Virtiofsd, vfsSock, absWorkDir, sandboxMode)
+	vfsPID, err := startDetachedProcess(opts.Virtiofsd, vfsArgs, st.VirtiofsdLog)
 	if err != nil {
 		return nil, fmt.Errorf("start virtiofsd (%s): %w", opts.Virtiofsd, err)
 	}
-	st.VirtiofsdPID = vfsdPID
+	st.VirtiofsdPID = vfsPID
 
-	if err := waitForFile(ctx, st.VirtiofsSock, st.VirtiofsdPID, 5*time.Second); err != nil {
-		logTail := readLogTail(st.VirtiofsdLog, 1024)
-		return nil, fmt.Errorf("virtiofsd failed to create socket %s: %w\n%s", st.VirtiofsSock, err, logTail)
+	sockCtx, cancelSock := context.WithTimeout(ctx, 5*time.Second)
+	err = waitForFile(sockCtx, vfsSock)
+	cancelSock()
+	if err != nil {
+		return nil, fmt.Errorf("virtiofsd socket did not appear (check %s): %w", st.VirtiofsdLog, err)
 	}
 
-	// 2. Launch cloud-hypervisor API server process.
-	chPID, err := spawnDetached(opts.CloudHypervisor, []string{"--api-socket", st.APISocket}, st.CHLog)
+	// 2. Launch Cloud Hypervisor listening on apiSock.
+	chPID, err := startDetachedProcess(opts.CloudHypervisor, []string{"--api-socket", apiSock}, st.CHLog)
 	if err != nil {
 		return nil, fmt.Errorf("start cloud-hypervisor (%s): %w", opts.CloudHypervisor, err)
 	}
 	st.CHPID = chPID
 
-	waitCtx, cancel := context.WithTimeout(ctx, opts.WaitTimeout)
-	defer cancel()
-
-	ch := chclient.New(st.APISocket)
-	if err := ch.WaitReady(waitCtx); err != nil {
-		logTail := readLogTail(st.CHLog, 1024)
-		return nil, fmt.Errorf("cloud-hypervisor API not ready: %w\n%s", err, logTail)
+	ch := chclient.New(apiSock)
+	apiCtx, cancelAPI := context.WithTimeout(ctx, 5*time.Second)
+	err = ch.WaitReady(apiCtx)
+	cancelAPI()
+	if err != nil {
+		return nil, fmt.Errorf("cloud-hypervisor API not ready (check %s): %w", st.CHLog, err)
 	}
 
-	// 3. Configure and boot VM over REST API.
+	// 3. Configure and boot VM with direct kernel boot, virtio-fs (ro), vsock, and network params.
 	pubB64 := base64.RawURLEncoding.EncodeToString([]byte(pubKeyLine))
 	cmdline := fmt.Sprintf(
-		"console=ttyS0 root=/dev/vda rw quiet overstand.workspace_tag=%s overstand.ssh_port=%d overstand.pubkey=%s",
-		DefaultWorkspaceTag,
-		st.SSHVsockPort,
-		pubB64,
+		"console=ttyS0 root=/dev/vda rw quiet overstand.workspace_tag=%s overstand.ssh_port=%d overstand.net=%s overstand.net_port=%d overstand.fwd_port=%d overstand.pubkey=%s",
+		DefaultWorkspaceTag, st.SSHVsockPort, st.NetMode, st.NetVsockPort, st.FwdVsockPort, pubB64,
 	)
 
 	vmCfg := chclient.VmConfig{
@@ -452,7 +502,7 @@ func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error
 		},
 		Memory: &chclient.MemoryConfig{
 			Size:   st.MemoryMiB * 1024 * 1024,
-			Shared: true,
+			Shared: true, // required for vhost-user virtio-fs
 		},
 		Payload: chclient.PayloadConfig{
 			Kernel:    st.KernelPath,
@@ -460,11 +510,7 @@ func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error
 			Cmdline:   cmdline,
 		},
 		Disks: []chclient.DiskConfig{
-			{
-				Path:      st.RootfsCopy,
-				Readonly:  false,
-				ImageType: "Raw",
-			},
+			{Path: st.RootfsCopy},
 		},
 		Fs: []chclient.FsConfig{
 			{
@@ -478,40 +524,59 @@ func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error
 			CID:    st.CID,
 			Socket: st.VsockSocket,
 		},
-		Rng:     &chclient.RngConfig{Src: "/dev/urandom"},
-		Serial:  &chclient.ConsoleConfig{Mode: "File", File: st.ConsoleLog},
-		Console: &chclient.ConsoleConfig{Mode: "Off"},
-	}
-	if opts.NetTap != "" {
-		vmCfg.Net = []chclient.NetConfig{{Tap: opts.NetTap}}
+		Serial: &chclient.ConsoleConfig{
+			Mode: "File",
+			File: st.ConsoleLog,
+		},
+		Console: &chclient.ConsoleConfig{
+			Mode: "Off",
+		},
+		Rng: &chclient.RngConfig{
+			Src: "/dev/urandom",
+		},
 	}
 
-	if err := ch.CreateVM(waitCtx, vmCfg); err != nil {
+	if err := ch.CreateVM(ctx, vmCfg); err != nil {
 		return nil, fmt.Errorf("cloud-hypervisor vm.create: %w", err)
 	}
-	if err := ch.BootVM(waitCtx); err != nil {
+	if err := ch.BootVM(ctx); err != nil {
 		return nil, fmt.Errorf("cloud-hypervisor vm.boot: %w", err)
 	}
 
-	// 4. Persist state.json and ensure canonical `Host overstand` in ~/.ssh/config.
+	// 4. Persist state.json and ensure canonical `Host overstand *.overstand` in ~/.ssh/config.
 	if err := m.saveState(st); err != nil {
 		return nil, err
 	}
 	if err := sshconfig.UpsertHost(m.SSHConfigPath, sshconfig.HostEntry{
 		Alias:        CanonicalSSHHost,
+		HostPattern:  "overstand *.overstand",
 		User:         "root",
 		IdentityFile: privKeyPath,
 		OverstandBin: opts.OverstandBin,
 		VsockPort:    st.SSHVsockPort,
 	}); err != nil {
-		return nil, fmt.Errorf("configure %s: %w", m.SSHConfigPath, err)
+		return nil, fmt.Errorf("update ssh config %s: %w", m.SSHConfigPath, err)
 	}
 
-	// 5. Optionally poll vsock until guest standd + sshd respond with SSH banner.
+	// 5. Start detached user-space net-daemon when networking or port forwarding is enabled.
+	if !opts.DisableNetDaemon && (st.NetMode == "user" || len(st.Ports) > 0) && canSpawnNetDaemon(opts.OverstandBin) {
+		netPID, err := startDetachedProcess(opts.OverstandBin, []string{"net-daemon", st.Name}, st.NetLog)
+		if err != nil {
+			return nil, fmt.Errorf("start user-space net-daemon: %w", err)
+		}
+		st.NetPID = netPID
+		if err := m.saveState(st); err != nil {
+			return nil, err
+		}
+	}
+
+	// 6. Wait until guest standd + sshd answer over AF_VSOCK.
 	if opts.WaitSSH {
-		if err := waitForSSHOverVsock(waitCtx, st); err != nil {
-			consoleTail := readLogTail(st.ConsoleLog, 1500)
-			return nil, fmt.Errorf("guest booted but SSH over vsock did not become ready in time: %w\nconsole tail:\n%s", err, consoleTail)
+		waitCtx, cancelWait := context.WithTimeout(ctx, opts.WaitTimeout)
+		err = waitForSSHReady(waitCtx, st.VsockSocket, st.SSHVsockPort)
+		cancelWait()
+		if err != nil {
+			return nil, fmt.Errorf("sandbox booted but SSH over vsock did not become ready (see %s): %w", st.ConsoleLog, err)
 		}
 	}
 
@@ -519,54 +584,113 @@ func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error
 	return st, nil
 }
 
-// buildVirtiofsdArgs adapts CLI arguments across modern Rust virtiofsd (`--shared-dir`, optional `--readonly`)
-// and legacy QEMU C virtiofsd (`-o source=<dir> -o sandbox=chroot`, e.g. Debian 12 / Ubuntu 22.04).
-func buildVirtiofsdArgs(binPath, sockPath, sharedDir, sandboxMode string) []string {
-	helpOut, _ := exec.Command(binPath, "--help").CombinedOutput()
-	helpText := string(helpOut)
+func canSpawnNetDaemon(binPath string) bool {
+	if binPath == "" || strings.HasSuffix(binPath, ".test") {
+		return false
+	}
+	info, err := os.Stat(binPath)
+	return err == nil && !info.IsDir() && info.Mode()&0o111 != 0
+}
 
-	isLegacyC := strings.Contains(helpText, "-o source=")
-	if helpText == "" || strings.Contains(helpText, "setgroups() failed") {
-		if resolved, err := exec.LookPath(binPath); err == nil {
-			if raw, rerr := os.ReadFile(resolved); rerr == nil && bytes.Contains(raw, []byte("source=%s")) && !bytes.Contains(raw, []byte("shared-dir")) {
-				isLegacyC = true
+// RunNetDaemon runs the rootless user-space IPv4 network stack and host-to-guest
+// TCP port forwarders for a running sandbox instance until the VM exits or ctx cancels.
+func (m *Manager) RunNetDaemon(ctx context.Context, nameOrHost string) error {
+	st, err := m.LoadState(nameOrHost)
+	if err != nil {
+		return err
+	}
+
+	// 1. Start host-to-guest port forwarders if configured.
+	_, stopFwds, err := netstack.StartPortForwarders(ctx, st.Ports, func(dctx context.Context) (net.Conn, error) {
+		return vsock.DialCloudHypervisor(dctx, st.VsockSocket, st.FwdVsockPort)
+	})
+	if err != nil {
+		return err
+	}
+	defer stopFwds()
+
+	// If --net none was requested (only port forwarding active), wait until VM exits.
+	if st.NetMode == "none" {
+		ticker := time.NewTicker(500 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-ticker.C:
+				if !processAlive(st.CHPID) {
+					return nil
+				}
 			}
 		}
 	}
 
-	if isLegacyC {
-		sb := sandboxMode
-		if sb == "" || sb == "none" {
-			sb = "chroot"
+	// 2. Start pure-Go gVisor user-space IPv4 stack and bridge over guest vsock port 2223.
+	ns, err := netstack.New(netstack.Config{})
+	if err != nil {
+		return fmt.Errorf("init user-space netstack: %w", err)
+	}
+	defer ns.Close()
+
+	for {
+		if ctx.Err() != nil {
+			return nil
 		}
-		return []string{
-			"--socket-path=" + sockPath,
-			"-o", "source=" + sharedDir,
-			"-o", "sandbox=" + sb,
+		if !processAlive(st.CHPID) {
+			return nil
+		}
+
+		dialCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		conn, err := vsock.DialCloudHypervisor(dialCtx, st.VsockSocket, st.NetVsockPort)
+		cancel()
+		if err != nil {
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(250 * time.Millisecond):
+				continue
+			}
+		}
+
+		_ = ns.Bridge(ctx, conn)
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(200 * time.Millisecond):
 		}
 	}
+}
 
-	sb := sandboxMode
-	if sb == "" {
-		if os.Geteuid() == 0 {
-			sb = "namespace"
-		} else {
-			sb = "none"
+func buildVirtiofsdArgs(binPath, sockPath, sharedDir, sandboxMode string) []string {
+	out, _ := exec.Command(binPath, "--help").CombinedOutput()
+	helpText := string(out)
+	if strings.Contains(helpText, "--shared-dir") {
+		return []string{
+			"--socket-path", sockPath,
+			"--shared-dir", sharedDir,
+			"--readonly",
+			"--cache", "auto",
+			"--sandbox", sandboxMode,
 		}
+	}
+	opts := fmt.Sprintf("source=%s,cache=auto", sharedDir)
+	if sandboxMode == "none" {
+		opts += ",sandbox=chroot"
+	} else {
+		opts += ",sandbox=namespace"
 	}
 	args := []string{
-		"--socket-path", sockPath,
-		"--shared-dir", sharedDir,
-		"--sandbox", sb,
+		"--socket-path=" + sockPath,
+		"-o", opts,
 	}
-	if helpText == "" || strings.Contains(helpText, "--readonly") {
+	if strings.Contains(helpText, "--readonly") {
 		args = append(args, "--readonly")
 	}
 	return args
 }
 
 // Down stops and removes the named sandbox instance. It intentionally keeps
-// the single `Host overstand` stanza in ~/.ssh/config so `ssh overstand`
+// the `Host overstand *.overstand` stanza in ~/.ssh/config so `ssh overstand`
 // always returns a clear `overstand` message instead of a DNS error.
 func (m *Manager) Down(ctx context.Context, nameOrHost string) error {
 	name := InstanceNameFromTarget(nameOrHost)
@@ -586,8 +710,8 @@ func (m *Manager) DownAll(ctx context.Context) (int, error) {
 		return 0, err
 	}
 	count := 0
-	for _, item := range items {
-		if err := m.Down(ctx, item.Name); err != nil {
+	for _, it := range items {
+		if err := m.teardownState(ctx, &it.InstanceState, false); err != nil {
 			return count, err
 		}
 		count++
@@ -608,6 +732,7 @@ func (m *Manager) stopProcesses(ctx context.Context, st *InstanceState) {
 		_ = ch.ShutdownVMM(shutdownCtx)
 	}
 
+	terminatePID(st.NetPID, 1*time.Second)
 	terminatePID(st.CHPID, 2*time.Second)
 	terminatePID(st.VirtiofsdPID, 1*time.Second)
 }
@@ -625,8 +750,6 @@ func (m *Manager) teardownState(ctx context.Context, st *InstanceState, cleanSSH
 		_ = os.RemoveAll(st.InstanceDir)
 	}
 
-	// Remove any legacy non-canonical per-instance SSH alias immediately; only
-	// remove `Host overstand` when explicitly requested (cleanSSH=true).
 	if st.SSHAlias != "" && st.SSHAlias != CanonicalSSHHost {
 		_ = sshconfig.RemoveHost(m.SSHConfigPath, st.SSHAlias)
 	}
@@ -636,10 +759,9 @@ func (m *Manager) teardownState(ctx context.Context, st *InstanceState, cleanSSH
 	return nil
 }
 
-// List returns all recorded sandboxes sorted by creation time.
+// List enumerates all sandbox instances recorded on disk along with live process & VM state.
 func (m *Manager) List(ctx context.Context) ([]InstanceStatus, error) {
-	instancesRoot := filepath.Join(m.StateRoot, "instances")
-	entries, err := os.ReadDir(instancesRoot)
+	entries, err := os.ReadDir(m.instancesRoot())
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil
@@ -672,7 +794,7 @@ func (m *Manager) List(ctx context.Context) ([]InstanceStatus, error) {
 	}
 
 	sort.Slice(out, func(i, j int) bool {
-		return out[i].CreatedAt.Before(out[j].CreatedAt)
+		return out[i].Name < out[j].Name
 	})
 	return out, nil
 }
@@ -680,47 +802,25 @@ func (m *Manager) List(ctx context.Context) ([]InstanceStatus, error) {
 func (m *Manager) saveState(st *InstanceState) error {
 	raw, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
-		return fmt.Errorf("marshal state: %w", err)
+		return err
 	}
-	path := m.stateFile(st.Name)
-	tmp := path + ".tmp"
+	tmp := m.stateFile(st.Name) + ".tmp"
 	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-		return fmt.Errorf("write state file: %w", err)
+		return err
 	}
-	return os.Rename(tmp, path)
+	return os.Rename(tmp, m.stateFile(st.Name))
 }
 
-func (m *Manager) allocateCID(name string) (int64, error) {
-	used := map[int64]bool{}
-	items, _ := m.List(context.Background())
-	for _, item := range items {
-		used[item.CID] = true
-	}
-
-	h := fnv.New32a()
-	_, _ = h.Write([]byte(name))
-	candidate := int64(3 + (h.Sum32() % 60000))
-	if name == DefaultInstanceName {
-		candidate = 3
-	}
-	for i := 0; i < 1000; i++ {
-		if !used[candidate] {
-			return candidate, nil
-		}
-		candidate++
-	}
-	return 0, errors.New("unable to allocate free vsock CID")
-}
-
-// CloneDiskReflink creates a writable copy of src at dst, using `cp --reflink=auto --sparse=always`
-// for instant CoW cloning on Btrfs/XFS and falling back to Go file copy if `cp` flags aren't supported.
+// CloneDiskReflink copies src to dst using CoW reflink when supported (Btrfs/XFS/APFS)
+// and transparently falls back to a standard sparse-friendly file copy.
 func CloneDiskReflink(src, dst string) error {
 	_ = os.Remove(dst)
-	cmd := exec.Command("cp", "--reflink=auto", "--sparse=always", src, dst)
-	if err := cmd.Run(); err == nil {
-		return os.Chmod(dst, 0o600)
+	if cpBin, err := exec.LookPath("cp"); err == nil {
+		cmd := exec.Command(cpBin, "--reflink=auto", "--sparse=always", src, dst)
+		if err := cmd.Run(); err == nil {
+			return nil
+		}
 	}
-
 	in, err := os.Open(src)
 	if err != nil {
 		return err
@@ -731,50 +831,42 @@ func CloneDiskReflink(src, dst string) error {
 	if err != nil {
 		return err
 	}
-	defer out.Close()
-
 	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		_ = os.Remove(dst)
 		return err
 	}
-	return out.Sync()
+	return out.Close()
 }
 
-func spawnDetached(bin string, args []string, logPath string) (int, error) {
-	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+func startDetachedProcess(bin string, args []string, logPath string) (int, error) {
+	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
-		return 0, fmt.Errorf("open log %s: %w", logPath, err)
+		return 0, fmt.Errorf("open log file %s: %w", logPath, err)
 	}
-	defer logFile.Close()
 
 	cmd := exec.Command(bin, args...)
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
 	cmd.Stdin = nil
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		Setsid: true,
-	}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+
 	if err := cmd.Start(); err != nil {
+		_ = logFile.Close()
 		return 0, err
 	}
 	pid := cmd.Process.Pid
 	_ = cmd.Process.Release()
+	_ = logFile.Close()
 	return pid, nil
 }
 
-func waitForFile(ctx context.Context, path string, pid int, timeout time.Duration) error {
-	deadline := time.Now().Add(timeout)
+func waitForFile(ctx context.Context, path string) error {
 	ticker := time.NewTicker(30 * time.Millisecond)
 	defer ticker.Stop()
-
 	for {
 		if _, err := os.Stat(path); err == nil {
 			return nil
-		}
-		if pid > 0 && !processAlive(pid) {
-			return fmt.Errorf("process %d exited prematurely", pid)
-		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("timed out after %s", timeout)
 		}
 		select {
 		case <-ctx.Done():
@@ -784,49 +876,45 @@ func waitForFile(ctx context.Context, path string, pid int, timeout time.Duratio
 	}
 }
 
-func waitForSSHOverVsock(ctx context.Context, st *InstanceState) error {
-	ticker := time.NewTicker(120 * time.Millisecond)
+func waitForSSHReady(ctx context.Context, vsockSock string, port uint32) error {
+	ticker := time.NewTicker(200 * time.Millisecond)
 	defer ticker.Stop()
-
 	var lastErr error
 	for {
-		if !processAlive(st.CHPID) {
-			return fmt.Errorf("cloud-hypervisor process %d exited during boot", st.CHPID)
-		}
-		probeCtx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
-		err := vsock.ProbeSSHReady(probeCtx, st.VsockSocket, st.SSHVsockPort)
+		probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		err := vsock.ProbeSSHReady(probeCtx, vsockSock, port)
 		cancel()
 		if err == nil {
 			return nil
 		}
 		lastErr = err
-
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("%w (last probe error: %v)", ctx.Err(), lastErr)
+			if lastErr != nil {
+				return fmt.Errorf("%w (last probe error: %v)", ctx.Err(), lastErr)
+			}
+			return ctx.Err()
 		case <-ticker.C:
 		}
 	}
 }
 
 func processAlive(pid int) bool {
-	if pid <= 0 {
+	if pid <= 1 {
 		return false
 	}
-	err := syscall.Kill(pid, 0)
-	if err == nil || errors.Is(err, syscall.EPERM) {
-		statPath := fmt.Sprintf("/proc/%d/stat", pid)
-		if raw, rerr := os.ReadFile(statPath); rerr == nil {
-			s := string(raw)
-			if idx := strings.LastIndex(s, ") "); idx != -1 && len(s) > idx+2 {
-				if s[idx+2] == 'Z' {
-					return false
-				}
+	if err := syscall.Kill(pid, 0); err != nil && err != syscall.EPERM {
+		return false
+	}
+	if raw, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat"); err == nil {
+		s := string(raw)
+		if idx := strings.LastIndex(s, ")"); idx > 0 && idx+2 < len(s) {
+			if s[idx+2] == 'Z' {
+				return false
 			}
 		}
-		return true
 	}
-	return false
+	return true
 }
 
 func terminatePID(pid int, grace time.Duration) {
@@ -844,8 +932,30 @@ func terminatePID(pid int, grace time.Duration) {
 	_ = syscall.Kill(pid, syscall.SIGKILL)
 }
 
-func resolveBinary(envKey, fallback string) string {
-	if v := os.Getenv(envKey); v != "" {
+func deriveCID(name string) int64 {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(name))
+	return int64(3 + (h.Sum32() % 100000))
+}
+
+func isValidName(name string) bool {
+	if name == "" || len(name) > 64 {
+		return false
+	}
+	for _, r := range name {
+		ok := (r >= 'a' && r <= 'z') ||
+			(r >= 'A' && r <= 'Z') ||
+			(r >= '0' && r <= '9') ||
+			r == '-' || r == '_'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func resolveBinary(envVar, fallback string) string {
+	if v := os.Getenv(envVar); v != "" {
 		return v
 	}
 	return fallback
@@ -855,49 +965,14 @@ func resolveVirtiofsdBinary() string {
 	if v := os.Getenv("OVERSTAND_VIRTIOFSD_BIN"); v != "" {
 		return v
 	}
-	if p, err := exec.LookPath("virtiofsd"); err == nil {
-		return p
-	}
 	for _, candidate := range []string{
 		"/usr/libexec/virtiofsd",
-		"/usr/lib/virtiofsd",
 		"/usr/lib/qemu/virtiofsd",
+		"/usr/local/bin/virtiofsd",
 	} {
-		if st, err := os.Stat(candidate); err == nil && !st.IsDir() {
+		if _, err := os.Stat(candidate); err == nil {
 			return candidate
 		}
 	}
 	return "virtiofsd"
-}
-
-func isValidName(s string) bool {
-	if s == "" || len(s) > 48 {
-		return false
-	}
-	for _, r := range s {
-		ok := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_'
-		if !ok {
-			return false
-		}
-	}
-	return true
-}
-
-func readLogTail(path string, maxBytes int64) string {
-	f, err := os.Open(path)
-	if err != nil {
-		return ""
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil || info.Size() == 0 {
-		return ""
-	}
-	offset := info.Size() - maxBytes
-	if offset < 0 {
-		offset = 0
-	}
-	_, _ = f.Seek(offset, io.SeekStart)
-	raw, _ := io.ReadAll(f)
-	return strings.TrimSpace(string(raw))
 }

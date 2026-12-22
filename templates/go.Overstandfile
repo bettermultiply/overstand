@@ -1,0 +1,14 @@
+# Go development template
+# Build with: overstand template build -f templates/go.Overstandfile --as go
+FROM base
+DESC "Go development environment (go + build-essential)"
+CPUS 2
+MEMORY 2048
+
+ENV GOPATH=/root/go
+ENV PATH=/usr/local/go/bin:/root/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+RUN apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      build-essential golang-go && \
+    rm -rf /var/lib/apt/lists/*

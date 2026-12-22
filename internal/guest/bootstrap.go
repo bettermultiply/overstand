@@ -10,12 +10,18 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/bettermultiply/overstand/internal/netstack"
+	"github.com/bettermultiply/overstand/internal/vsock"
 )
 
 // Config holds guest bootstrap parameters parsed from /proc/cmdline and CLI flags.
 type Config struct {
 	WorkspaceTag  string
 	SSHVsockPort  uint32
+	NetVsockPort  uint32
+	FwdVsockPort  uint32
+	NetMode       string // "user" (default) or "none"
 	SSHDAddr      string
 	AuthorizedKey string
 	HostROMount   string
@@ -27,7 +33,10 @@ type Config struct {
 func DefaultConfig() Config {
 	return Config{
 		WorkspaceTag: "hostworkspace",
-		SSHVsockPort: 2222,
+		SSHVsockPort: vsock.DefaultSSHVsockPort,
+		NetVsockPort: vsock.DefaultNetVsockPort,
+		FwdVsockPort: vsock.DefaultFwdVsockPort,
+		NetMode:      "user",
 		SSHDAddr:     "127.0.0.1:22",
 		HostROMount:  "/mnt/host-ro",
 		OverlayRoot:  "/var/lib/overstand/overlay",
@@ -49,6 +58,21 @@ func ParseKernelCmdline(cmdline string) Config {
 			v := strings.TrimPrefix(token, "overstand.ssh_port=")
 			if p, err := strconv.ParseUint(v, 10, 32); err == nil && p > 0 {
 				cfg.SSHVsockPort = uint32(p)
+			}
+		case strings.HasPrefix(token, "overstand.net_port="):
+			v := strings.TrimPrefix(token, "overstand.net_port=")
+			if p, err := strconv.ParseUint(v, 10, 32); err == nil && p > 0 {
+				cfg.NetVsockPort = uint32(p)
+			}
+		case strings.HasPrefix(token, "overstand.fwd_port="):
+			v := strings.TrimPrefix(token, "overstand.fwd_port=")
+			if p, err := strconv.ParseUint(v, 10, 32); err == nil && p > 0 {
+				cfg.FwdVsockPort = uint32(p)
+			}
+		case strings.HasPrefix(token, "overstand.net="):
+			v := strings.TrimPrefix(token, "overstand.net=")
+			if v != "" {
+				cfg.NetMode = v
 			}
 		case strings.HasPrefix(token, "overstand.sshd_addr="):
 			v := strings.TrimPrefix(token, "overstand.sshd_addr=")
@@ -75,13 +99,14 @@ func decodeBase64Flexible(s string) ([]byte, error) {
 	return base64.StdEncoding.DecodeString(s)
 }
 
-// LoadKernelModules attempts to modprobe virtio-fs, overlayfs, and virtio-vsock drivers
+// LoadKernelModules attempts to modprobe virtio-fs, overlayfs, virtio-vsock, and tun drivers
 // in case the guest kernel builds them as loadable modules (.ko) rather than built-ins.
 func LoadKernelModules() {
 	for _, mod := range []string{
 		"fuse",
 		"virtiofs",
 		"overlay",
+		"tun",
 		"vsock",
 		"vmw_vsock_virtio_transport_common",
 		"vmw_vsock_virtio_transport",
@@ -90,8 +115,8 @@ func LoadKernelModules() {
 	}
 }
 
-// SetupBPFFileSystems ensures bpffs, debugfs, and tracefs are mounted so eBPF tooling
-// (bpftool, libbpf, bpftrace) works immediately after SSH login.
+// SetupBPFFileSystems ensures bpffs, debugfs, and tracefs are mounted so kernel/eBPF
+// tooling works immediately whenever installed in the sandbox.
 func SetupBPFFileSystems() {
 	mounts := []struct {
 		fstype string
@@ -160,6 +185,9 @@ func ConfigureWorkspaceLoginShell(passwdPath, wrapperPath, workspaceDir string) 
 if [ -d %q ]; then
   cd %q 2>/dev/null || true
 fi
+if [ -r /etc/profile.d/overstand-env.sh ]; then
+  . /etc/profile.d/overstand-env.sh
+fi
 if [ "$#" -eq 0 ]; then
   if [ -x /bin/bash ]; then
     exec /bin/bash -l
@@ -204,6 +232,33 @@ exec /bin/sh "$@"
 		return err
 	}
 	return os.Rename(tmp, passwdPath)
+}
+
+// WriteResolvAndHosts configures guest DNS (/etc/resolv.conf -> 10.0.2.2) and adds
+// `10.0.2.2 host.overstand` to /etc/hosts so the guest can resolve external domains
+// and optionally reach host loopback services via `host.overstand`.
+func WriteResolvAndHosts(resolvPath, hostsPath string) error {
+	if resolvPath != "" {
+		_ = os.Remove(resolvPath)
+		if err := os.WriteFile(resolvPath, []byte("nameserver "+netstack.GatewayIP+"\n"), 0o644); err != nil {
+			return fmt.Errorf("write %s: %w", resolvPath, err)
+		}
+	}
+	if hostsPath != "" {
+		entry := netstack.GatewayIP + " host.overstand"
+		raw, _ := os.ReadFile(hostsPath)
+		if !strings.Contains(string(raw), "host.overstand") {
+			updated := strings.TrimRight(string(raw), "\n")
+			if updated != "" {
+				updated += "\n"
+			}
+			updated += entry + "\n"
+			if err := os.WriteFile(hostsPath, []byte(updated), 0o644); err != nil {
+				return fmt.Errorf("write %s: %w", hostsPath, err)
+			}
+		}
+	}
+	return nil
 }
 
 // InstallAuthorizedKey writes the injected SSH public key to /root/.ssh/authorized_keys

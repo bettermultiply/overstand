@@ -9,10 +9,20 @@ import (
 	"strings"
 )
 
-// CanonicalSSHHost is the single SSH host alias written to ~/.ssh/config.
-// Agents always connect via `ssh overstand` and never need to know which
-// underlying sandbox instance they are routed to.
+// CanonicalSSHHost is the default SSH host alias written to ~/.ssh/config.
+// Combined with `*.overstand`, agents can use `ssh overstand` (context-routed)
+// or `ssh <name>.overstand` (direct instance routing) with zero config churn.
 const CanonicalSSHHost = "overstand"
+
+// DirectSSHAlias returns the direct wildcard SSH host for a specific instance
+// (e.g. "issue-101" -> "issue-101.overstand").
+func DirectSSHAlias(name string) string {
+	name = strings.TrimSpace(name)
+	if name == "" || name == DefaultInstanceName {
+		return CanonicalSSHHost
+	}
+	return name + "." + CanonicalSSHHost
+}
 
 // CanonicalDir resolves path into an absolute, symlink-resolved, cleaned path
 // so cwd-based routing matches reliably even across symlinks.
@@ -56,18 +66,36 @@ func DeriveInstanceName(workDir string) string {
 	return fmt.Sprintf("%s-%08x", slug, h.Sum32())
 }
 
+// GenerateUniqueInstanceName returns a fresh instance name for workDir that does
+// not collide with any existing sandbox (used by `overstand up --new` to run
+// multiple parallel sandboxes against the same repository).
+func GenerateUniqueInstanceName(workDir string, exists func(string) bool) string {
+	base := DeriveInstanceName(workDir)
+	if exists == nil || !exists(base) {
+		return base
+	}
+	for i := 2; i < 10000; i++ {
+		cand := fmt.Sprintf("%s-%d", base, i)
+		if !exists(cand) {
+			return cand
+		}
+	}
+	return fmt.Sprintf("%s-%d", base, os.Getpid())
+}
+
 // ResolveOptions controls how ResolveInstance selects a sandbox.
 type ResolveOptions struct {
-	ExplicitTarget string // optional explicit instance name from CLI
+	ExplicitTarget string // optional explicit instance name or <name>.overstand from CLI / SSH %h
 	Cwd            string // caller working directory (defaults to os.Getwd())
 	EnvInstance    string // optional OVERSTAND_INSTANCE override
 	RunningOnly    bool   // if true, only consider live running instances
 }
 
 // ResolveInstance transparently maps a caller context to a sandbox instance:
-//  1. Explicit target name (if provided and not the generic "overstand" alias)
+//  1. Explicit target name or `<name>.overstand` (if provided and not generic "overstand")
 //  2. OVERSTAND_INSTANCE environment variable
 //  3. Longest-prefix match of caller cwd against each candidate's WorkDir
+//     (if multiple sandboxes share the same WorkDir, returns an actionable disambiguation error)
 //  4. Single-instance fallback when exactly one candidate exists
 func (m *Manager) ResolveInstance(ctx context.Context, opts ResolveOptions) (*InstanceState, error) {
 	explicit := strings.TrimSpace(opts.ExplicitTarget)
@@ -78,7 +106,7 @@ func (m *Manager) ResolveInstance(ctx context.Context, opts ResolveOptions) (*In
 			return nil, err
 		}
 		if opts.RunningOnly && !processAlive(st.CHPID) {
-			return nil, fmt.Errorf("sandbox %q is not running (run `overstand up` first)", st.Name)
+			return nil, fmt.Errorf("sandbox %q is not running (run `overstand up --name %s` first)", st.Name, st.Name)
 		}
 		return st, nil
 	}
@@ -91,7 +119,7 @@ func (m *Manager) ResolveInstance(ctx context.Context, opts ResolveOptions) (*In
 			return nil, fmt.Errorf("OVERSTAND_INSTANCE=%q not found: %w", envInst, err)
 		}
 		if opts.RunningOnly && !processAlive(st.CHPID) {
-			return nil, fmt.Errorf("OVERSTAND_INSTANCE=%q is not running (run `overstand up` first)", st.Name)
+			return nil, fmt.Errorf("OVERSTAND_INSTANCE=%q is not running (run `overstand up --name %s` first)", st.Name, st.Name)
 		}
 		return st, nil
 	}
@@ -132,21 +160,36 @@ func (m *Manager) ResolveInstance(ctx context.Context, opts ResolveOptions) (*In
 
 	// Longest-prefix match against each sandbox's bound WorkDir.
 	if cwd != "" {
-		var best *InstanceState
+		var matches []InstanceState
 		bestLen := -1
 		for i := range candidates {
 			wd := candidates[i].WorkDir
 			if canonWD, err := CanonicalDir(wd); err == nil {
 				wd = canonWD
 			}
-			if isPathWithin(cwd, wd) && len(wd) > bestLen {
-				st := candidates[i].InstanceState
-				best = &st
+			if !isPathWithin(cwd, wd) {
+				continue
+			}
+			if len(wd) > bestLen {
 				bestLen = len(wd)
+				matches = []InstanceState{candidates[i].InstanceState}
+			} else if len(wd) == bestLen {
+				matches = append(matches, candidates[i].InstanceState)
 			}
 		}
-		if best != nil {
-			return best, nil
+		if len(matches) == 1 {
+			return &matches[0], nil
+		}
+		if len(matches) > 1 {
+			var lines []string
+			for _, m := range matches {
+				lines = append(lines, fmt.Sprintf("  - %-20s ssh %s   (or OVERSTAND_INSTANCE=%s)", m.Name, DirectSSHAlias(m.Name), m.Name))
+			}
+			return nil, fmt.Errorf(
+				"multiple sandboxes are active for %s:\n%s\nConnect directly with `ssh <name>.overstand` or bind your shell via `export OVERSTAND_INSTANCE=<name>`.",
+				displayDir(cwd),
+				strings.Join(lines, "\n"),
+			)
 		}
 	}
 
@@ -156,16 +199,15 @@ func (m *Manager) ResolveInstance(ctx context.Context, opts ResolveOptions) (*In
 		return &st, nil
 	}
 
-	// Ambiguous multi-sandbox situation: list bound workspaces clearly so either
-	// a human or an Agent knows to cd into the matching workspace.
-	var dirs []string
+	// Ambiguous multi-sandbox situation outside all workspaces.
+	var lines []string
 	for _, c := range candidates {
-		dirs = append(dirs, "  - "+c.WorkDir)
+		lines = append(lines, fmt.Sprintf("  - %-20s %s   (ssh %s)", c.Name, c.WorkDir, DirectSSHAlias(c.Name)))
 	}
 	return nil, fmt.Errorf(
-		"multiple sandboxes are active and current directory %s is outside all bound workspaces:\n%s\nChange into one of those directories (or set OVERSTAND_INSTANCE) and try again.",
+		"multiple sandboxes are active and current directory %s is outside all bound workspaces:\n%s\nChange into a workspace, use `ssh <name>.overstand`, or set OVERSTAND_INSTANCE.",
 		displayDir(cwd),
-		strings.Join(dirs, "\n"),
+		strings.Join(lines, "\n"),
 	)
 }
 

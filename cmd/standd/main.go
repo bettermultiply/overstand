@@ -21,7 +21,10 @@ func main() {
 	cfg := guest.ParseKernelCmdline(string(cmdlineRaw))
 
 	var (
-		portFlag   = flag.Uint("port", uint(cfg.SSHVsockPort), "AF_VSOCK port to listen on")
+		portFlag   = flag.Uint("port", uint(cfg.SSHVsockPort), "AF_VSOCK port to listen on for SSH")
+		netPort    = flag.Uint("net-port", uint(cfg.NetVsockPort), "AF_VSOCK port for user-space IPv4 networking")
+		fwdPort    = flag.Uint("fwd-port", uint(cfg.FwdVsockPort), "AF_VSOCK port for host-to-guest port forwarding")
+		netMode    = flag.String("net", cfg.NetMode, "Guest network mode (user | none)")
 		sshdFlag   = flag.String("sshd-addr", cfg.SSHDAddr, "Local sshd TCP address to forward to")
 		tagFlag    = flag.String("workspace-tag", cfg.WorkspaceTag, "virtio-fs tag for read-only host workspace")
 		skipMounts = flag.Bool("skip-mounts", false, "Skip filesystem & authorized_keys setup (bridge only)")
@@ -29,6 +32,9 @@ func main() {
 	flag.Parse()
 
 	cfg.SSHVsockPort = uint32(*portFlag)
+	cfg.NetVsockPort = uint32(*netPort)
+	cfg.FwdVsockPort = uint32(*fwdPort)
+	cfg.NetMode = *netMode
 	cfg.SSHDAddr = *sshdFlag
 	cfg.WorkspaceTag = *tagFlag
 
@@ -53,6 +59,18 @@ func main() {
 
 		if err := guest.EnsureSSHDRunning(cfg.SSHDAddr); err != nil {
 			log.Printf("warning: sshd check failed: %v", err)
+		}
+
+		if cfg.NetMode != "none" {
+			if err := guest.ServeUserNetwork(cfg.NetVsockPort); err != nil {
+				log.Printf("warning: failed to start user-space network: %v", err)
+			}
+		}
+
+		if cfg.FwdVsockPort > 0 {
+			if err := guest.ServePortForward(cfg.FwdVsockPort); err != nil {
+				log.Printf("warning: failed to start port forwarder: %v", err)
+			}
 		}
 	}
 

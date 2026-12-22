@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build an eBPF-ready Debian/Ubuntu guest kernel + initramfs + raw rootfs image with standd & sshd.
+# Build a minimal, general-purpose Debian guest kernel + initramfs + raw rootfs image
+# with standd & sshd. Language/domain toolchains (eBPF, Go, Python, Node, etc.) are
+# layered on top via `overstand template build -f templates/<name>.Overstandfile --as <name>`.
 # Output defaults to ~/.local/share/overstand/images/{vmlinux,initramfs.img,rootfs.raw}
 # (resolving the invoking user's HOME automatically even when executed via `sudo`).
 
@@ -25,6 +27,7 @@ IMAGE_DIR="${OVERSTAND_HOME}/images"
 IMAGE_SIZE_MIB="${IMAGE_SIZE_MIB:-4096}"
 DISTRO_SUITE="${DISTRO_SUITE:-bookworm}"
 DISTRO_MIRROR="${DISTRO_MIRROR:-http://deb.debian.org/debian}"
+EXTRA_PACKAGES="${EXTRA_PACKAGES:-}"
 
 STANDD_BIN="${REPO_ROOT}/bin/standd"
 if [ ! -x "$STANDD_BIN" ]; then
@@ -65,9 +68,14 @@ mkfs.ext4 -F -q "$RAW_IMG"
 $SUDO mount -o loop "$RAW_IMG" "$MNTDIR"
 
 ARCH_DEB="$(dpkg --print-architecture 2>/dev/null || echo amd64)"
-echo "==> Bootstrapping Debian (${DISTRO_SUITE}) with kernel, eBPF & system development toolchain..."
+BASE_PACKAGES="systemd,systemd-sysv,udev,dbus,initramfs-tools,linux-image-cloud-${ARCH_DEB},iproute2,kmod,procps,ca-certificates,curl,git,vim-tiny,openssh-server"
+if [ -n "$EXTRA_PACKAGES" ]; then
+  BASE_PACKAGES="${BASE_PACKAGES},${EXTRA_PACKAGES}"
+fi
+
+echo "==> Bootstrapping minimal Debian (${DISTRO_SUITE}) base guest image..."
 $SUDO debootstrap \
-  --include="systemd,systemd-sysv,udev,dbus,initramfs-tools,linux-image-cloud-${ARCH_DEB},iproute2,kmod,procps,ca-certificates,curl,git,vim-tiny,openssh-server,build-essential,clang,llvm,libelf-dev,libbpf-dev,bpftool,bpftrace,strace" \
+  --include="${BASE_PACKAGES}" \
   "$DISTRO_SUITE" "$MNTDIR" "$DISTRO_MIRROR"
 
 $SUDO tee -a "${MNTDIR}/etc/initramfs-tools/modules" >/dev/null << 'EOF'
@@ -77,6 +85,7 @@ ext4
 fuse
 virtiofs
 overlay
+tun
 vsock
 vmw_vsock_virtio_transport
 EOF
@@ -110,7 +119,7 @@ EOF
 
 $SUDO tee "${MNTDIR}/etc/systemd/system/standd.service" >/dev/null << 'EOF'
 [Unit]
-Description=Overstand Guest Agent (OverlayFS Workspace + AF_VSOCK SSH Bridge)
+Description=Overstand Guest Agent (OverlayFS Workspace + User-Space Net + AF_VSOCK SSH Bridge)
 After=local-fs.target ssh.service sshd.service
 Wants=ssh.service
 
@@ -138,3 +147,4 @@ echo "    Kernel    : ${IMAGE_DIR}/vmlinux"
 echo "    Initramfs : ${IMAGE_DIR}/initramfs.img"
 echo "    Rootfs    : ${IMAGE_DIR}/rootfs.raw"
 echo "Run 'overstand doctor' and then 'overstand up' inside any project directory."
+echo "Optional: layer toolchains with 'overstand template build -f templates/ebpf.Overstandfile --as ebpf'."

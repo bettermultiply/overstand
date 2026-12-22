@@ -1,0 +1,11 @@
+# Optional eBPF & Linux kernel development template
+# Build with: overstand template build -f templates/ebpf.Overstandfile --as ebpf
+FROM base
+DESC "Linux kernel & eBPF toolchain (clang, llvm, libbpf, bpftool, bpftrace)"
+CPUS 4
+MEMORY 4096
+
+RUN apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      build-essential clang llvm libelf-dev libbpf-dev bpftool bpftrace strace pkg-config && \
+    rm -rf /var/lib/apt/lists/*
