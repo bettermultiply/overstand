@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build an eBPF-ready Debian/Ubuntu guest kernel + raw rootfs image with standd & sshd pre-installed.
-# Output defaults to ~/.local/share/overstand/images/{vmlinux,rootfs.raw}
+# Build an eBPF-ready Debian/Ubuntu guest kernel + initramfs + raw rootfs image with standd & sshd.
+# Output defaults to ~/.local/share/overstand/images/{vmlinux,initramfs.img,rootfs.raw}
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -51,29 +51,33 @@ mkfs.ext4 -F -q "$RAW_IMG"
 
 $SUDO mount -o loop "$RAW_IMG" "$MNTDIR"
 
-echo "==> Bootstrapping Debian (${DISTRO_SUITE}) with eBPF & system development toolchain..."
+ARCH_DEB="$(dpkg --print-architecture 2>/dev/null || echo amd64)"
+echo "==> Bootstrapping Debian (${DISTRO_SUITE}) with kernel, eBPF & system development toolchain..."
 $SUDO debootstrap \
-  --include=systemd,systemd-sysv,udev,dbus,iproute2,kmod,procps,ca-certificates,curl,git,vim-tiny,openssh-server,build-essential,clang,llvm,libelf-dev,libbpf-dev,bpftool,bpftrace,strace \
+  --include="systemd,systemd-sysv,udev,dbus,initramfs-tools,linux-image-cloud-${ARCH_DEB},iproute2,kmod,procps,ca-certificates,curl,git,vim-tiny,openssh-server,build-essential,clang,llvm,libelf-dev,libbpf-dev,bpftool,bpftrace,strace" \
   "$DISTRO_SUITE" "$MNTDIR" "$DISTRO_MIRROR"
 
-# Copy host kernel (with BTF, BPF, virtio-fs, virtio-vsock, overlayfs) or install distro kernel
-HOST_VMLINUZ="/boot/vmlinuz-$(uname -r)"
-if [ -r "$HOST_VMLINUZ" ]; then
-  echo "==> Copying host kernel ${HOST_VMLINUZ} and matching modules..."
-  cp "$HOST_VMLINUZ" "${IMAGE_DIR}/vmlinux"
-  if [ -d "/lib/modules/$(uname -r)" ]; then
-    $SUDO mkdir -p "${MNTDIR}/lib/modules"
-    $SUDO cp -a "/lib/modules/$(uname -r)" "${MNTDIR}/lib/modules/"
-  fi
-else
-  echo "==> Installing linux-image-cloud inside guest chroot..."
-  ARCH_DEB="$(dpkg --print-architecture 2>/dev/null || echo amd64)"
-  $SUDO chroot "$MNTDIR" apt-get update
-  $SUDO chroot "$MNTDIR" apt-get install -y "linux-image-cloud-${ARCH_DEB}"
-  VMLINUZ_IN_CHROOT="$(ls "${MNTDIR}"/boot/vmlinuz-* | sort -V | tail -n 1)"
-  $SUDO cp "$VMLINUZ_IN_CHROOT" "${IMAGE_DIR}/vmlinux"
-  $SUDO chown "$(id -u):$(id -g)" "${IMAGE_DIR}/vmlinux"
-fi
+$SUDO tee -a "${MNTDIR}/etc/initramfs-tools/modules" >/dev/null << 'EOF'
+virtio_pci
+virtio_blk
+ext4
+fuse
+virtiofs
+overlay
+vsock
+vmw_vsock_virtio_transport
+EOF
+
+$SUDO mount --bind /proc "${MNTDIR}/proc"
+$SUDO mount --bind /sys "${MNTDIR}/sys"
+$SUDO mount --bind /dev "${MNTDIR}/dev"
+$SUDO chroot "$MNTDIR" update-initramfs -u -k all
+
+VMLINUZ_IN_CHROOT="$(ls "${MNTDIR}"/boot/vmlinuz-* | sort -V | tail -n 1)"
+INITRD_IN_CHROOT="$(ls "${MNTDIR}"/boot/initrd.img-* | sort -V | tail -n 1)"
+$SUDO cp "$VMLINUZ_IN_CHROOT" "${IMAGE_DIR}/vmlinux"
+$SUDO cp "$INITRD_IN_CHROOT" "${IMAGE_DIR}/initramfs.img"
+$SUDO chown "$(id -u):$(id -g)" "${IMAGE_DIR}/vmlinux" "${IMAGE_DIR}/initramfs.img"
 
 echo "==> Installing standd and configuring passwordless root SSH over vsock..."
 $SUDO install -m 0755 "$STANDD_BIN" "${MNTDIR}/usr/local/bin/standd"
@@ -110,11 +114,13 @@ EOF
 $SUDO chroot "$MNTDIR" systemctl enable ssh || true
 $SUDO chroot "$MNTDIR" systemctl enable standd.service
 
+$SUDO umount -lf "${MNTDIR}/proc" "${MNTDIR}/sys" "${MNTDIR}/dev"
 $SUDO umount "$MNTDIR"
 mv "$RAW_IMG" "${IMAGE_DIR}/rootfs.raw"
-chmod 0644 "${IMAGE_DIR}/rootfs.raw" "${IMAGE_DIR}/vmlinux"
+chmod 0644 "${IMAGE_DIR}/rootfs.raw" "${IMAGE_DIR}/vmlinux" "${IMAGE_DIR}/initramfs.img"
 
 echo "==> Done!"
-echo "    Kernel : ${IMAGE_DIR}/vmlinux"
-echo "    Rootfs : ${IMAGE_DIR}/rootfs.raw"
+echo "    Kernel    : ${IMAGE_DIR}/vmlinux"
+echo "    Initramfs : ${IMAGE_DIR}/initramfs.img"
+echo "    Rootfs    : ${IMAGE_DIR}/rootfs.raw"
 echo "Run 'overstand up ./your-project' to launch your sandbox."

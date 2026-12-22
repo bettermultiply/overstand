@@ -1,6 +1,7 @@
 package sandbox
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -157,6 +158,18 @@ func (m *Manager) DefaultKernelPath() string {
 	return filepath.Join(m.StateRoot, "images", "vmlinux")
 }
 
+// DefaultInitramfsPath returns the default guest initramfs path if present on disk.
+func (m *Manager) DefaultInitramfsPath() string {
+	if env := os.Getenv("OVERSTAND_INITRAMFS"); env != "" {
+		return env
+	}
+	candidate := filepath.Join(m.StateRoot, "images", "initramfs.img")
+	if _, err := os.Stat(candidate); err == nil {
+		return candidate
+	}
+	return ""
+}
+
 // DefaultRootfsPath returns the default guest rootfs template path under StateRoot.
 func (m *Manager) DefaultRootfsPath() string {
 	if env := os.Getenv("OVERSTAND_ROOTFS"); env != "" {
@@ -182,7 +195,7 @@ func (m *Manager) LoadState(nameOrHost string) (*InstanceState, error) {
 	return &st, nil
 }
 
-// Up launches virtiofsd (read-only) + Cloud Hypervisor, injects SSH access, and waits until ready.
+// Up launches virtiofsd + Cloud Hypervisor, injects SSH access, and waits until ready.
 func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error) {
 	name := InstanceNameFromTarget(opts.Name)
 	if !isValidName(name) {
@@ -216,6 +229,9 @@ func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error
 	if opts.KernelPath == "" {
 		opts.KernelPath = m.DefaultKernelPath()
 	}
+	if opts.InitramfsPath == "" {
+		opts.InitramfsPath = m.DefaultInitramfsPath()
+	}
 	if opts.BaseRootfsPath == "" {
 		opts.BaseRootfsPath = m.DefaultRootfsPath()
 	}
@@ -233,7 +249,7 @@ func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error
 		opts.OverstandBin, _ = filepath.Abs(exe)
 	}
 	if opts.WaitTimeout <= 0 {
-		opts.WaitTimeout = 25 * time.Second
+		opts.WaitTimeout = 30 * time.Second
 	}
 
 	if _, err := os.Stat(opts.KernelPath); err != nil {
@@ -243,13 +259,11 @@ func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error
 		return nil, fmt.Errorf("guest rootfs not found at %s (run `scripts/build-guest-image.sh` or pass --rootfs): %w", opts.BaseRootfsPath, err)
 	}
 
-	// Check if an instance with the same name already exists.
 	if existing, err := m.LoadState(name); err == nil {
 		if processAlive(existing.CHPID) {
 			return nil, fmt.Errorf("sandbox %q is already running (pid %d, work-dir %s); run `overstand down` first",
 				name, existing.CHPID, existing.WorkDir)
 		}
-		// Clean up stale state from an exited VM.
 		_ = m.Down(ctx, name)
 	}
 
@@ -263,13 +277,11 @@ func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error
 		return nil, fmt.Errorf("create runtime socket dir: %w", err)
 	}
 
-	// Ensure passwordless Ed25519 SSH keypair exists.
 	privKeyPath, pubKeyLine, err := sshconfig.EnsureKeypair(filepath.Join(m.StateRoot, "ssh"))
 	if err != nil {
 		return nil, fmt.Errorf("prepare ssh keypair: %w", err)
 	}
 
-	// Clone writable ephemeral copy of base rootfs via CoW reflink when supported.
 	rootfsCopy := filepath.Join(instDir, "rootfs.raw")
 	if err := CloneDiskReflink(opts.BaseRootfsPath, rootfsCopy); err != nil {
 		return nil, fmt.Errorf("clone rootfs %s -> %s: %w", opts.BaseRootfsPath, rootfsCopy, err)
@@ -309,21 +321,8 @@ func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error
 		}
 	}()
 
-	// 1. Launch virtiofsd in read-only mode so the host workspace cannot be mutated.
-	vfsdSandbox := opts.VirtiofsdSandbox
-	if vfsdSandbox == "" {
-		if os.Geteuid() == 0 {
-			vfsdSandbox = "namespace"
-		} else {
-			vfsdSandbox = "none"
-		}
-	}
-	vfsdArgs := []string{
-		"--socket-path", st.VirtiofsSock,
-		"--shared-dir", st.WorkDir,
-		"--readonly",
-		"--sandbox", vfsdSandbox,
-	}
+	// 1. Launch virtiofsd (auto-detecting modern Rust virtiofsd vs legacy QEMU C virtiofsd).
+	vfsdArgs := buildVirtiofsdArgs(opts.Virtiofsd, st.VirtiofsSock, st.WorkDir, opts.VirtiofsdSandbox)
 	vfsdPID, err := spawnDetached(opts.Virtiofsd, vfsdArgs, st.VirtiofsdLog)
 	if err != nil {
 		return nil, fmt.Errorf("start virtiofsd (%s): %w", opts.Virtiofsd, err)
@@ -367,7 +366,7 @@ func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error
 		},
 		Memory: &chclient.MemoryConfig{
 			Size:   st.MemoryMiB * 1024 * 1024,
-			Shared: true, // required for vhost-user virtio-fs
+			Shared: true,
 		},
 		Payload: chclient.PayloadConfig{
 			Kernel:    st.KernelPath,
@@ -434,12 +433,57 @@ func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error
 	return st, nil
 }
 
+// buildVirtiofsdArgs adapts CLI arguments across modern Rust virtiofsd (`--shared-dir`, optional `--readonly`)
+// and legacy QEMU C virtiofsd (`-o source=<dir> -o sandbox=chroot`, e.g. Debian 12 / Ubuntu 22.04).
+func buildVirtiofsdArgs(binPath, sockPath, sharedDir, sandboxMode string) []string {
+	helpOut, _ := exec.Command(binPath, "--help").CombinedOutput()
+	helpText := string(helpOut)
+
+	isLegacyC := strings.Contains(helpText, "-o source=")
+	if helpText == "" || strings.Contains(helpText, "setgroups() failed") {
+		if resolved, err := exec.LookPath(binPath); err == nil {
+			if raw, rerr := os.ReadFile(resolved); rerr == nil && bytes.Contains(raw, []byte("source=%s")) && !bytes.Contains(raw, []byte("shared-dir")) {
+				isLegacyC = true
+			}
+		}
+	}
+
+	if isLegacyC {
+		sb := sandboxMode
+		if sb == "" || sb == "none" {
+			sb = "chroot"
+		}
+		return []string{
+			"--socket-path=" + sockPath,
+			"-o", "source=" + sharedDir,
+			"-o", "sandbox=" + sb,
+		}
+	}
+
+	sb := sandboxMode
+	if sb == "" {
+		if os.Geteuid() == 0 {
+			sb = "namespace"
+		} else {
+			sb = "none"
+		}
+	}
+	args := []string{
+		"--socket-path", sockPath,
+		"--shared-dir", sharedDir,
+		"--sandbox", sb,
+	}
+	if helpText == "" || strings.Contains(helpText, "--readonly") {
+		args = append(args, "--readonly")
+	}
+	return args
+}
+
 // Down stops and removes the named sandbox instance and cleans its ~/.ssh/config block.
 func (m *Manager) Down(ctx context.Context, nameOrHost string) error {
 	name := InstanceNameFromTarget(nameOrHost)
 	st, err := m.LoadState(name)
 	if err != nil {
-		// Even if state.json is missing, ensure SSH config and leftover directories are cleaned.
 		_ = sshconfig.RemoveHost(m.SSHConfigPath, SSHAliasForName(name))
 		_ = os.RemoveAll(m.runtimeDir(name))
 		_ = os.RemoveAll(m.instanceDir(name))
@@ -671,10 +715,8 @@ func processAlive(pid int) bool {
 	}
 	err := syscall.Kill(pid, 0)
 	if err == nil || errors.Is(err, syscall.EPERM) {
-		// Also guard against zombie processes on Linux when parent hasn't reaped.
 		statPath := fmt.Sprintf("/proc/%d/stat", pid)
 		if raw, rerr := os.ReadFile(statPath); rerr == nil {
-			// Format: "<pid> (<comm>) <state> ..."
 			s := string(raw)
 			if idx := strings.LastIndex(s, ") "); idx != -1 && len(s) > idx+2 {
 				if s[idx+2] == 'Z' {

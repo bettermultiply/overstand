@@ -75,6 +75,21 @@ func decodeBase64Flexible(s string) ([]byte, error) {
 	return base64.StdEncoding.DecodeString(s)
 }
 
+// LoadKernelModules attempts to modprobe virtio-fs, overlayfs, and virtio-vsock drivers
+// in case the guest kernel builds them as loadable modules (.ko) rather than built-ins.
+func LoadKernelModules() {
+	for _, mod := range []string{
+		"fuse",
+		"virtiofs",
+		"overlay",
+		"vsock",
+		"vmw_vsock_virtio_transport_common",
+		"vmw_vsock_virtio_transport",
+	} {
+		_ = exec.Command("modprobe", mod).Run()
+	}
+}
+
 // SetupBPFFileSystems ensures bpffs, debugfs, and tracefs are mounted so eBPF tooling
 // (bpftool, libbpf, bpftrace) works immediately after SSH login.
 func SetupBPFFileSystems() {
@@ -127,7 +142,8 @@ func SetupWorkspaceOverlay(cfg Config) error {
 	return nil
 }
 
-// InstallAuthorizedKey writes the injected SSH public key to /root/.ssh/authorized_keys.
+// InstallAuthorizedKey writes the injected SSH public key to /root/.ssh/authorized_keys
+// and normalizes ownership/permissions so OpenSSH StrictModes always succeeds.
 func InstallAuthorizedKey(rootHome, pubKey string) error {
 	pubKey = strings.TrimSpace(pubKey)
 	if pubKey == "" {
@@ -137,22 +153,39 @@ func InstallAuthorizedKey(rootHome, pubKey string) error {
 	if err := os.MkdirAll(sshDir, 0o700); err != nil {
 		return fmt.Errorf("mkdir %s: %w", sshDir, err)
 	}
-	authFile := filepath.Join(sshDir, "authorized_keys")
+	_ = os.Chmod(sshDir, 0o700)
+	if os.Geteuid() == 0 {
+		_ = os.Chown(rootHome, 0, 0)
+		_ = os.Chmod(rootHome, 0o700)
+		_ = os.Chown(sshDir, 0, 0)
+	}
 
+	authFile := filepath.Join(sshDir, "authorized_keys")
 	existing, _ := os.ReadFile(authFile)
+	found := false
 	for _, line := range strings.Split(string(existing), "\n") {
 		if strings.TrimSpace(line) == pubKey {
-			return os.Chmod(authFile, 0o600)
+			found = true
+			break
 		}
 	}
 
-	var updated string
-	if strings.TrimSpace(string(existing)) == "" {
-		updated = pubKey + "\n"
-	} else {
-		updated = strings.TrimRight(string(existing), "\n") + "\n" + pubKey + "\n"
+	if !found {
+		var updated string
+		if strings.TrimSpace(string(existing)) == "" {
+			updated = pubKey + "\n"
+		} else {
+			updated = strings.TrimRight(string(existing), "\n") + "\n" + pubKey + "\n"
+		}
+		if err := os.WriteFile(authFile, []byte(updated), 0o600); err != nil {
+			return err
+		}
 	}
-	return os.WriteFile(authFile, []byte(updated), 0o600)
+	_ = os.Chmod(authFile, 0o600)
+	if os.Geteuid() == 0 {
+		_ = os.Chown(authFile, 0, 0)
+	}
+	return nil
 }
 
 // EnsureSSHDRunning checks if sshd is reachable at addr and launches /usr/sbin/sshd if needed.
@@ -162,8 +195,8 @@ func EnsureSSHDRunning(addr string) error {
 		return nil
 	}
 
-	// Ensure loopback interface is up inside minimal Direct-Kernel-Boot guests!
 	_ = exec.Command("ip", "link", "set", "lo", "up").Run()
+	_ = exec.Command("ifconfig", "lo", "127.0.0.1", "up").Run()
 	_ = os.MkdirAll("/run/sshd", 0o755)
 	_ = exec.Command("ssh-keygen", "-A").Run()
 
@@ -173,7 +206,7 @@ func EnsureSSHDRunning(addr string) error {
 		_ = exec.Command("/usr/sbin/sshd").Start()
 	}
 
-	deadline := time.Now().Add(4 * time.Second)
+	deadline := time.Now().Add(8 * time.Second)
 	for time.Now().Before(deadline) {
 		if conn, err := net.DialTimeout("tcp", addr, 250*time.Millisecond); err == nil {
 			_ = conn.Close()

@@ -32,6 +32,8 @@ func main() {
 	cfg.SSHDAddr = *sshdFlag
 	cfg.WorkspaceTag = *tagFlag
 
+	guest.LoadKernelModules()
+
 	if !*skipMounts {
 		guest.SetupBPFFileSystems()
 
