@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"os"
 	"os/exec"
 	"sync"
 	"syscall"
@@ -29,8 +28,39 @@ type ifReq struct {
 	_     [22]byte
 }
 
-func openTUN(name string) (*os.File, error) {
-	f, err := os.OpenFile("/dev/net/tun", os.O_RDWR, 0)
+// tunDevice wraps a raw Linux TUN file descriptor opened via syscall.Open so
+// TUNSETIFF runs before any I/O and avoids Go's netpoller "not pollable" error
+// on character devices prior to TUNSETIFF attachment.
+type tunDevice struct {
+	fd int
+}
+
+func (t *tunDevice) Read(p []byte) (int, error) {
+	for {
+		n, err := syscall.Read(t.fd, p)
+		if err == syscall.EINTR {
+			continue
+		}
+		return n, err
+	}
+}
+
+func (t *tunDevice) Write(p []byte) (int, error) {
+	for {
+		n, err := syscall.Write(t.fd, p)
+		if err == syscall.EINTR {
+			continue
+		}
+		return n, err
+	}
+}
+
+func (t *tunDevice) Close() error {
+	return syscall.Close(t.fd)
+}
+
+func openTUN(name string) (*tunDevice, error) {
+	fd, err := syscall.Open("/dev/net/tun", syscall.O_RDWR|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, fmt.Errorf("open /dev/net/tun: %w", err)
 	}
@@ -40,15 +70,15 @@ func openTUN(name string) (*os.File, error) {
 
 	_, _, errno := syscall.Syscall(
 		syscall.SYS_IOCTL,
-		f.Fd(),
+		uintptr(fd),
 		uintptr(tunSetIFF),
 		uintptr(unsafe.Pointer(&req)),
 	)
 	if errno != 0 {
-		_ = f.Close()
+		_ = syscall.Close(fd)
 		return nil, fmt.Errorf("TUNSETIFF %q: %w", name, errno)
 	}
-	return f, nil
+	return &tunDevice{fd: fd}, nil
 }
 
 func configureTUNInterface(ifName string) error {
@@ -68,18 +98,18 @@ func configureTUNInterface(ifName string) error {
 // ServeUserNetwork creates eth0 (10.0.2.15/24 -> gw 10.0.2.2) via /dev/net/tun and
 // bridges framed IPv4 packets to the host net-daemon over AF_VSOCK port vsockPort.
 func ServeUserNetwork(vsockPort uint32) error {
-	tunFile, err := openTUN("eth0")
+	tunDev, err := openTUN("eth0")
 	if err != nil {
 		return err
 	}
 	if err := configureTUNInterface("eth0"); err != nil {
-		_ = tunFile.Close()
+		_ = tunDev.Close()
 		return err
 	}
 
 	ln, err := vsock.ListenAFVsock(vsockPort)
 	if err != nil {
-		_ = tunFile.Close()
+		_ = tunDev.Close()
 		return fmt.Errorf("listen AF_VSOCK net port %d: %w", vsockPort, err)
 	}
 	log.Printf("user-space network ready on eth0 (%s -> %s), listening on AF_VSOCK port %d",
@@ -94,7 +124,7 @@ func ServeUserNetwork(vsockPort uint32) error {
 	go func() {
 		buf := make([]byte, netstack.MaxPacketSize)
 		for {
-			n, err := tunFile.Read(buf)
+			n, err := tunDev.Read(buf)
 			if err != nil {
 				log.Printf("tun read error: %v", err)
 				return
@@ -113,7 +143,7 @@ func ServeUserNetwork(vsockPort uint32) error {
 
 	go func() {
 		defer ln.Close()
-		defer tunFile.Close()
+		defer tunDev.Close()
 		for {
 			conn, err := ln.Accept()
 			if err != nil {
@@ -136,7 +166,7 @@ func ServeUserNetwork(vsockPort uint32) error {
 				if err != nil {
 					break
 				}
-				if _, err := tunFile.Write(pkt); err != nil {
+				if _, err := tunDev.Write(pkt); err != nil {
 					log.Printf("tun write error: %v", err)
 				}
 			}
