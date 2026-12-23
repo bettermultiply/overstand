@@ -89,7 +89,8 @@ type ResolveOptions struct {
 	Cwd            string          // caller working directory (defaults to os.Getwd())
 	EnvInstance    string          // optional OVERSTAND_INSTANCE override
 	Session        *SessionContext // optional caller session context (defaults to CurrentSessionContext())
-	RunningOnly    bool            // if true, only consider live running instances
+	RunningOnly           bool            // if true, only consider live running instances
+	DisableSingleFallback bool            // if true, do not fall back to an unrelated single sandbox outside cwd/session
 }
 
 // ResolveInstance transparently maps a caller context to a sandbox instance:
@@ -202,8 +203,8 @@ func (m *Manager) ResolveInstance(ctx context.Context, opts ResolveOptions) (*In
 		}
 	}
 
-	// Single-instance fallback when no cwd match occurred.
-	if len(candidates) == 1 {
+	// Single-instance fallback when no cwd match occurred (skipped for destructive actions like `down`).
+	if !opts.DisableSingleFallback && len(candidates) == 1 {
 		st := candidates[0].InstanceState
 		return &st, nil
 	}
@@ -217,10 +218,17 @@ func (m *Manager) ResolveInstance(ctx context.Context, opts ResolveOptions) (*In
 		return matched, nil
 	}
 
-	// Ambiguous multi-sandbox situation outside all workspaces (Fail-Closed).
+	// Outside all workspaces with no session match (Fail-Closed).
 	var lines []string
 	for _, c := range candidates {
 		lines = append(lines, fmt.Sprintf("  - %-20s %s   (ssh %s)", c.Name, c.WorkDir, DirectSSHAlias(c.Name)))
+	}
+	if len(candidates) == 1 {
+		return nil, fmt.Errorf(
+			"current directory %s is outside the bound workspace of the only sandbox:\n%s\nChange into its workspace, pass the sandbox name explicitly, or use `--all`.",
+			displayDir(cwd),
+			strings.Join(lines, "\n"),
+		)
 	}
 	return nil, fmt.Errorf(
 		"multiple sandboxes are active and current directory %s is outside all bound workspaces:\n%s\nChange into a workspace, use `ssh <name>.overstand`, or set OVERSTAND_SESSION / OVERSTAND_INSTANCE.",

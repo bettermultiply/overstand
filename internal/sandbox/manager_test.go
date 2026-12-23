@@ -268,10 +268,19 @@ func TestManagerFullLifecycleAndTransparentRouting(t *testing.T) {
 		t.Fatalf("mgr.Down stA: %v", err)
 	}
 
-	// With only 1 sandbox left, even `outside` falls back cleanly to repoB.
+	// With only 1 sandbox left, connect-path (`outside`) falls back to repoB,
+	// but destructive `DisableSingleFallback` fails closed when outside all workspaces.
 	gotFallback, err := mgr.ResolveInstance(ctx, ResolveOptions{Cwd: outside, RunningOnly: true})
 	if err != nil || gotFallback.Name != stB.Name {
 		t.Fatalf("expected single-instance fallback to repoB, got %+v (err=%v)", gotFallback, err)
+	}
+	if _, err := mgr.ResolveInstance(ctx, ResolveOptions{
+		Cwd:                   outside,
+		Session:               &SessionContext{Key: "other-session"},
+		RunningOnly:           false,
+		DisableSingleFallback: true,
+	}); err == nil {
+		t.Fatal("expected DisableSingleFallback to fail closed outside all workspaces")
 	}
 
 	// Destroying the last sandbox keeps `Host overstand` in ssh_config so `ssh overstand`

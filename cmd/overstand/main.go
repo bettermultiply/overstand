@@ -343,9 +343,10 @@ Examples:
 	}
 
 	st, err := mgr.ResolveInstance(ctx, sandbox.ResolveOptions{
-		ExplicitTarget: target,
-		EnvInstance:    os.Getenv("OVERSTAND_INSTANCE"),
-		RunningOnly:    false,
+		ExplicitTarget:        target,
+		EnvInstance:           os.Getenv("OVERSTAND_INSTANCE"),
+		RunningOnly:           false,
+		DisableSingleFallback: true,
 	})
 	if err != nil {
 		if *cleanSSH {
