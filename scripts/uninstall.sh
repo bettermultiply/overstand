@@ -123,6 +123,17 @@ remove_file_maybe_sudo() {
   fi
 }
 
+restore_ssh_config_owner() {
+  local cfg="$1"
+  if [[ ! -f "$cfg" ]]; then
+    return 0
+  fi
+  chmod 600 "$cfg"
+  if [[ "$(id -u)" == "0" && -n "${SUDO_USER:-}" ]]; then
+    chown "${TARGET_UID}:${TARGET_GID}" "$cfg"
+  fi
+}
+
 clean_ssh_config() {
   local cfg="$1"
   if [[ ! -f "$cfg" ]]; then
@@ -142,11 +153,8 @@ clean_ssh_config() {
     /^# END OVERSTAND MANAGED:/   { skip = 0; next }
     !skip { print }
   ' "$cfg" > "$tmp"
-  chmod 600 "$tmp"
-  if [[ "$(id -u)" == "0" && -n "${SUDO_USER:-}" ]]; then
-    chown "${TARGET_UID}:${TARGET_GID}" "$tmp"
-  fi
   mv -f -- "$tmp" "$cfg"
+  restore_ssh_config_owner "$cfg"
 }
 
 # Validate OVERSTAND_HOME early when data removal is enabled
@@ -160,7 +168,11 @@ OVERSTAND_BIN="${INSTALL_DIR}/overstand"
 if [[ -x "$OVERSTAND_BIN" ]]; then
   log "Stopping running sandboxes via ${OVERSTAND_BIN} down --all --clean-ssh"
   if [[ "$DRY_RUN" != "1" ]]; then
+    HOME="$TARGET_HOME" \
+    OVERSTAND_HOME="$OVERSTAND_HOME" \
+    OVERSTAND_SSH_CONFIG="$OVERSTAND_SSH_CONFIG" \
     "$OVERSTAND_BIN" down --all --clean-ssh || true
+    restore_ssh_config_owner "$OVERSTAND_SSH_CONFIG"
   fi
 fi
 
@@ -176,6 +188,9 @@ if [[ -n "${OVERSTAND_RUNTIME_DIR:-}" ]]; then
 else
   if [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
     safe_rm_dir "${XDG_RUNTIME_DIR}/overstand" "XDG runtime directory"
+  fi
+  if [[ "${XDG_RUNTIME_DIR:-}" != "/run/user/${TARGET_UID}" ]]; then
+    safe_rm_dir "/run/user/${TARGET_UID}/overstand" "user runtime directory"
   fi
   safe_rm_dir "/tmp/overstand-${TARGET_UID}" "fallback runtime directory"
 fi

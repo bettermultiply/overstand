@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -208,5 +209,89 @@ func TestUninstallRefusesUnsafeOverstandHome(t *testing.T) {
 	}
 	if !strings.Contains(out, "Refusing to remove unsafe") {
 		t.Errorf("unexpected error message:\n%s", out)
+	}
+}
+
+func TestUninstallSudoPassesTargetEnvToOverstand(t *testing.T) {
+	u, err := user.Current()
+	if err != nil {
+		t.Fatalf("current user: %v", err)
+	}
+
+	root := t.TempDir()
+	binDir := filepath.Join(root, "bin")
+	sysBinDir := filepath.Join(root, "sysbin")
+	targetHome := filepath.Join(root, "target-home")
+	rootHome := filepath.Join(root, "root-home")
+	sshDir := filepath.Join(targetHome, ".ssh")
+	overstandHome := filepath.Join(targetHome, ".local", "share", "overstand")
+	runtimeDir := filepath.Join(root, "runtime")
+
+	for _, d := range []string{binDir, sysBinDir, targetHome, rootHome, sshDir, overstandHome, runtimeDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	// Fake getent returning targetHome for SUDO_USER
+	getentScript := "#!/usr/bin/env bash\necho '" + u.Username + ":x:" + u.Uid + ":" + u.Gid + "::" + targetHome + ":/bin/bash'\n"
+	if err := os.WriteFile(filepath.Join(sysBinDir, "getent"), []byte(getentScript), 0o755); err != nil {
+		t.Fatalf("write fake getent: %v", err)
+	}
+
+	envLog := filepath.Join(root, "overstand-env.log")
+	overstandScript := "#!/usr/bin/env bash\nprintf 'HOME=%s\nOVERSTAND_HOME=%s\nOVERSTAND_SSH_CONFIG=%s\nARGS=%s\n' \"$HOME\" \"$OVERSTAND_HOME\" \"$OVERSTAND_SSH_CONFIG\" \"$*\" > \"" + envLog + "\"\n"
+	if err := os.WriteFile(filepath.Join(binDir, "overstand"), []byte(overstandScript), 0o755); err != nil {
+		t.Fatalf("write fake overstand: %v", err)
+	}
+
+	sshConfig := filepath.Join(sshDir, "config")
+	if err := os.WriteFile(sshConfig, []byte("Host keep\n  HostName 10.0.0.1\n"), 0o600); err != nil {
+		t.Fatalf("write ssh config: %v", err)
+	}
+
+	// Build a clean env simulating sudo: HOME=rootHome, SUDO_USER=current user, OVERSTAND_* unset
+	var cleanEnv []string
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "HOME=") ||
+			strings.HasPrefix(kv, "SUDO_USER=") ||
+			strings.HasPrefix(kv, "OVERSTAND_HOME=") ||
+			strings.HasPrefix(kv, "OVERSTAND_SSH_CONFIG=") ||
+			strings.HasPrefix(kv, "OVERSTAND_RUNTIME_DIR=") ||
+			strings.HasPrefix(kv, "XDG_RUNTIME_DIR=") ||
+			strings.HasPrefix(kv, "PATH=") {
+			continue
+		}
+		cleanEnv = append(cleanEnv, kv)
+	}
+	cleanEnv = append(cleanEnv,
+		"PATH="+sysBinDir+":"+os.Getenv("PATH"),
+		"HOME="+rootHome,
+		"SUDO_USER="+u.Username,
+		"INSTALL_DIR="+binDir,
+		"OVERSTAND_RUNTIME_DIR="+runtimeDir,
+	)
+
+	cmd := exec.Command("bash", uninstallScriptPath(t))
+	cmd.Env = cleanEnv
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("sudo-simulated uninstall failed: %v\n%s", err, string(out))
+	}
+
+	gotBytes, err := os.ReadFile(envLog)
+	if err != nil {
+		t.Fatalf("expected fake overstand to record env: %v", err)
+	}
+	got := string(gotBytes)
+	for _, want := range []string{
+		"HOME=" + targetHome,
+		"OVERSTAND_HOME=" + overstandHome,
+		"OVERSTAND_SSH_CONFIG=" + sshConfig,
+		"ARGS=down --all --clean-ssh",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("overstand did not receive %q; got:\n%s", want, got)
+		}
 	}
 }
