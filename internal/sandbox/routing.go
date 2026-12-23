@@ -10,7 +10,7 @@ import (
 )
 
 // CanonicalSSHHost is the default SSH host alias written to ~/.ssh/config.
-// Combined with `*.overstand`, agents can use `ssh overstand` (context-routed)
+// Combined with `*.overstand`, agents can use `ssh overstand` (session/cwd auto-routed)
 // or `ssh <name>.overstand` (direct instance routing) with zero config churn.
 const CanonicalSSHHost = "overstand"
 
@@ -67,8 +67,8 @@ func DeriveInstanceName(workDir string) string {
 }
 
 // GenerateUniqueInstanceName returns a fresh instance name for workDir that does
-// not collide with any existing sandbox (used by `overstand up --new` to run
-// multiple parallel sandboxes against the same repository).
+// not collide with any existing sandbox (used by `overstand up --new` or automatic
+// multi-session isolation in the same repository).
 func GenerateUniqueInstanceName(workDir string, exists func(string) bool) string {
 	base := DeriveInstanceName(workDir)
 	if exists == nil || !exists(base) {
@@ -85,18 +85,21 @@ func GenerateUniqueInstanceName(workDir string, exists func(string) bool) string
 
 // ResolveOptions controls how ResolveInstance selects a sandbox.
 type ResolveOptions struct {
-	ExplicitTarget string // optional explicit instance name or <name>.overstand from CLI / SSH %h
-	Cwd            string // caller working directory (defaults to os.Getwd())
-	EnvInstance    string // optional OVERSTAND_INSTANCE override
-	RunningOnly    bool   // if true, only consider live running instances
+	ExplicitTarget string          // optional explicit instance name or <name>.overstand from CLI / SSH %h
+	Cwd            string          // caller working directory (defaults to os.Getwd())
+	EnvInstance    string          // optional OVERSTAND_INSTANCE override
+	Session        *SessionContext // optional caller session context (defaults to CurrentSessionContext())
+	RunningOnly    bool            // if true, only consider live running instances
 }
 
 // ResolveInstance transparently maps a caller context to a sandbox instance:
 //  1. Explicit target name or `<name>.overstand` (if provided and not generic "overstand")
 //  2. OVERSTAND_INSTANCE environment variable
 //  3. Longest-prefix match of caller cwd against each candidate's WorkDir
-//     (if multiple sandboxes share the same WorkDir, returns an actionable disambiguation error)
+//     (when multiple sandboxes share the same WorkDir, narrows by caller SessionKey /
+//     Linux process ancestry before falling back to a Fail-Closed disambiguation error)
 //  4. Single-instance fallback when exactly one candidate exists
+//  5. Session match across all candidates when outside all bound workspaces
 func (m *Manager) ResolveInstance(ctx context.Context, opts ResolveOptions) (*InstanceState, error) {
 	explicit := strings.TrimSpace(opts.ExplicitTarget)
 	if explicit != "" && explicit != CanonicalSSHHost {
@@ -122,6 +125,11 @@ func (m *Manager) ResolveInstance(ctx context.Context, opts ResolveOptions) (*In
 			return nil, fmt.Errorf("OVERSTAND_INSTANCE=%q is not running (run `overstand up --name %s` first)", st.Name, st.Name)
 		}
 		return st, nil
+	}
+
+	callerSession := CurrentSessionContext()
+	if opts.Session != nil {
+		callerSession = *opts.Session
 	}
 
 	cwd := opts.Cwd
@@ -181,12 +189,15 @@ func (m *Manager) ResolveInstance(ctx context.Context, opts ResolveOptions) (*In
 			return &matches[0], nil
 		}
 		if len(matches) > 1 {
+			if matched, ok := selectBySession(matches, callerSession); ok {
+				return matched, nil
+			}
 			var lines []string
 			for _, m := range matches {
 				lines = append(lines, fmt.Sprintf("  - %-20s ssh %s   (or OVERSTAND_INSTANCE=%s)", m.Name, DirectSSHAlias(m.Name), m.Name))
 			}
 			return nil, fmt.Errorf(
-				"multiple sandboxes are active for %s:\n%s\nConnect directly with `ssh <name>.overstand` or bind your shell via `export OVERSTAND_INSTANCE=<name>`.",
+				"multiple sandboxes are active for %s and could not be distinguished by session:\n%s\nConnect directly with `ssh <name>.overstand`, bind `export OVERSTAND_INSTANCE=<name>`, or isolate parallel agents via `OVERSTAND_SESSION` / `git worktree`.",
 				displayDir(cwd),
 				strings.Join(lines, "\n"),
 			)
@@ -199,13 +210,22 @@ func (m *Manager) ResolveInstance(ctx context.Context, opts ResolveOptions) (*In
 		return &st, nil
 	}
 
-	// Ambiguous multi-sandbox situation outside all workspaces.
+	// Try session reverse-lookup across all active candidates even when cwd is outside workspaces.
+	allStates := make([]InstanceState, len(candidates))
+	for i := range candidates {
+		allStates[i] = candidates[i].InstanceState
+	}
+	if matched, ok := selectBySession(allStates, callerSession); ok {
+		return matched, nil
+	}
+
+	// Ambiguous multi-sandbox situation outside all workspaces (Fail-Closed).
 	var lines []string
 	for _, c := range candidates {
 		lines = append(lines, fmt.Sprintf("  - %-20s %s   (ssh %s)", c.Name, c.WorkDir, DirectSSHAlias(c.Name)))
 	}
 	return nil, fmt.Errorf(
-		"multiple sandboxes are active and current directory %s is outside all bound workspaces:\n%s\nChange into a workspace, use `ssh <name>.overstand`, or set OVERSTAND_INSTANCE.",
+		"multiple sandboxes are active and current directory %s is outside all bound workspaces:\n%s\nChange into a workspace, use `ssh <name>.overstand`, or set OVERSTAND_SESSION / OVERSTAND_INSTANCE.",
 		displayDir(cwd),
 		strings.Join(lines, "\n"),
 	)

@@ -41,6 +41,9 @@ func TestUpsertAndRemoveHostWildcard(t *testing.T) {
 	if !strings.Contains(text, "Host overstand *.overstand") {
 		t.Fatalf("expected wildcard Host overstand *.overstand:\n%s", text)
 	}
+	if !strings.Contains(text, "ControlMaster no") {
+		t.Fatalf("expected ControlMaster no in ssh config:\n%s", text)
+	}
 	if strings.Count(text, "# BEGIN OVERSTAND MANAGED: overstand") != 1 {
 		t.Fatalf("expected single managed block:\n%s", text)
 	}

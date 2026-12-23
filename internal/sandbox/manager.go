@@ -35,6 +35,9 @@ type InstanceState struct {
 	SSHAlias       string                 `json:"ssh_alias"`
 	WorkDir        string                 `json:"work_dir"`
 	Template       string                 `json:"template,omitempty"`
+	SessionKey     string                 `json:"session_key,omitempty"`
+	SessionSource  string                 `json:"session_source,omitempty"`
+	OwnerAncestors []ProcessAnchor        `json:"owner_ancestors,omitempty"`
 	OverstandBin   string                 `json:"overstand_bin,omitempty"`
 	CPUs           int                    `json:"cpus"`
 	MemoryMiB      int64                  `json:"memory_mib"`
@@ -75,7 +78,9 @@ type UpOptions struct {
 	Name             string
 	NewInstance      bool
 	WorkDir          string
+	Image            string // unified selector: local rootfs file path or saved template name
 	Template         string
+	Session          *SessionContext // optional override (defaults to CurrentSessionContext())
 	Recreate         bool
 	CPUs             int
 	MemoryMiB        int64
@@ -284,6 +289,15 @@ func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error
 		return nil, fmt.Errorf("invalid --net mode %q (supported: user, none)", opts.NetMode)
 	}
 
+	callerSession := CurrentSessionContext()
+	if opts.Session != nil {
+		callerSession = *opts.Session
+	}
+
+	if err := resolveImageOption(&opts); err != nil {
+		return nil, err
+	}
+
 	name := strings.TrimSpace(opts.Name)
 	if name == "" {
 		if opts.NewInstance {
@@ -292,7 +306,7 @@ func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error
 				return err == nil
 			})
 		} else {
-			name = DeriveInstanceName(absWorkDir)
+			name = m.resolveUpInstanceName(ctx, absWorkDir, callerSession)
 		}
 	} else {
 		name = InstanceNameFromTarget(name)
@@ -419,32 +433,35 @@ func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error
 	}
 
 	st := &InstanceState{
-		Name:          name,
-		SSHAlias:      CanonicalSSHHost,
-		WorkDir:       absWorkDir,
-		Template:      usedTemplate,
-		OverstandBin:  opts.OverstandBin,
-		CPUs:          opts.CPUs,
-		MemoryMiB:     opts.MemoryMiB,
-		CID:           cid,
-		SSHVsockPort:  vsock.DefaultSSHVsockPort,
-		NetVsockPort:  vsock.DefaultNetVsockPort,
-		FwdVsockPort:  vsock.DefaultFwdVsockPort,
-		NetMode:       netMode,
-		Ports:         opts.Ports,
-		InstanceDir:   instDir,
-		RuntimeDir:    runDir,
-		RootfsCopy:    rootfsCopy,
-		KernelPath:    opts.KernelPath,
-		InitramfsPath: opts.InitramfsPath,
-		APISocket:     apiSock,
-		VsockSocket:   vsockSock,
-		VirtiofsSock:  vfsSock,
-		ConsoleLog:    filepath.Join(instDir, "console.log"),
-		VirtiofsdLog:  filepath.Join(instDir, "virtiofsd.log"),
-		CHLog:         filepath.Join(instDir, "cloud-hypervisor.log"),
-		NetLog:        filepath.Join(instDir, "net-daemon.log"),
-		CreatedAt:     time.Now().UTC(),
+		Name:           name,
+		SSHAlias:       CanonicalSSHHost,
+		WorkDir:        absWorkDir,
+		Template:       usedTemplate,
+		SessionKey:     callerSession.SessionKey,
+		SessionSource:  callerSession.SessionSource,
+		OwnerAncestors: callerSession.Ancestors,
+		OverstandBin:   opts.OverstandBin,
+		CPUs:           opts.CPUs,
+		MemoryMiB:      opts.MemoryMiB,
+		CID:            cid,
+		SSHVsockPort:   vsock.DefaultSSHVsockPort,
+		NetVsockPort:   vsock.DefaultNetVsockPort,
+		FwdVsockPort:   vsock.DefaultFwdVsockPort,
+		NetMode:        netMode,
+		Ports:          opts.Ports,
+		InstanceDir:    instDir,
+		RuntimeDir:     runDir,
+		RootfsCopy:     rootfsCopy,
+		KernelPath:     opts.KernelPath,
+		InitramfsPath:  opts.InitramfsPath,
+		APISocket:      apiSock,
+		VsockSocket:    vsockSock,
+		VirtiofsSock:   vfsSock,
+		ConsoleLog:     filepath.Join(instDir, "console.log"),
+		VirtiofsdLog:   filepath.Join(instDir, "virtiofsd.log"),
+		CHLog:          filepath.Join(instDir, "cloud-hypervisor.log"),
+		NetLog:         filepath.Join(instDir, "net-daemon.log"),
+		CreatedAt:      time.Now().UTC(),
 	}
 
 	cleanupOnErr := true
@@ -1013,4 +1030,80 @@ func detectVirtiofsdSandboxMode() string {
 		}
 	}
 	return "namespace"
+}
+
+// resolveImageOption maps the unified --image / OVERSTAND_IMAGE selector into
+// either opts.BaseRootfsPath (for local files/paths) or opts.Template (for saved templates).
+func resolveImageOption(opts *UpOptions) error {
+	img := strings.TrimSpace(opts.Image)
+	if img == "" && strings.TrimSpace(opts.Template) == "" && strings.TrimSpace(opts.BaseRootfsPath) == "" {
+		img = strings.TrimSpace(os.Getenv("OVERSTAND_IMAGE"))
+	}
+	if img == "" {
+		return nil
+	}
+	if strings.TrimSpace(opts.Template) != "" || strings.TrimSpace(opts.BaseRootfsPath) != "" {
+		return fmt.Errorf("--image cannot be combined with --template or --rootfs")
+	}
+	if looksLikeImagePath(img) {
+		opts.BaseRootfsPath = img
+	} else {
+		opts.Template = img
+	}
+	return nil
+}
+
+func looksLikeImagePath(s string) bool {
+	if strings.ContainsRune(s, '/') || strings.ContainsRune(s, filepath.Separator) {
+		return true
+	}
+	if strings.HasPrefix(s, ".") || strings.HasPrefix(s, "~") {
+		return true
+	}
+	lower := strings.ToLower(s)
+	for _, ext := range []string{".raw", ".img", ".ext4", ".qcow2", ".bin"} {
+		if strings.HasSuffix(lower, ext) {
+			return true
+		}
+	}
+	if fi, err := os.Stat(s); err == nil && !fi.IsDir() {
+		return true
+	}
+	return false
+}
+
+// resolveUpInstanceName picks the sandbox name for an unnamed `overstand up`:
+//  1. If a running sandbox for absWorkDir already belongs to callerSession, reuse its name.
+//  2. If the default directory name is idle or owned by the same session, use it.
+//  3. If the default directory name is actively owned by another live session,
+//     allocate a fresh non-colliding name so parallel agent sessions stay isolated automatically.
+func (m *Manager) resolveUpInstanceName(ctx context.Context, absWorkDir string, callerSession SessionContext) string {
+	if items, err := m.List(ctx); err == nil {
+		for _, it := range items {
+			if it.Status != "running" {
+				continue
+			}
+			wd := it.WorkDir
+			if canonWD, err := CanonicalDir(wd); err == nil {
+				wd = canonWD
+			}
+			if wd != absWorkDir {
+				continue
+			}
+			if isSameLiveSession(callerSession, &it.InstanceState) {
+				return it.Name
+			}
+		}
+	}
+
+	defName := DeriveInstanceName(absWorkDir)
+	if existing, err := m.LoadState(defName); err == nil && processAlive(existing.CHPID) && existing.WorkDir == absWorkDir {
+		if !isSameLiveSession(callerSession, existing) {
+			return GenerateUniqueInstanceName(absWorkDir, func(cand string) bool {
+				_, err := os.Stat(m.stateFile(cand))
+				return err == nil
+			})
+		}
+	}
+	return defName
 }

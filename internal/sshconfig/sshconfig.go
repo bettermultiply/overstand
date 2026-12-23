@@ -50,6 +50,8 @@ Host %s
     IdentityFile "%s"
     IdentitiesOnly yes
     ProxyCommand "%s" dial %%h --port %d
+    ControlMaster no
+    ControlPath none
     StrictHostKeyChecking no
     UserKnownHostsFile /dev/null
     LogLevel ERROR
