@@ -276,7 +276,7 @@ func TestManagerFullLifecycleAndTransparentRouting(t *testing.T) {
 	}
 	if _, err := mgr.ResolveInstance(ctx, ResolveOptions{
 		Cwd:                   outside,
-		Session:               &SessionContext{Key: "other-session"},
+		Session:               &SessionContext{SessionKey: "other-session"},
 		RunningOnly:           false,
 		DisableSingleFallback: true,
 	}); err == nil {
