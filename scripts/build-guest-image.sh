@@ -104,7 +104,7 @@ $SUDO mount --bind /proc "${MNTDIR}/proc"
 $SUDO mount --bind /sys "${MNTDIR}/sys"
 $SUDO mount --bind /dev "${MNTDIR}/dev"
 CHROOT_PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-$SUDO chroot "$MNTDIR" /usr/bin/env PATH="$CHROOT_PATH" update-initramfs -u -k all
+$SUDO chroot "$MNTDIR" /usr/bin/env PATH="$CHROOT_PATH" LC_ALL=C update-initramfs -u -k all
 
 VMLINUZ_IN_CHROOT="$(ls "${MNTDIR}"/boot/vmlinuz-* | sort -V | tail -n 1)"
 INITRD_IN_CHROOT="$(ls "${MNTDIR}"/boot/initrd.img-* | sort -V | tail -n 1)"
@@ -119,6 +119,9 @@ $SUDO chmod 0700 "${MNTDIR}/root/.ssh"
 $SUDO tee "${MNTDIR}/etc/hostname" >/dev/null << 'EOF'
 overstand
 EOF
+
+# Comment out Debian's default Subsystem sftp so overstand.conf can set `-d /workspace` without duplicate-Subsystem failure.
+$SUDO sed -i 's/^[[:space:]]*Subsystem[[:space:]]\+sftp[[:space:]]/# &/' "${MNTDIR}/etc/ssh/sshd_config"
 
 $SUDO tee "${MNTDIR}/etc/ssh/sshd_config.d/overstand.conf" >/dev/null << 'EOF'
 PermitRootLogin prohibit-password
@@ -144,8 +147,10 @@ RestartSec=1
 WantedBy=multi-user.target
 EOF
 
-$SUDO chroot "$MNTDIR" /usr/bin/env PATH="$CHROOT_PATH" systemctl enable ssh || true
-$SUDO chroot "$MNTDIR" /usr/bin/env PATH="$CHROOT_PATH" systemctl enable standd.service
+$SUDO mkdir -p "${MNTDIR}/run/sshd"
+$SUDO chroot "$MNTDIR" /usr/bin/env PATH="$CHROOT_PATH" LC_ALL=C /usr/sbin/sshd -t
+$SUDO chroot "$MNTDIR" /usr/bin/env PATH="$CHROOT_PATH" LC_ALL=C systemctl enable ssh || true
+$SUDO chroot "$MNTDIR" /usr/bin/env PATH="$CHROOT_PATH" LC_ALL=C systemctl enable standd.service
 
 $SUDO umount -lf "${MNTDIR}/proc" "${MNTDIR}/sys" "${MNTDIR}/dev"
 $SUDO umount "$MNTDIR"
