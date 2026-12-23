@@ -103,8 +103,7 @@ type ResolveOptions struct {
 func (m *Manager) ResolveInstance(ctx context.Context, opts ResolveOptions) (*InstanceState, error) {
 	explicit := strings.TrimSpace(opts.ExplicitTarget)
 	if explicit != "" && explicit != CanonicalSSHHost {
-		name := InstanceNameFromTarget(explicit)
-		st, err := m.LoadState(name)
+		st, err := m.LoadState(explicit)
 		if err != nil {
 			return nil, err
 		}
@@ -116,8 +115,7 @@ func (m *Manager) ResolveInstance(ctx context.Context, opts ResolveOptions) (*In
 
 	envInst := strings.TrimSpace(opts.EnvInstance)
 	if envInst != "" {
-		name := InstanceNameFromTarget(envInst)
-		st, err := m.LoadState(name)
+		st, err := m.LoadState(envInst)
 		if err != nil {
 			return nil, fmt.Errorf("OVERSTAND_INSTANCE=%q not found: %w", envInst, err)
 		}
