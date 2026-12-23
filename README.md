@@ -17,7 +17,7 @@
 
 ## 快速开始（3 步上手）
 
-### 1. 安装依赖并编译 `overstand`
+### 1. 编译安装 `overstand` 并先跑体检
 
 环境要求：Linux 宿主机（支持 `/dev/kvm`），已安装 Go 1.22+ 与 OpenSSH 客户端。
 
@@ -25,15 +25,17 @@
 git clone https://github.com/bettermultiply/overstand.git
 cd overstand
 
-make deps     # 安装 cloud-hypervisor 与 virtiofsd
-make build    # 编译 bin/overstand 与 bin/standd
-sudo make install
+make build         # 编译 bin/overstand 与 bin/standd
+sudo make install  # 安装 /usr/local/bin/overstand
+overstand doctor   # 一次性列出本机缺失的依赖与修复命令
 ```
 
-### 2. 一键体检并准备极简基础镜像（首次执行一次）
+### 2. 按体检提示补齐宿主机依赖与基础镜像（首次执行一次）
+
+如果 `overstand doctor` 提示缺少 `cloud-hypervisor` 或 `virtiofsd`：
 
 ```bash
-overstand doctor
+make deps
 ```
 
 如果提示缺少基础 Guest 镜像，二选一即可：
