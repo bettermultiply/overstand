@@ -1,0 +1,27 @@
+name: Design / UX / AX Proposal
+description: Track a design decision, multi-PR feature, or UX/AX improvement
+title: "[Design] <scope>: <concise topic>"
+labels: ["design"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem & Evidence
+      description: Concrete human UX or agent AX friction observed in practice.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Direction & Trade-offs
+      description: Key contract/behavior changes, rejected alternatives, and why.
+    validations:
+      required: true
+  - type: textarea
+    id: checklist
+    attributes:
+      label: Tracking Checklist (optional)
+      description: For multi-PR work, list milestones here so PRs can reference `Part of #N`.
+      placeholder: |
+        - [ ] Milestone 1
+        - [ ] Milestone 2
