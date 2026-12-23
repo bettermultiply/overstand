@@ -126,11 +126,38 @@ overstand/
 ├── templates/              # 可选 Overstandfile 模板配方 (ebpf / go / python / node)
 ├── scripts/
 │   ├── install-deps.sh     # 安装 cloud-hypervisor 与 virtiofsd
-│   └── build-guest-image.sh# 构建极简通用 Debian 基础镜像
+│   ├── build-guest-image.sh# 构建极简通用 Debian 基础镜像
+│   └── uninstall.sh        # 一键清理沙箱、二进制、SSH 配置与本地数据
 ├── skills/
 │   └── overstand/SKILL.md  # 面向 AI Agent 的零记名极简技能定义
 └── Makefile
 ```
+
+## 卸载
+
+一键停止所有运行中的沙箱并清理二进制、运行态 socket、SSH 配置块与本地数据：
+
+```bash
+make uninstall
+```
+
+支持预览、保留数据或同时清理可选依赖：
+
+```bash
+# 仅预览将执行的操作，不做实际修改
+DRY_RUN=1 make uninstall
+
+# 保留 ~/.local/share/overstand（镜像、模板、SSH 密钥）
+KEEP_DATA=1 make uninstall
+
+# 同时删除 cloud-hypervisor 二进制与 OpenCode 插件
+PURGE_DEPS=1 make uninstall
+
+# 也可直接调用脚本并组合参数
+./scripts/uninstall.sh --dry-run --purge-deps
+```
+
+> 注：通过系统包管理器安装的 `virtiofsd`、`debootstrap`、`e2fsprogs` 不会自动卸载，如不再需要请使用 `apt`/`dnf` 手动移除。
 
 ## License
 

@@ -3,7 +3,7 @@ GO ?= go
 GOOS_LINUX := linux
 GOARCH ?= $(shell $(GO) env GOARCH)
 
-.PHONY: all build build-host build-guest test vet fmt install clean rootfs deps
+.PHONY: all build build-host build-guest test vet fmt install uninstall clean rootfs deps
 
 all: vet test build
 
@@ -28,6 +28,9 @@ fmt:
 
 install: build-host
 	install -m 0755 $(BINARY_DIR)/overstand /usr/local/bin/overstand
+
+uninstall:
+	./scripts/uninstall.sh
 
 deps:
 	./scripts/install-deps.sh
