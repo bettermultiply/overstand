@@ -524,7 +524,7 @@ func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error
 			Cmdline:   cmdline,
 		},
 		Disks: []chclient.DiskConfig{
-			{Path: st.RootfsCopy},
+			{Path: st.RootfsCopy, ImageType: "Raw"},
 		},
 		Fs: []chclient.FsConfig{
 			{
@@ -981,6 +981,7 @@ func resolveVirtiofsdBinary() string {
 	}
 	for _, candidate := range []string{
 		"/usr/libexec/virtiofsd",
+		"/usr/lib/virtiofsd",
 		"/usr/lib/qemu/virtiofsd",
 		"/usr/local/bin/virtiofsd",
 	} {
