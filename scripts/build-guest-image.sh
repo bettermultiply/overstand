@@ -46,7 +46,9 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 mkdir -p "$IMAGE_DIR"
-WORKDIR="$(mktemp -d)"
+WORK_BASE="${TMPDIR:-$OVERSTAND_HOME}"
+mkdir -p "$WORK_BASE"
+WORKDIR="$(mktemp -d "${WORK_BASE}/.build-rootfs.XXXXXX")"
 MNTDIR="${WORKDIR}/mnt"
 mkdir -p "$MNTDIR"
 
@@ -67,7 +69,15 @@ mkfs.ext4 -F -q "$RAW_IMG"
 
 $SUDO mount -o loop "$RAW_IMG" "$MNTDIR"
 
-ARCH_DEB="$(dpkg --print-architecture 2>/dev/null || echo amd64)"
+if command -v dpkg >/dev/null 2>&1; then
+  ARCH_DEB="$(dpkg --print-architecture)"
+else
+  case "$(uname -m)" in
+    x86_64) ARCH_DEB="amd64" ;;
+    aarch64|arm64) ARCH_DEB="arm64" ;;
+    *) ARCH_DEB="amd64" ;;
+  esac
+fi
 BASE_PACKAGES="systemd,systemd-sysv,udev,dbus,initramfs-tools,linux-image-cloud-${ARCH_DEB},iproute2,kmod,procps,ca-certificates,curl,git,vim-tiny,openssh-server"
 if [ -n "$EXTRA_PACKAGES" ]; then
   BASE_PACKAGES="${BASE_PACKAGES},${EXTRA_PACKAGES}"
@@ -93,7 +103,8 @@ EOF
 $SUDO mount --bind /proc "${MNTDIR}/proc"
 $SUDO mount --bind /sys "${MNTDIR}/sys"
 $SUDO mount --bind /dev "${MNTDIR}/dev"
-$SUDO chroot "$MNTDIR" update-initramfs -u -k all
+CHROOT_PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+$SUDO chroot "$MNTDIR" /usr/bin/env PATH="$CHROOT_PATH" update-initramfs -u -k all
 
 VMLINUZ_IN_CHROOT="$(ls "${MNTDIR}"/boot/vmlinuz-* | sort -V | tail -n 1)"
 INITRD_IN_CHROOT="$(ls "${MNTDIR}"/boot/initrd.img-* | sort -V | tail -n 1)"
@@ -133,14 +144,14 @@ RestartSec=1
 WantedBy=multi-user.target
 EOF
 
-$SUDO chroot "$MNTDIR" systemctl enable ssh || true
-$SUDO chroot "$MNTDIR" systemctl enable standd.service
+$SUDO chroot "$MNTDIR" /usr/bin/env PATH="$CHROOT_PATH" systemctl enable ssh || true
+$SUDO chroot "$MNTDIR" /usr/bin/env PATH="$CHROOT_PATH" systemctl enable standd.service
 
 $SUDO umount -lf "${MNTDIR}/proc" "${MNTDIR}/sys" "${MNTDIR}/dev"
 $SUDO umount "$MNTDIR"
 mv "$RAW_IMG" "${IMAGE_DIR}/rootfs.raw"
-chmod 0644 "${IMAGE_DIR}/rootfs.raw" "${IMAGE_DIR}/vmlinux" "${IMAGE_DIR}/initramfs.img"
 $SUDO chown -R "${TARGET_UID}:${TARGET_GID}" "$OVERSTAND_HOME"
+chmod 0644 "${IMAGE_DIR}/rootfs.raw" "${IMAGE_DIR}/vmlinux" "${IMAGE_DIR}/initramfs.img"
 
 echo "==> Done!"
 echo "    Kernel    : ${IMAGE_DIR}/vmlinux"
