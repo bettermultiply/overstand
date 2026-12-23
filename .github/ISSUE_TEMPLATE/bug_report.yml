@@ -1,0 +1,30 @@
+name: Bug Report
+description: Report a reproducible defect in overstand
+title: "[Bug] <scope>: <concise symptom>"
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Problem & Expected Behavior
+      description: State the actual behavior vs. expected behavior concisely.
+    validations:
+      required: true
+  - type: textarea
+    id: env
+    attributes:
+      label: Host Environment
+      description: Output of `uname -a`, distro, `go version`, and `overstand doctor --json` (if available).
+      placeholder: |
+        - Kernel / OS:
+        - Go version:
+        - cloud-hypervisor / virtiofsd:
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal Reproduction Steps
+      description: Exact commands and observed output. Unverified source-code hypotheses should be marked clearly.
+    validations:
+      required: true
