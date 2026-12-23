@@ -493,3 +493,63 @@ func TestFormatLogTail(t *testing.T) {
 		t.Fatalf("expected empty string for missing log, got %q", empty)
 	}
 }
+
+
+func TestOverstandPrefixedInstanceName(t *testing.T) {
+	tmp := t.TempDir()
+	mgr := &Manager{
+		StateRoot:     filepath.Join(tmp, "state"),
+		SocketRoot:    filepath.Join(tmp, "run"),
+		SSHConfigPath: filepath.Join(tmp, "ssh_config"),
+	}
+
+	workDir := filepath.Join(tmp, "overstand")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	name := DeriveInstanceName(workDir)
+	if !strings.HasPrefix(name, "overstand-") {
+		t.Fatalf("expected derived name to have overstand- prefix, got %q", name)
+	}
+	if err := os.MkdirAll(mgr.instanceDir(name), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	st := &InstanceState{
+		Name:      name,
+		WorkDir:   workDir,
+		CHPID:     os.Getpid(),
+		CreatedAt: time.Now().UTC(),
+	}
+	if err := mgr.saveState(st); err != nil {
+		t.Fatalf("saveState: %v", err)
+	}
+
+	items, err := mgr.List(context.Background())
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(items) != 1 || items[0].Name != name {
+		t.Fatalf("List did not return %q: %+v", name, items)
+	}
+
+	for _, target := range []string{name, DirectSSHAlias(name)} {
+		got, err := mgr.LoadState(target)
+		if err != nil {
+			t.Fatalf("LoadState(%q): %v", target, err)
+		}
+		if got.Name != name {
+			t.Fatalf("LoadState(%q) = %q, want %q", target, got.Name, name)
+		}
+	}
+
+	resolved, err := mgr.ResolveInstance(context.Background(), ResolveOptions{
+		ExplicitTarget: DirectSSHAlias(name),
+		RunningOnly:    true,
+	})
+	if err != nil {
+		t.Fatalf("ResolveInstance(%q): %v", DirectSSHAlias(name), err)
+	}
+	if resolved.Name != name {
+		t.Fatalf("ResolveInstance got %q, want %q", resolved.Name, name)
+	}
+}

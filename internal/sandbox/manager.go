@@ -240,9 +240,7 @@ func (m *Manager) RemoveSSHConfig() error {
 	return sshconfig.RemoveHost(m.SSHConfigPath, CanonicalSSHHost)
 }
 
-// LoadState reads state.json for a named sandbox instance.
-func (m *Manager) LoadState(nameOrHost string) (*InstanceState, error) {
-	name := InstanceNameFromTarget(nameOrHost)
+func (m *Manager) loadStateByName(name string) (*InstanceState, error) {
 	raw, err := os.ReadFile(m.stateFile(name))
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -255,6 +253,34 @@ func (m *Manager) LoadState(nameOrHost string) (*InstanceState, error) {
 		return nil, fmt.Errorf("parse state for %q: %w", name, err)
 	}
 	return &st, nil
+}
+
+// LoadState reads state.json for a named sandbox instance or SSH alias.
+// Exact instance names (including derived names like "overstand-<hash>" when
+// the workspace directory is named "overstand") take precedence over legacy
+// "overstand-<alias>" prefix stripping.
+func (m *Manager) LoadState(nameOrHost string) (*InstanceState, error) {
+	rawTarget := strings.TrimSpace(nameOrHost)
+	exact := rawTarget
+	suffix := "." + CanonicalSSHHost
+	if strings.HasSuffix(exact, suffix) {
+		exact = strings.TrimSuffix(exact, suffix)
+	}
+	if exact != "" && exact != CanonicalSSHHost {
+		if st, err := m.loadStateByName(exact); err == nil {
+			return st, nil
+		}
+	}
+	mapped := InstanceNameFromTarget(rawTarget)
+	if mapped != exact {
+		if st, err := m.loadStateByName(mapped); err == nil {
+			return st, nil
+		}
+	}
+	if exact != "" && exact != CanonicalSSHHost {
+		return m.loadStateByName(exact)
+	}
+	return m.loadStateByName(mapped)
 }
 
 // Up launches virtiofsd + Cloud Hypervisor (+ optional user-space net-daemon),
@@ -707,9 +733,9 @@ func buildVirtiofsdArgs(binPath, sockPath, sharedDir, sandboxMode string) []stri
 // the `Host overstand *.overstand` stanza in ~/.ssh/config so `ssh overstand`
 // always returns a clear `overstand` message instead of a DNS error.
 func (m *Manager) Down(ctx context.Context, nameOrHost string) error {
-	name := InstanceNameFromTarget(nameOrHost)
-	st, err := m.LoadState(name)
+	st, err := m.LoadState(nameOrHost)
 	if err != nil {
+		name := InstanceNameFromTarget(nameOrHost)
 		_ = os.RemoveAll(m.runtimeDir(name))
 		_ = os.RemoveAll(m.instanceDir(name))
 		return err
@@ -788,7 +814,7 @@ func (m *Manager) List(ctx context.Context) ([]InstanceStatus, error) {
 		if !entry.IsDir() {
 			continue
 		}
-		st, err := m.LoadState(entry.Name())
+		st, err := m.loadStateByName(entry.Name())
 		if err != nil {
 			continue
 		}
