@@ -26,7 +26,8 @@ vet:
 fmt:
 	$(GO) fmt ./...
 
-install: build-host
+install:
+	@test -x $(BINARY_DIR)/overstand || { echo "error: $(BINARY_DIR)/overstand not built; run 'make build' first" >&2; exit 1; }
 	install -m 0755 $(BINARY_DIR)/overstand /usr/local/bin/overstand
 
 uninstall:

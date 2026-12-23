@@ -83,8 +83,12 @@ if [ -n "$EXTRA_PACKAGES" ]; then
   BASE_PACKAGES="${BASE_PACKAGES},${EXTRA_PACKAGES}"
 fi
 
-echo "==> Bootstrapping minimal Debian (${DISTRO_SUITE}) base guest image..."
+DEBOOTSTRAP_CACHE="${OVERSTAND_HOME}/cache/debootstrap"
+mkdir -p "$DEBOOTSTRAP_CACHE"
+
+echo "==> Bootstrapping minimal Debian (${DISTRO_SUITE}) base guest image (cache: ${DEBOOTSTRAP_CACHE})..."
 $SUDO debootstrap \
+  --cache-dir="${DEBOOTSTRAP_CACHE}" \
   --include="${BASE_PACKAGES}" \
   "$DISTRO_SUITE" "$MNTDIR" "$DISTRO_MIRROR"
 

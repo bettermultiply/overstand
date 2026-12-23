@@ -14,7 +14,9 @@ esac
 
 # Cloud Hypervisor >= v50 requires KVM_CAP_USER_MEMORY2 (Linux >= 6.8).
 # Automatically pick v55.0 on kernels >= 6.8, and v43.0 on older LTS kernels (e.g. 5.15 / 6.1 / 6.6).
-if [ -z "${CH_VERSION:-}" ]; then
+if [ -n "${CH_VERSION:-}" ]; then
+  CH_VERSION_PINNED=1
+else
   KMAJ="$(uname -r | cut -d. -f1)"
   KMIN="$(uname -r | cut -d. -f2 | cut -d- -f1)"
   if [ "$KMAJ" -gt 6 ] || { [ "$KMAJ" -eq 6 ] && [ "$KMIN" -ge 8 ]; }; then
@@ -30,19 +32,37 @@ if [ "$(id -u)" -ne 0 ]; then
   SUDO="sudo"
 fi
 
+TMP_BIN=""
+cleanup() {
+  if [ -n "$TMP_BIN" ]; then
+    rm -f "$TMP_BIN"
+  fi
+}
+trap cleanup EXIT
+
 echo "==> Checking cloud-hypervisor (target ${CH_VERSION} for kernel $(uname -r))..."
 if ! command -v cloud-hypervisor >/dev/null 2>&1; then
-  BIN_NAME="cloud-hypervisor-static"
-  if [ "$CH_ARCH" = "aarch64" ]; then
-    BIN_NAME="cloud-hypervisor-static-aarch64"
+  if [ -z "${CH_VERSION_PINNED:-}" ] && command -v pacman >/dev/null 2>&1 && $SUDO pacman -Sy --needed --noconfirm cloud-hypervisor; then
+    echo "cloud-hypervisor installed via pacman: $(command -v cloud-hypervisor)"
+  else
+    BIN_NAME="cloud-hypervisor-static"
+    if [ "$CH_ARCH" = "aarch64" ]; then
+      BIN_NAME="cloud-hypervisor-static-aarch64"
+    fi
+    URL="https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/${CH_VERSION}/${BIN_NAME}"
+    DL_BASE="${TMPDIR:-${HOME}/.cache/overstand}"
+    mkdir -p "$DL_BASE"
+    TMP_BIN="$(mktemp "${DL_BASE}/cloud-hypervisor.XXXXXX")"
+    echo "Downloading ${URL}..."
+    if ! curl -fsSL "$URL" -o "$TMP_BIN"; then
+      echo "error: failed to download cloud-hypervisor into ${DL_BASE} (check network or disk space; override temp dir with TMPDIR=...)" >&2
+      exit 1
+    fi
+    chmod +x "$TMP_BIN"
+    $SUDO install -m 0755 "$TMP_BIN" "${INSTALL_DIR}/cloud-hypervisor"
+    rm -f "$TMP_BIN"
+    TMP_BIN=""
   fi
-  URL="https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/${CH_VERSION}/${BIN_NAME}"
-  echo "Downloading ${URL}..."
-  TMP_BIN="$(mktemp)"
-  curl -fsSL "$URL" -o "$TMP_BIN"
-  chmod +x "$TMP_BIN"
-  $SUDO install -m 0755 "$TMP_BIN" "${INSTALL_DIR}/cloud-hypervisor"
-  rm -f "$TMP_BIN"
 else
   echo "cloud-hypervisor already installed: $(command -v cloud-hypervisor)"
 fi
