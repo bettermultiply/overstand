@@ -45,7 +45,19 @@ func main() {
 	args := os.Args[2:]
 
 	var err error
+	if handled, remErr := maybeForwardRemote(ctx, cmd, args); handled {
+		if remErr != nil {
+			if errors.Is(remErr, flag.ErrHelp) {
+				os.Exit(0)
+			}
+			fmt.Fprintf(os.Stderr, "error: %v\n", remErr)
+			os.Exit(1)
+		}
+		return
+	}
 	switch cmd {
+	case "remote":
+		err = runRemote(args)
 	case "up":
 		err = runUp(ctx, args)
 	case "stop":
@@ -110,6 +122,7 @@ Commands:
   down      Destroy the current session's sandbox and its disk (or --all)
   env       Print 'export OVERSTAND_INSTANCE=<name>' for manual shell binding
   template  Build (Overstandfile) or snapshot reusable local images (build|save|list|rm)
+  remote    Configure a daemonless remote Linux KVM host over OpenSSH (set|show|clear)
   skill     Install, list, or uninstall the overstand agent skill (pi|claude|codex|opencode|gemini|agents)
   uninstall Stop all sandboxes and remove overstand from this machine
   version   Show overstand version
@@ -144,6 +157,8 @@ Key Environment Variables:
   OVERSTAND_INSTANCE      Force routing to a specific sandbox instance name
   OVERSTAND_IDLE_STOP     Idle duration before running -> stopped (default: 30m, or "off")
   OVERSTAND_IDLE_ARCHIVE  Stopped duration before stopped -> archived (default: 2h, or "off")
+  OVERSTAND_HOST          Remote Linux KVM host over SSH (e.g. "dev@kvm-box", or "local" to disable)
+  OVERSTAND_REMOTE_BIN    Remote overstand binary path (default: "overstand")
 
 Run 'overstand <command> --help' for detailed flags and examples.
 `, version)
