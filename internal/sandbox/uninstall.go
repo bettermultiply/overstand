@@ -50,9 +50,10 @@ func (m *Manager) Uninstall(ctx context.Context, opts UninstallOptions) error {
 		return fmt.Errorf("refusing to remove unsafe OVERSTAND_HOME path: %s", m.StateRoot)
 	}
 
-	// 1. Stop all running sandboxes.
+	// 1. Stop all running sandboxes and any background idle watchdog.
 	logf("Stopping all sandboxes")
 	if !opts.DryRun {
+		m.stopIdleWatchdog()
 		if _, err := m.DownAll(ctx); err != nil {
 			logf("Warning: stopping sandboxes: %v", err)
 		}
@@ -250,13 +251,12 @@ func stripAllManagedSSHBlocks(cfgPath string) error {
 		}
 		kept = append(kept, line)
 	}
-	out := strings.TrimSpace(strings.Join(kept, "\n"))
-	if out != "" {
-		out += "\n"
+	for len(kept) > 0 && strings.TrimSpace(kept[len(kept)-1]) == "" {
+		kept = kept[:len(kept)-1]
 	}
-	tmp := cfgPath + ".overstand.tmp"
-	if err := os.WriteFile(tmp, []byte(out), 0o600); err != nil {
-		return err
+	out := ""
+	if len(kept) > 0 {
+		out = strings.Join(kept, "\n") + "\n"
 	}
-	return os.Rename(tmp, cfgPath)
+	return os.WriteFile(cfgPath, []byte(out), 0o600)
 }

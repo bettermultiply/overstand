@@ -24,18 +24,18 @@ func TestReorderFlagsFirst(t *testing.T) {
 	}
 }
 
-func TestPrintUsageIncludesImageSessionRoutingStopAndArchive(t *testing.T) {
+func TestPrintUsageIncludesImageSessionRoutingStopArchiveAndGC(t *testing.T) {
 	var buf bytes.Buffer
 	printUsage(&buf)
 	out := buf.String()
-	for _, want := range []string{"stop", "archive", "--image", "OVERSTAND_IMAGE", "OVERSTAND_SESSION", "PI_SESSION_ID", "CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID"} {
+	for _, want := range []string{"stop", "archive", "gc", "--image", "OVERSTAND_IMAGE", "OVERSTAND_SESSION", "OVERSTAND_IDLE_STOP", "OVERSTAND_IDLE_ARCHIVE"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("expected top-level usage to mention %q, got:\n%s", want, out)
 		}
 	}
 }
 
-func TestUpStopAndArchiveHelpReturnsErrHelp(t *testing.T) {
+func TestUpStopArchiveAndGCHelpReturnsErrHelp(t *testing.T) {
 	if err := runUp(context.Background(), []string{"--help"}); !errors.Is(err, flag.ErrHelp) {
 		t.Fatalf("expected flag.ErrHelp from `up --help`, got %v", err)
 	}
@@ -44,6 +44,9 @@ func TestUpStopAndArchiveHelpReturnsErrHelp(t *testing.T) {
 	}
 	if err := runArchive(context.Background(), []string{"--help"}); !errors.Is(err, flag.ErrHelp) {
 		t.Fatalf("expected flag.ErrHelp from `archive --help`, got %v", err)
+	}
+	if err := runGC(context.Background(), []string{"--help"}); !errors.Is(err, flag.ErrHelp) {
+		t.Fatalf("expected flag.ErrHelp from `gc --help`, got %v", err)
 	}
 }
 
@@ -60,6 +63,7 @@ func TestDialAutoWakesArchivedSandboxAndEmitsNoticeToStderrOnly(t *testing.T) {
 	t.Setenv("OVERSTAND_HOME", stateRoot)
 	t.Setenv("OVERSTAND_RUNTIME_DIR", sockRoot)
 	t.Setenv("OVERSTAND_SSH_CONFIG", sshCfg)
+	t.Setenv("OVERSTAND_DISABLE_WATCHDOG", "1")
 
 	kernel := filepath.Join(tmp, "vmlinux")
 	rootfs := filepath.Join(tmp, "rootfs.raw")
