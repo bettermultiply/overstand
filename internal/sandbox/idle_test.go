@@ -3,6 +3,7 @@ package sandbox
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -167,7 +168,7 @@ func TestIdleGCRespectsActiveSessionLeaseAndAdvancesRunningToStoppedToArchived(t
 	}
 }
 
-func TestRunGCWatchSelfTerminatesOnceAllSandboxesArchived(t *testing.T) {
+func TestRunGCWatchDeadlineSchedulingWithLargeMaxInterval(t *testing.T) {
 	tmp, kernel, rootfs, mockCH, mockVirtiofsd, mgr := setupMockHarness(t)
 
 	repo := filepath.Join(tmp, "repo-watch")
@@ -175,13 +176,13 @@ func TestRunGCWatchSelfTerminatesOnceAllSandboxesArchived(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
 	st, err := mgr.Up(ctx, UpOptions{
 		WorkDir:          repo,
-		IdleStop:         "60ms",
-		IdleArchive:      "60ms",
+		IdleStop:         "150ms",
+		IdleArchive:      "150ms",
 		KernelPath:       kernel,
 		BaseRootfsPath:   rootfs,
 		CloudHypervisor:  mockCH,
@@ -196,10 +197,12 @@ func TestRunGCWatchSelfTerminatesOnceAllSandboxesArchived(t *testing.T) {
 	}
 	defer func() { _, _ = mgr.DownAll(ctx) }()
 
-	// RunGCWatch must drive running -> stopped -> archived and then return nil by itself!
+	// Pass a large maxInterval (30s) to verify deadline-aware scheduling wakes promptly
+	// at the 150ms thresholds instead of waiting 30s+60s for fixed ticks.
+	start := time.Now()
 	done := make(chan error, 1)
 	go func() {
-		done <- mgr.RunGCWatch(ctx, 40*time.Millisecond)
+		done <- mgr.RunGCWatch(ctx, 30*time.Second)
 	}()
 
 	select {
@@ -207,12 +210,68 @@ func TestRunGCWatchSelfTerminatesOnceAllSandboxesArchived(t *testing.T) {
 		if err != nil {
 			t.Fatalf("RunGCWatch returned error: %v", err)
 		}
-	case <-time.After(10 * time.Second):
-		t.Fatalf("RunGCWatch did not self-terminate after archiving idle sandbox")
+	case <-time.After(3 * time.Second):
+		t.Fatalf("RunGCWatch did not schedule short idle thresholds promptly (elapsed %s)", time.Since(start))
 	}
 
 	items, err := mgr.List(ctx)
 	if err != nil || len(items) != 1 || items[0].Name != st.Name || items[0].Status != "archived" {
 		t.Fatalf("expected sandbox %q to be archived after RunGCWatch completed, got %+v (err=%v)", st.Name, items, err)
+	}
+}
+
+func TestDetachedWatchdogSubprocessEndToEnd(t *testing.T) {
+	tmp, kernel, rootfs, mockCH, mockVirtiofsd, mgr := setupMockHarness(t)
+
+	// Compile a real overstand binary to test the actual detached `overstand gc --watch` subprocess path!
+	realBin := filepath.Join(tmp, "overstand-bin")
+	buildCmd := exec.Command("go", "build", "-o", realBin, "../../cmd/overstand")
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("go build real overstand binary: %v\n%s", err, string(out))
+	}
+
+	repo := filepath.Join(tmp, "repo-subproc")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// DisableNetDaemon=false + real OverstandBin spawns the actual background `overstand gc --watch`!
+	st, err := mgr.Up(ctx, UpOptions{
+		WorkDir:         repo,
+		NetMode:         "none",
+		NetModeExplicit: true,
+		IdleStop:        "300ms",
+		IdleArchive:     "300ms",
+		KernelPath:      kernel,
+		BaseRootfsPath:  rootfs,
+		CloudHypervisor: mockCH,
+		Virtiofsd:       mockVirtiofsd,
+		OverstandBin:    realBin,
+		WaitSSH:         true,
+		WaitTimeout:     5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("Up with real OverstandBin: %v", err)
+	}
+	defer func() { _, _ = mgr.DownAll(ctx) }()
+
+	// Poll until the detached background watchdog drives running -> stopped -> archived and exits!
+	deadline := time.Now().Add(6 * time.Second)
+	archived := false
+	for time.Now().Before(deadline) {
+		items, err := mgr.List(ctx)
+		if err == nil && len(items) == 1 && items[0].Name == st.Name && items[0].Status == "archived" {
+			archived = true
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !archived {
+		items, _ := mgr.List(ctx)
+		logRaw, _ := os.ReadFile(mgr.gcWatchLogFile())
+		t.Fatalf("detached watchdog did not archive sandbox within 6s; items=%+v\ngc-watch.log:\n%s", items, string(logRaw))
 	}
 }
