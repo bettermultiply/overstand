@@ -58,6 +58,10 @@ func main() {
 	switch cmd {
 	case "remote":
 		err = runRemote(args)
+	case "auth":
+		err = runAuth(args)
+	case "agent":
+		err = runAgent(ctx, args)
 	case "up":
 		err = runUp(ctx, args)
 	case "stop":
@@ -125,6 +129,8 @@ Commands:
   env       Print 'export OVERSTAND_INSTANCE=<name>' for manual shell binding
   template  Build (Overstandfile) or snapshot reusable local images (build|save|list|rm)
   remote    Configure a daemonless remote Linux KVM host over OpenSSH (set|show|clear)
+  auth      Manage isolated local model credentials for in-sandbox pi sub-agents (set|login|status|clear)
+  agent     Run concurrent in-sandbox pi sub-agents with ephemeral tmpfs auth (run)
   skill     Install, list, or uninstall the overstand agent skill (pi|claude|codex|opencode|gemini|agents)
   uninstall Stop all sandboxes and remove overstand from this machine
   version   Show overstand version
@@ -161,6 +167,8 @@ Key Environment Variables:
   OVERSTAND_IDLE_ARCHIVE  Stopped duration before stopped -> archived (default: 2h, or "off")
   OVERSTAND_HOST          Remote Linux KVM host over SSH (e.g. "dev@kvm-box", or "local" to disable)
   OVERSTAND_REMOTE_BIN    Remote overstand binary path (default: "overstand")
+  OVERSTAND_AGENT_IMAGE   Default sandbox template for 'overstand agent run' (default: "pi")
+  OVERSTAND_AGENT_AUTH_DIR Dedicated local pi credentials directory (default: ~/.config/overstand/credentials/pi)
 
 Run 'overstand <command> --help' for detailed flags and examples.
 `, version)
@@ -188,6 +196,8 @@ func runUp(ctx context.Context, args []string) error {
 		newInst     = fs.Bool("new", false, "Force creating a fresh parallel sandbox with an auto-generated name")
 		recreate    = fs.Bool("recreate", false, "Destroy and recreate the sandbox if already running, stopped, or archived")
 		noWait      = fs.Bool("no-wait", false, "Return immediately after vm.boot without waiting for SSH readiness")
+		_           = fs.Bool("no-sync", false, "Remote mode: reuse latest workspace snapshot without rsync")
+		_           = fs.Bool("sync-all", false, "Remote mode: include gitignored files during workspace snapshot sync")
 		timeout     = fs.Duration("timeout", 25*time.Second, "Boot & SSH readiness timeout")
 		pubFlags    multiStringFlag
 		authKeys    multiStringFlag
@@ -239,6 +249,8 @@ Examples:
 		"--no-wait": true, "-no-wait": true,
 		"--recreate": true, "-recreate": true,
 		"--new": true, "-new": true,
+		"--no-sync": true, "-no-sync": true,
+		"--sync-all": true, "-sync-all": true,
 		"-h": true, "--help": true,
 	}
 	if err := fs.Parse(reorderFlagsFirst(args, boolFlags)); err != nil {

@@ -1,0 +1,236 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/bettermultiply/overstand/internal/agentauth"
+	"github.com/bettermultiply/overstand/internal/remote"
+	"github.com/bettermultiply/overstand/internal/sandbox"
+)
+
+func runAgent(ctx context.Context, args []string) error {
+	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+		printAgentUsage(os.Stdout)
+		return nil
+	}
+	sub := args[0]
+	rest := args[1:]
+	switch sub {
+	case "run":
+		return runAgentExec(ctx, rest)
+	default:
+		printAgentUsage(os.Stderr)
+		return fmt.Errorf("unknown agent subcommand %q (expected: run)", sub)
+	}
+}
+
+func printAgentUsage(w io.Writer) {
+	fmt.Fprintf(w, `Usage:
+  overstand agent run [flags] "<prompt>"
+
+Run a pi sub-agent inside an isolated microVM sandbox (local or remote KVM host)
+with ephemeral tmpfs credential injection and per-task concurrent session routing.
+Sub-agents return their conclusions via stdout without writing diffs back to the host.
+
+Flags:
+      --task <name>           Task slot name for parallel isolation & --continue wake (auto-generated if omitted)
+  -c, --continue              Resume the previous pi session in the --task sandbox (auto-wakes if stopped/archived)
+  -i, --image <name>          Sandbox template/image (default: OVERSTAND_AGENT_IMAGE or "pi")
+      --model <provider/id>   Optional model override passed to guest pi --model
+      --work-dir <dir|none>   Local workspace directory to snapshot read-only into /workspace, or "none"
+      --no-sync               Reuse the latest remote workspace snapshot without running rsync
+      --sync-all              Include gitignored files during remote workspace snapshot sync
+      --no-auth               Skip injecting dedicated local credentials from ~/.config/overstand/credentials/pi
+      --cpus <n>              Override sandbox vCPUs
+      --memory <MiB>          Override sandbox RAM in MiB
+      --idle-stop <dur|off>   Override sandbox idle-stop duration
+      --idle-archive <dur|off> Override sandbox idle-archive duration
+      --recreate              Recreate the task sandbox cleanly before running
+      --down                  Destroy the task sandbox automatically when the sub-agent finishes
+
+Examples:
+  overstand agent run --task tests "Run go test -race ./... and report any failures."
+  overstand agent run --task bench --work-dir none "Benchmark Redis vs Valkey in /tmp and summarize."
+  overstand agent run --task tests --continue "Re-check only the failing package with -v."
+`)
+}
+
+func runAgentExec(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("agent run", flag.ContinueOnError)
+	fs.SetOutput(os.Stdout)
+	var (
+		taskName    = fs.String("task", "", "Task slot name for concurrent isolation & --continue")
+		cont        = fs.Bool("continue", false, "Continue existing pi session in this task sandbox")
+		contShort   = fs.Bool("c", false, "Shorthand for --continue")
+		image       = fs.String("image", "", "Sandbox template/image (default: OVERSTAND_AGENT_IMAGE or 'pi')")
+		imageShort  = fs.String("i", "", "Shorthand for --image")
+		model       = fs.String("model", "", "Optional model override passed to guest pi --model")
+		workDir     = fs.String("work-dir", "", "Local workspace directory or 'none'")
+		noSync      = fs.Bool("no-sync", false, "Reuse latest remote workspace snapshot without rsync")
+		syncAll     = fs.Bool("sync-all", false, "Include ignored files during remote snapshot sync")
+		noAuth      = fs.Bool("no-auth", false, "Skip injecting local overstand pi credentials")
+		cpus        = fs.Int("cpus", 0, "Virtual CPUs")
+		memoryMiB   = fs.Int64("memory", 0, "Guest RAM in MiB")
+		idleStop    = fs.String("idle-stop", "", "Idle stop duration or 'off'")
+		idleArchive = fs.String("idle-archive", "", "Idle archive duration or 'off'")
+		recreate    = fs.Bool("recreate", false, "Destroy and recreate the task sandbox before running")
+		downAfter   = fs.Bool("down", false, "Destroy the task sandbox after pi exits")
+	)
+	fs.Usage = func() { printAgentUsage(fs.Output()) }
+
+	boolFlags := map[string]bool{
+		"--continue": true, "-continue": true, "-c": true,
+		"--no-sync": true, "-no-sync": true,
+		"--sync-all": true, "-sync-all": true,
+		"--no-auth": true, "-no-auth": true,
+		"--recreate": true, "-recreate": true,
+		"--down": true, "-down": true,
+		"-h": true, "--help": true,
+	}
+	if err := fs.Parse(reorderFlagsFirst(args, boolFlags)); err != nil {
+		return err
+	}
+
+	doContinue := *cont || *contShort
+	if doContinue && strings.TrimSpace(*taskName) == "" {
+		return fmt.Errorf("--continue requires --task <name> so overstand can wake the same task sandbox")
+	}
+
+	prompt := strings.TrimSpace(strings.Join(fs.Args(), " "))
+	if prompt == "" {
+		return fmt.Errorf("prompt is required (usage: overstand agent run [flags] \"<prompt>\")")
+	}
+
+	img := strings.TrimSpace(*image)
+	if img == "" {
+		img = strings.TrimSpace(*imageShort)
+	}
+	if img == "" {
+		img = strings.TrimSpace(os.Getenv("OVERSTAND_AGENT_IMAGE"))
+	}
+	if img == "" {
+		img = "pi"
+	}
+
+	// Resolve parent session ID consistently across local and remote modes.
+	clientID := "local"
+	if cfgPath, err := remote.DefaultConfigPath(); err == nil {
+		if cfg, err := remote.LoadConfig(cfgPath); err == nil && cfg.ClientID != "" {
+			clientID = cfg.ClientID
+		}
+	}
+	parentSession := remote.NormalizeClientSession(sandbox.CurrentSessionContext(), clientID)
+	taskID, childSession, err := agentauth.BuildTaskSessionKey(parentSession, *taskName)
+	if err != nil {
+		return err
+	}
+
+	// Pack credentials in memory before booting the VM so missing auth fails fast.
+	var credTar []byte
+	injectAuth := !*noAuth
+	if injectAuth {
+		authDir, err := agentauth.DefaultAuthDir()
+		if err != nil {
+			return err
+		}
+		credTar, err = agentauth.PackTarInMemory(authDir)
+		if err != nil {
+			return err
+		}
+	}
+
+	selfBin, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("resolve overstand executable: %w", err)
+	}
+	taskEnv := withEnvOverride(os.Environ(), "OVERSTAND_SESSION", childSession)
+
+	// Build `overstand up` arguments (works identically in local KVM and remote SSH modes).
+	upArgs := []string{"up", "--image", img}
+	if wd := strings.TrimSpace(*workDir); wd != "" {
+		upArgs = append(upArgs, "--work-dir", wd)
+	}
+	if *noSync {
+		upArgs = append(upArgs, "--no-sync")
+	}
+	if *syncAll {
+		upArgs = append(upArgs, "--sync-all")
+	}
+	if *cpus > 0 {
+		upArgs = append(upArgs, "--cpus", strconv.Itoa(*cpus))
+	}
+	if *memoryMiB > 0 {
+		upArgs = append(upArgs, "--memory", strconv.FormatInt(*memoryMiB, 10))
+	}
+	if v := strings.TrimSpace(*idleStop); v != "" {
+		upArgs = append(upArgs, "--idle-stop", v)
+	}
+	if v := strings.TrimSpace(*idleArchive); v != "" {
+		upArgs = append(upArgs, "--idle-archive", v)
+	}
+	if *recreate {
+		upArgs = append(upArgs, "--recreate")
+	}
+
+	fmt.Fprintf(os.Stderr, "[overstand agent] task=%s image=%s\n", taskID, img)
+
+	upCmd := exec.CommandContext(ctx, selfBin, upArgs...)
+	upCmd.Env = taskEnv
+	upCmd.Stdout = os.Stderr // keep agent stdout clean for pi's final output
+	upCmd.Stderr = os.Stderr
+	if err := upCmd.Run(); err != nil {
+		return fmt.Errorf("start/wake task sandbox %q: %w", taskID, err)
+	}
+
+	if *downAfter {
+		defer func() {
+			cleanCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			downCmd := exec.CommandContext(cleanCtx, selfBin, "down")
+			downCmd.Env = taskEnv
+			downCmd.Stdout = os.Stderr
+			downCmd.Stderr = os.Stderr
+			_ = downCmd.Run()
+		}()
+	}
+
+	guestScript := agentauth.BuildGuestPiScript(agentauth.GuestPiOptions{
+		Prompt:     prompt,
+		Model:      *model,
+		Continue:   doContinue,
+		InjectAuth: injectAuth,
+	})
+
+	// Run guest pi over end-to-end encrypted inner SSH (`ssh -T overstand`).
+	// ProxyCommand inherits OVERSTAND_SESSION=<childSession> and dials the exact task sandbox.
+	sshCmd := exec.CommandContext(ctx, remote.SSHBinary(), "-T", "overstand", guestScript)
+	sshCmd.Env = taskEnv
+	if injectAuth {
+		sshCmd.Stdin = bytes.NewReader(credTar)
+	}
+	sshCmd.Stdout = os.Stdout
+	sshCmd.Stderr = os.Stderr
+	return propagateExitErr(sshCmd.Run())
+}
+
+// withEnvOverride returns a copy of baseEnv with key=val set (replacing any existing key).
+func withEnvOverride(baseEnv []string, key, val string) []string {
+	prefix := key + "="
+	out := make([]string, 0, len(baseEnv)+1)
+	for _, kv := range baseEnv {
+		if strings.HasPrefix(kv, prefix) {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out, prefix+val)
+}

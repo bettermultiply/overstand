@@ -1,0 +1,15 @@
+# Pi coding agent sub-agent template (clean image with zero baked-in credentials)
+# Build with: overstand template build -f templates/pi.Overstandfile --as pi
+FROM base
+DESC "Pi coding agent sub-agent environment (Node.js + @earendil-works/pi-coding-agent)"
+CPUS 2
+MEMORY 2048
+
+RUN apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      ca-certificates curl git build-essential nodejs npm && \
+    npm install -g @earendil-works/pi-coding-agent && \
+    npm cache clean --force && \
+    rm -rf /var/lib/apt/lists/* && \
+    mkdir -p /var/lib/overstand/pi-sessions && \
+    pi --version
