@@ -26,12 +26,18 @@ func RsyncBinary() string {
 	return "rsync"
 }
 
-func clientIDEnv(clientID string) map[string]string {
-	cid := strings.TrimSpace(clientID)
-	if cid == "" || sandbox.ValidateClientID(cid) != nil {
+func workspaceSyncEnv(clientID, sourceDir string) map[string]string {
+	env := make(map[string]string)
+	if cid := strings.TrimSpace(clientID); cid != "" && sandbox.ValidateClientID(cid) == nil {
+		env["OVERSTAND_CLIENT_ID"] = cid
+	}
+	if src := strings.TrimSpace(sourceDir); src != "" {
+		env["OVERSTAND_SOURCE_DIR"] = src
+	}
+	if len(env) == 0 {
 		return nil
 	}
-	return map[string]string{"OVERSTAND_CLIENT_ID": cid}
+	return env
 }
 
 // SyncWorkspace performs a one-way incremental `rsync --link-dest` upload of localDir
@@ -57,13 +63,13 @@ func SyncWorkspace(ctx context.Context, target Target, localDir string, opts Syn
 	}
 
 	slot = sandbox.DeriveWorkspaceSlot(target.ClientID, absDir)
-	cEnv := clientIDEnv(target.ClientID)
+	sEnv := workspaceSyncEnv(target.ClientID, absDir)
 
 	if opts.NoSync {
 		// Verify a snapshot already exists on the remote host.
 		_, stderr, runErr := RunCommandCapture(ctx, ExecOptions{
 			Target: target,
-			Env:    cEnv,
+			Env:    sEnv,
 			Args:   []string{"workspace", "current", "--slot", slot},
 		})
 		if runErr != nil {
@@ -86,7 +92,7 @@ func SyncWorkspace(ctx context.Context, target Target, localDir string, opts Syn
 	// 1. Allocate staging dir on remote server and discover current snapshot for --link-dest.
 	prepOut, prepErrBuf, err := RunCommandCapture(ctx, ExecOptions{
 		Target: target,
-		Env:    cEnv,
+		Env:    sEnv,
 		Args:   []string{"workspace", "prepare", "--slot", slot, "--json"},
 	})
 	if err != nil {
@@ -127,7 +133,7 @@ func SyncWorkspace(ctx context.Context, target Target, localDir string, opts Syn
 	// 3. Atomically promote staging dir to immutable rev-<id> and update `current`.
 	_, commitErrBuf, err := RunCommandCapture(ctx, ExecOptions{
 		Target: target,
-		Env:    cEnv,
+		Env:    sEnv,
 		Args:   []string{"workspace", "commit", "--slot", slot, "--rev", staging.RevID},
 	})
 	if err != nil {

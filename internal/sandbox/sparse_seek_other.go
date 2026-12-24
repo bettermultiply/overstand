@@ -22,3 +22,7 @@ func fileAllocatedBytes(info os.FileInfo) int64 {
 	}
 	return info.Size()
 }
+
+func fileInodeKey(_ os.FileInfo) (dev uint64, ino uint64, ok bool) {
+	return 0, 0, false
+}

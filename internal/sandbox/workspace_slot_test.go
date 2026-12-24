@@ -289,3 +289,123 @@ func TestCleanClientResourcesIsolatesClientsAndHostAssets(t *testing.T) {
 		}
 	}
 }
+
+func TestListAndRemoveWorkspaceSlotsAndTemplateSize(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	mgr := &Manager{
+		StateRoot:     filepath.Join(root, "state"),
+		SocketRoot:    filepath.Join(root, "run"),
+		SSHConfigPath: filepath.Join(root, "ssh_config"),
+	}
+
+	// Create two slots for clientA and one slot for clientB.
+	slotA1 := DeriveWorkspaceSlot("clientA", "/Users/alice/proj1")
+	t.Setenv("OVERSTAND_CLIENT_ID", "clientA")
+	t.Setenv("OVERSTAND_SOURCE_DIR", "/Users/alice/proj1")
+	st1, err := mgr.PrepareWorkspaceStaging(slotA1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(st1.StagingPath, "hello.txt"), []byte("hello world\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	revA1, err := mgr.CommitWorkspaceStaging(slotA1, st1.RevID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	slotB1 := DeriveWorkspaceSlot("clientB", "/Users/bob/proj2")
+	t.Setenv("OVERSTAND_CLIENT_ID", "clientB")
+	t.Setenv("OVERSTAND_SOURCE_DIR", "/Users/bob/proj2")
+	st2, err := mgr.PrepareWorkspaceStaging(slotB1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.CommitWorkspaceStaging(slotB1, st2.RevID); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OVERSTAND_CLIENT_ID", "")
+	t.Setenv("OVERSTAND_SOURCE_DIR", "")
+
+	// Attach a stopped sandbox mounting revA1.
+	instDir := mgr.instanceDir("proj1-sb")
+	if err := os.MkdirAll(instDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	disk := filepath.Join(instDir, "rootfs.raw")
+	if err := os.WriteFile(disk, []byte("12345678"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.saveState(&InstanceState{
+		Name:        "proj1-sb",
+		ClientID:    "clientA",
+		WorkDir:     revA1,
+		InstanceDir: instDir,
+		RuntimeDir:  mgr.runtimeDir("proj1-sb"),
+		RootfsCopy:  disk,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// DescribeWorkDir formats snapshot path cleanly using source_dir.
+	desc := mgr.DescribeWorkDir(revA1)
+	if !strings.Contains(desc, "/Users/alice/proj1") || !strings.Contains(desc, slotA1) {
+		t.Fatalf("unexpected DescribeWorkDir: %q", desc)
+	}
+
+	// ListWorkspaceSlots filtered to clientA returns only slotA1 with sandbox reference.
+	slotsA, err := mgr.ListWorkspaceSlots(ctx, "clientA")
+	if err != nil {
+		t.Fatalf("ListWorkspaceSlots(clientA): %v", err)
+	}
+	if len(slotsA) != 1 || slotsA[0].Slot != slotA1 || slotsA[0].SourceDir != "/Users/alice/proj1" {
+		t.Fatalf("unexpected clientA slots: %+v", slotsA)
+	}
+	if len(slotsA[0].Sandboxes) != 1 || slotsA[0].Sandboxes[0] != "proj1-sb" {
+		t.Fatalf("expected proj1-sb attached to slotA1, got %+v", slotsA[0].Sandboxes)
+	}
+
+	// clientA cannot remove clientB's slot.
+	if _, err := mgr.RemoveWorkspaceSlot(ctx, slotB1, "clientA", false); err == nil {
+		t.Fatal("expected cross-client RemoveWorkspaceSlot to be refused")
+	}
+
+	// Removing slotA1 without --force fails because proj1-sb mounts it.
+	if _, err := mgr.RemoveWorkspaceSlot(ctx, slotA1, "clientA", false); err == nil {
+		t.Fatal("expected RemoveWorkspaceSlot without --force to fail while sandbox mounts it")
+	}
+
+	// Removing slotA1 with --force destroys proj1-sb and deletes slotA1.
+	rmRes, err := mgr.RemoveWorkspaceSlot(ctx, slotA1, "clientA", true)
+	if err != nil {
+		t.Fatalf("RemoveWorkspaceSlot(--force): %v", err)
+	}
+	if len(rmRes.DestroyedSandboxes) != 1 || rmRes.DestroyedSandboxes[0] != "proj1-sb" {
+		t.Fatalf("unexpected DestroyedSandboxes: %+v", rmRes)
+	}
+	if _, err := mgr.LoadState("proj1-sb"); err == nil {
+		t.Fatal("expected proj1-sb destroyed by --force")
+	}
+
+	// Verify ListTemplates populates LogicalBytes / AllocatedBytes.
+	tplDir := mgr.templateDir("demo")
+	if err := os.MkdirAll(tplDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tplRootfs := filepath.Join(tplDir, "rootfs.raw")
+	if err := os.WriteFile(tplRootfs, make([]byte, 8192), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	metaJSON := `{"name":"demo","rootfs_path":"` + tplRootfs + `","default_cpus":2,"default_memory_mib":2048}`
+	if err := os.WriteFile(mgr.templateMetaFile("demo"), []byte(metaJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tpls, err := mgr.ListTemplates()
+	if err != nil {
+		t.Fatalf("ListTemplates: %v", err)
+	}
+	if len(tpls) != 1 || tpls[0].LogicalBytes != 8192 {
+		t.Fatalf("expected LogicalBytes=8192 on template, got %+v", tpls)
+	}
+}

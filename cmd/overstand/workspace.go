@@ -5,21 +5,25 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"strings"
+	"text/tabwriter"
 
 	"github.com/bettermultiply/overstand/internal/sandbox"
 )
 
-// runWorkspace implements server-side workspace snapshot management:
+// runWorkspace implements workspace snapshot management:
+//   - overstand workspace list [--client-id <id>] [--all] [--json]
+//   - overstand workspace rm <slot> [--client-id <id>] [--force] [--all]
+//   - overstand workspace prune [--dry-run]
 //   - overstand workspace prepare --slot <id> [--json]
 //   - overstand workspace commit --slot <id> --rev <rev-id>
 //   - overstand workspace current --slot <id>
-//   - overstand workspace prune [--dry-run]
 //   - overstand workspace clean-client --client-id <id> [--dry-run] [--json]
 func runWorkspace(ctx context.Context, args []string) error {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
-		fmt.Println("Usage: overstand workspace <prepare|commit|current|prune|clean-client> [flags]")
+		printWorkspaceUsage(os.Stdout)
 		return nil
 	}
 	mgr, err := sandbox.NewDefaultManager()
@@ -31,6 +35,106 @@ func runWorkspace(ctx context.Context, args []string) error {
 	rest := args[1:]
 
 	switch sub {
+	case "list", "ls":
+		fs := flag.NewFlagSet("workspace list", flag.ContinueOnError)
+		fs.SetOutput(os.Stdout)
+		clientID := fs.String("client-id", "", "Filter workspace slots by client ID")
+		all := fs.Bool("all", false, "List workspace slots from all clients")
+		asJSON := fs.Bool("json", false, "Output structured JSON")
+		fs.Usage = func() { printWorkspaceUsage(fs.Output()) }
+		boolFlags := map[string]bool{"--all": true, "-all": true, "--json": true, "-json": true, "-h": true, "--help": true}
+		if err := fs.Parse(reorderFlagsFirst(rest, boolFlags)); err != nil {
+			return err
+		}
+		filterCID := strings.TrimSpace(*clientID)
+		if *all {
+			filterCID = ""
+		}
+		slots, err := mgr.ListWorkspaceSlots(ctx, filterCID)
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			return enc.Encode(slots)
+		}
+		if len(slots) == 0 {
+			fmt.Println("No workspace snapshot slots found.")
+			return nil
+		}
+		tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+		fmt.Fprintln(tw, "SLOT\tSOURCE DIR\tREVS\tSIZE\tSANDBOXES\tCLIENT\tUPDATED")
+		for _, s := range slots {
+			src := s.SourceDir
+			if src == "" {
+				src = "-"
+			}
+			sbs := "-"
+			if len(s.Sandboxes) > 0 {
+				sbs = strings.Join(s.Sandboxes, ",")
+			}
+			cid := s.ClientID
+			if cid == "" {
+				cid = "-"
+			}
+			upd := "-"
+			if !s.UpdatedAt.IsZero() {
+				upd = s.UpdatedAt.Format("2006-01-02 15:04")
+			}
+			fmt.Fprintf(tw, "%s\t%s\t%d\t%s\t%s\t%s\t%s\n",
+				s.Slot, src, s.RevisionCount, formatBytes(s.AllocatedBytes), sbs, cid, upd)
+		}
+		return tw.Flush()
+
+	case "rm", "remove", "delete":
+		fs := flag.NewFlagSet("workspace rm", flag.ContinueOnError)
+		fs.SetOutput(os.Stdout)
+		clientID := fs.String("client-id", "", "Restrict removal to slots owned by this client ID")
+		force := fs.Bool("force", false, "Also destroy any sandbox currently mounting the slot")
+		all := fs.Bool("all", false, "Remove all matching workspace snapshot slots")
+		fs.Usage = func() { printWorkspaceUsage(fs.Output()) }
+		boolFlags := map[string]bool{"--force": true, "-force": true, "--all": true, "-all": true, "-h": true, "--help": true}
+		if err := fs.Parse(reorderFlagsFirst(rest, boolFlags)); err != nil {
+			return err
+		}
+		filterCID := strings.TrimSpace(*clientID)
+		if *all {
+			slots, err := mgr.ListWorkspaceSlots(ctx, filterCID)
+			if err != nil {
+				return err
+			}
+			if len(slots) == 0 {
+				fmt.Println("No matching workspace snapshot slots to remove.")
+				return nil
+			}
+			for _, s := range slots {
+				res, err := mgr.RemoveWorkspaceSlot(ctx, s.Slot, filterCID, *force)
+				if err != nil {
+					return err
+				}
+				for _, sb := range res.DestroyedSandboxes {
+					fmt.Printf("Destroyed referencing sandbox %q\n", sb)
+				}
+				fmt.Printf("Removed workspace snapshot slot %q\n", res.Slot)
+			}
+			return nil
+		}
+		if fs.NArg() == 0 {
+			return fmt.Errorf("specify at least one workspace slot name (see `workspace list`) or pass --all")
+		}
+		for _, slotName := range fs.Args() {
+			res, err := mgr.RemoveWorkspaceSlot(ctx, slotName, filterCID, *force)
+			if err != nil {
+				return err
+			}
+			for _, sb := range res.DestroyedSandboxes {
+				fmt.Printf("Destroyed referencing sandbox %q\n", sb)
+			}
+			fmt.Printf("Removed workspace snapshot slot %q\n", res.Slot)
+		}
+		return nil
+
 	case "prepare":
 		fs := flag.NewFlagSet("workspace prepare", flag.ContinueOnError)
 		slot := fs.String("slot", "", "Confined workspace slot ID")
@@ -77,13 +181,19 @@ func runWorkspace(ctx context.Context, args []string) error {
 
 	case "prune":
 		fs := flag.NewFlagSet("workspace prune", flag.ContinueOnError)
+		fs.SetOutput(os.Stdout)
 		dryRun := fs.Bool("dry-run", false, "Preview snapshots that would be removed")
+		fs.Usage = func() { printWorkspaceUsage(fs.Output()) }
 		if err := fs.Parse(reorderFlagsFirst(rest, map[string]bool{"--dry-run": true, "-dry-run": true, "-h": true, "--help": true})); err != nil {
 			return err
 		}
 		pruned, err := mgr.PruneUnusedWorkspaceSnapshots(ctx, *dryRun)
 		if err != nil {
 			return err
+		}
+		if len(pruned) == 0 {
+			fmt.Println("No unused workspace snapshot revisions to prune.")
+			return nil
 		}
 		for _, p := range pruned {
 			if *dryRun {
@@ -127,6 +237,20 @@ func runWorkspace(ctx context.Context, args []string) error {
 		return nil
 
 	default:
-		return fmt.Errorf("unknown workspace subcommand %q (expected: prepare, commit, current, prune, clean-client)", sub)
+		printWorkspaceUsage(os.Stderr)
+		return fmt.Errorf("unknown workspace subcommand %q (expected: list, rm, prune)", sub)
 	}
+}
+
+func printWorkspaceUsage(w io.Writer) {
+	fmt.Fprintf(w, `Usage:
+  overstand workspace list [--all] [--json]
+  overstand workspace rm <slot...> [--force]
+  overstand workspace rm --all [--force]
+  overstand workspace prune [--dry-run]
+
+Inspect and clean up confined workspace snapshot slots under $OVERSTAND_HOME/workspaces.
+(To manage snapshots on a remote KVM server from your client machine, use
+'overstand remote workspace <list|rm|prune>'.)
+`)
 }
