@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -57,5 +58,40 @@ func TestUpsertAndRemoveHostWildcard(t *testing.T) {
 	}
 	if !strings.Contains(string(after), "Host github.com") {
 		t.Fatalf("expected existing user host still preserved:\n%s", string(after))
+	}
+}
+
+func TestConcurrentUpsertHostAndEnsureKeypair(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config")
+	sshDir := filepath.Join(dir, "keys")
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 32)
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			priv, _, err := EnsureKeypair(sshDir)
+			if err != nil {
+				errs <- err
+				return
+			}
+			if err := UpsertHost(cfgPath, HostEntry{
+				Alias:        "overstand",
+				HostPattern:  "overstand *.overstand",
+				User:         "root",
+				IdentityFile: priv,
+				OverstandBin: "/usr/local/bin/overstand",
+				VsockPort:    2222,
+			}); err != nil {
+				errs <- err
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent sshconfig operation failed: %v", err)
 	}
 }

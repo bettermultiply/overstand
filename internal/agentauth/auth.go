@@ -335,7 +335,7 @@ func BuildGuestPiScript(opts GuestPiOptions) string {
 		b.WriteString("mkdir -p \"$AUTH_DIR\"\n")
 		b.WriteString("chmod 700 \"$AUTH_DIR\"\n")
 		b.WriteString("trap 'rm -rf \"$AUTH_DIR\"' EXIT INT TERM HUP\n")
-		b.WriteString("tar -xf - -C \"$AUTH_DIR\"\n")
+		b.WriteString("tar -m -xf - -C \"$AUTH_DIR\"\n")
 		b.WriteString("export PI_CODING_AGENT_DIR=\"$AUTH_DIR\"\n")
 	}
 

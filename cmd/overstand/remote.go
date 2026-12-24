@@ -169,7 +169,6 @@ func maybeForwardRemote(ctx context.Context, cmd string, args []string) (bool, e
 			Target: *target,
 			Env:    env,
 			Args:   fwdArgs,
-			Stdin:  os.Stdin,
 			Stdout: os.Stdout,
 			Stderr: os.Stderr,
 		}))
@@ -299,7 +298,6 @@ func runRemoteUp(ctx context.Context, target remote.Target, args []string) error
 		Target: target,
 		Env:    env,
 		Args:   fwdArgs,
-		Stdin:  os.Stdin,
 		Stdout: os.Stdout,
 		Stderr: os.Stderr,
 	}))

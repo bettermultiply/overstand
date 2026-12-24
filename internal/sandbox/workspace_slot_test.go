@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -139,5 +140,24 @@ func TestWorkspaceSnapshotLifecycleAndGCPruning(t *testing.T) {
 	}
 	if len(pruned2) != 1 || pruned2[0] != rev1Path {
 		t.Fatalf("expected rev1 (%s) pruned after down, got %v", rev1Path, pruned2)
+	}
+}
+
+func TestLogicalWorkspaceKeyAndInstanceNameStability(t *testing.T) {
+	rev1 := "/home/dev/.local/share/overstand/workspaces/demo-repo-ab0d8ca8c3ca/revs/rev-1700000000-101"
+	rev2 := "/home/dev/.local/share/overstand/workspaces/demo-repo-ab0d8ca8c3ca/revs/rev-1700000099-202"
+	other := "/home/dev/.local/share/overstand/workspaces/other-repo-112233445566/revs/rev-1700000000-101"
+
+	if !SameLogicalWorkspace(rev1, rev2) {
+		t.Fatalf("expected rev1 and rev2 of same slot to share logical workspace")
+	}
+	if SameLogicalWorkspace(rev1, other) {
+		t.Fatalf("expected different slots not to match")
+	}
+	if DeriveInstanceName(rev1) != DeriveInstanceName(rev2) {
+		t.Fatalf("instance name changed across snapshot revisions: %q vs %q", DeriveInstanceName(rev1), DeriveInstanceName(rev2))
+	}
+	if strings.HasPrefix(DeriveInstanceName(rev1), "rev-") {
+		t.Fatalf("expected instance name derived from slot name rather than rev-*, got %q", DeriveInstanceName(rev1))
 	}
 }

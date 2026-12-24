@@ -44,7 +44,10 @@ func DeriveInstanceName(workDir string) string {
 	if strings.TrimSpace(workDir) == "" || IsWorkDirNone(workDir) {
 		return "sandbox-standalone"
 	}
-	clean := filepath.Clean(workDir)
+	clean := LogicalWorkspaceKey(workDir)
+	if clean == "" {
+		return "sandbox-standalone"
+	}
 	base := filepath.Base(clean)
 
 	var b strings.Builder

@@ -84,6 +84,9 @@ func UpsertHost(configPath string, entry HostEntry) error {
 	} else {
 		out = strings.TrimRight(cleaned, "\n") + "\n\n" + block + "\n"
 	}
+	if existing == out {
+		return nil
+	}
 
 	return writeAtomic0600(configPath, []byte(out))
 }
@@ -103,6 +106,9 @@ func RemoveHost(configPath, alias string) error {
 		cleaned = ""
 	} else {
 		cleaned = strings.TrimRight(cleaned, "\n") + "\n"
+	}
+	if string(raw) == cleaned {
+		return nil
 	}
 	return writeAtomic0600(configPath, []byte(cleaned))
 }
@@ -132,9 +138,20 @@ func stripBlock(content, alias string) string {
 }
 
 func writeAtomic0600(path string, data []byte) error {
-	tmp := path + ".overstand.tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".overstand-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp ssh config for %s: %w", path, err)
+	}
+	tmp := f.Name()
+	_ = f.Chmod(0o600)
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
 		return fmt.Errorf("write temp ssh config %s: %w", tmp, err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("close temp ssh config %s: %w", tmp, err)
 	}
 	if err := os.Rename(tmp, path); err != nil {
 		_ = os.Remove(tmp)
@@ -144,7 +161,7 @@ func writeAtomic0600(path string, data []byte) error {
 }
 
 // EnsureKeypair ensures an Ed25519 SSH keypair exists in sshDir and returns
-// (privateKeyPath, publicKeyAuthorizedLine, error).
+// (privateKeyPath, publicKeyAuthorizedLine, error). It is safe for concurrent callers.
 func EnsureKeypair(sshDir string) (string, string, error) {
 	if err := os.MkdirAll(sshDir, 0o700); err != nil {
 		return "", "", fmt.Errorf("create ssh key dir %s: %w", sshDir, err)
@@ -162,14 +179,24 @@ func EnsureKeypair(sshDir string) (string, string, error) {
 		}
 	}
 
-	_ = os.Remove(privPath)
-	_ = os.Remove(pubPath)
+	tmpDir, err := os.MkdirTemp(sshDir, ".keygen-*")
+	if err != nil {
+		return "", "", fmt.Errorf("create temp keygen dir: %w", err)
+	}
+	defer os.RemoveAll(tmpDir)
+	tmpPriv := filepath.Join(tmpDir, "id_ed25519")
+	tmpPub := tmpPriv + ".pub"
 
-	cmd := exec.Command("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "overstand", "-f", privPath)
+	cmd := exec.Command("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "overstand", "-f", tmpPriv)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return "", "", fmt.Errorf("ssh-keygen failed: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
-	_ = os.Chmod(privPath, 0o600)
+	_ = os.Chmod(tmpPriv, 0o600)
+
+	// Atomically claim privPath via hardlink so concurrent first-run processes never overwrite each other's keypair.
+	if linkErr := os.Link(tmpPriv, privPath); linkErr == nil {
+		_ = os.Rename(tmpPub, pubPath)
+	}
 
 	pubRaw, err := os.ReadFile(pubPath)
 	if err != nil {

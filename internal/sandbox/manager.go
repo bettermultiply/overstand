@@ -430,7 +430,7 @@ func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error
 
 	// Reuse running sandbox or wake stopped/archived sandbox when bound to the same WorkDir and --recreate is false.
 	if existing, err := m.LoadState(name); err == nil {
-		if !opts.Recreate && existing.WorkDir == absWorkDir {
+		if !opts.Recreate && SameLogicalWorkspace(existing.WorkDir, absWorkDir) {
 			_ = m.EnsureSSHConfig(opts.OverstandBin)
 			return m.EnsureRunning(ctx, name, WakeOptions{
 				Session:             &callerSession,
@@ -1099,7 +1099,7 @@ func (m *Manager) resolveUpInstanceName(ctx context.Context, absWorkDir string, 
 					wd = canonWD
 				}
 			}
-			if wd != absWorkDir {
+			if !SameLogicalWorkspace(wd, absWorkDir) {
 				continue
 			}
 			if !isSameLiveSession(callerSession, &it.InstanceState) {
@@ -1118,7 +1118,7 @@ func (m *Manager) resolveUpInstanceName(ctx context.Context, absWorkDir string, 
 	}
 
 	defName := DeriveInstanceName(absWorkDir)
-	if existing, err := m.LoadState(defName); err == nil && existing.WorkDir == absWorkDir {
+	if existing, err := m.LoadState(defName); err == nil && SameLogicalWorkspace(existing.WorkDir, absWorkDir) {
 		if !canClaimExistingDefault(callerSession, existing) {
 			return GenerateUniqueInstanceName(absWorkDir, func(cand string) bool {
 				_, err := os.Stat(m.stateFile(cand))

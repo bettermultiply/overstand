@@ -75,6 +75,44 @@ func DeriveWorkspaceSlot(clientID, canonicalWorkDir string) string {
 	return fmt.Sprintf("%s-%s", slug, hashHex)
 }
 
+
+// LogicalWorkspaceKey normalizes a confined revision path `<root>/workspaces/<slot>/revs/<rev>`
+// back to its parent `<root>/workspaces/<slot>` so instance naming and session reuse remain
+// stable across immutable snapshot generations. Non-snapshot paths are returned cleaned.
+func LogicalWorkspaceKey(workDir string) string {
+	wd := strings.TrimSpace(workDir)
+	if wd == "" || IsWorkDirNone(wd) {
+		return ""
+	}
+	clean := filepath.Clean(wd)
+	base := filepath.Base(clean)
+	parent := filepath.Dir(clean)
+	if workspaceRevRe.MatchString(base) && filepath.Base(parent) == "revs" {
+		slotDir := filepath.Dir(parent)
+		if filepath.Base(filepath.Dir(slotDir)) == "workspaces" {
+			return slotDir
+		}
+	}
+	return clean
+}
+
+// SameLogicalWorkspace reports whether two WorkDir strings refer to the same workspace
+// (either identical canonical directories, both mountless, or two revisions of the same confined slot).
+func SameLogicalWorkspace(a, b string) bool {
+	ka := LogicalWorkspaceKey(a)
+	kb := LogicalWorkspaceKey(b)
+	if ka == "" || kb == "" {
+		return ka == kb
+	}
+	if ca, err := CanonicalDir(ka); err == nil {
+		ka = ca
+	}
+	if cb, err := CanonicalDir(kb); err == nil {
+		kb = cb
+	}
+	return ka == kb
+}
+
 // WorkspacesRoot returns `$OVERSTAND_HOME/workspaces`.
 func (m *Manager) WorkspacesRoot() string {
 	return filepath.Join(m.StateRoot, "workspaces")

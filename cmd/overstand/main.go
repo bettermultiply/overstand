@@ -198,7 +198,7 @@ func runUp(ctx context.Context, args []string) error {
 		noWait      = fs.Bool("no-wait", false, "Return immediately after vm.boot without waiting for SSH readiness")
 		_           = fs.Bool("no-sync", false, "Remote mode: reuse latest workspace snapshot without rsync")
 		_           = fs.Bool("sync-all", false, "Remote mode: include gitignored files during workspace snapshot sync")
-		timeout     = fs.Duration("timeout", 25*time.Second, "Boot & SSH readiness timeout")
+		timeout     = fs.Duration("timeout", defaultBootTimeout(25*time.Second), "Boot & SSH readiness timeout (env: OVERSTAND_BOOT_TIMEOUT)")
 		pubFlags    multiStringFlag
 		authKeys    multiStringFlag
 	)
@@ -744,7 +744,11 @@ Examples:
 	if *cleanSSH {
 		_ = mgr.RemoveSSHConfig()
 	}
-	fmt.Printf("Sandbox %q (%s) destroyed.\n", st.Name, st.WorkDir)
+	if st.WorkDir == "" {
+		fmt.Printf("Sandbox %q destroyed.\n", st.Name)
+	} else {
+		fmt.Printf("Sandbox %q (%s) destroyed.\n", st.Name, st.WorkDir)
+	}
 	return nil
 }
 
@@ -1601,4 +1605,13 @@ Examples:
   overstand skill list
   overstand skill uninstall pi
 `)
+}
+
+func defaultBootTimeout(fallback time.Duration) time.Duration {
+	if raw := strings.TrimSpace(os.Getenv("OVERSTAND_BOOT_TIMEOUT")); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+			return d
+		}
+	}
+	return fallback
 }
