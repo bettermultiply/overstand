@@ -61,7 +61,7 @@ func main() {
 	case "doctor", "check":
 		err = runDoctor(args)
 	case "uninstall":
-		err = runUninstall(ctx, args)
+		err = runUninstallCmd(ctx, args)
 	case "dial":
 		err = runDial(ctx, args)
 	case "net-daemon":
@@ -905,7 +905,7 @@ func reorderFlagsFirst(args []string, boolFlags map[string]bool) []string {
 	return append(flags, positional...)
 }
 
-func runUninstall(ctx context.Context, args []string) error {
+func runUninstallCmd(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("uninstall", flag.ContinueOnError)
 	fs.SetOutput(os.Stdout)
 	var (
