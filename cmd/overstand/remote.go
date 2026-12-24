@@ -207,6 +207,56 @@ func runRemoteDoctor(ctx context.Context, target remote.Target, args []string) e
 	return nil
 }
 
+type parsedRemoteUpArgs struct {
+	localWorkDir string
+	noSync       bool
+	syncAll      bool
+	passThrough  []string
+}
+
+func parseRemoteUpArgs(args []string) parsedRemoteUpArgs {
+	boolFlags := map[string]bool{
+		"--no-wait": true, "-no-wait": true,
+		"--recreate": true, "-recreate": true,
+		"--new": true, "-new": true,
+		"--no-sync": true, "-no-sync": true,
+		"--sync-all": true, "-sync-all": true,
+		"-h": true, "--help": true,
+	}
+	var out parsedRemoteUpArgs
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--no-sync" || a == "-no-sync":
+			out.noSync = true
+		case a == "--sync-all" || a == "-sync-all":
+			out.syncAll = true
+		case a == "--work-dir" || a == "-work-dir":
+			if i+1 < len(args) {
+				i++
+				out.localWorkDir = args[i]
+			}
+		case strings.HasPrefix(a, "--work-dir="):
+			out.localWorkDir = strings.TrimPrefix(a, "--work-dir=")
+		case strings.HasPrefix(a, "-work-dir="):
+			out.localWorkDir = strings.TrimPrefix(a, "-work-dir=")
+		case strings.HasPrefix(a, "-") && a != "-":
+			out.passThrough = append(out.passThrough, a)
+			if !strings.Contains(a, "=") && !boolFlags[a] && i+1 < len(args) {
+				i++
+				out.passThrough = append(out.passThrough, args[i])
+			}
+		default:
+			if out.localWorkDir == "" {
+				out.localWorkDir = a
+			} else {
+				out.passThrough = append(out.passThrough, a)
+			}
+		}
+	}
+	return out
+}
+
 func runRemoteUp(ctx context.Context, target remote.Target, args []string) error {
 	mgr, err := sandbox.NewDefaultManager()
 	if err != nil {
@@ -217,11 +267,29 @@ func runRemoteUp(ctx context.Context, target remote.Target, args []string) error
 		return fmt.Errorf("prepare local client SSH config/key: %w", err)
 	}
 
-	// Ensure --work-dir defaults to "none" in remote mode unless explicitly handled.
-	fwdArgs := append([]string{"up"}, args...)
-	if !hasWorkDirArg(args) {
+	parsed := parseRemoteUpArgs(args)
+	fwdArgs := append([]string{"up"}, parsed.passThrough...)
+
+	if sandbox.IsWorkDirNone(parsed.localWorkDir) {
 		fwdArgs = append(fwdArgs, "--work-dir", sandbox.WorkDirNone)
+	} else {
+		localDir := parsed.localWorkDir
+		if localDir == "" {
+			localDir = "."
+		}
+		slot, revID, err := remote.SyncWorkspace(ctx, target, localDir, remote.SyncOptions{
+			NoSync:  parsed.noSync,
+			SyncAll: parsed.syncAll,
+		})
+		if err != nil {
+			return err
+		}
+		fwdArgs = append(fwdArgs, "--workspace-slot", slot)
+		if revID != "" {
+			fwdArgs = append(fwdArgs, "--workspace-rev", revID)
+		}
 	}
+
 	if localPubKey != "" {
 		fwdArgs = append(fwdArgs, "--authorized-key", localPubKey)
 	}
@@ -235,16 +303,6 @@ func runRemoteUp(ctx context.Context, target remote.Target, args []string) error
 		Stdout: os.Stdout,
 		Stderr: os.Stderr,
 	}))
-}
-
-func hasWorkDirArg(args []string) bool {
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		if a == "--work-dir" || a == "-work-dir" || strings.HasPrefix(a, "--work-dir=") || strings.HasPrefix(a, "-work-dir=") {
-			return true
-		}
-	}
-	return false
 }
 
 func propagateExitErr(err error) error {

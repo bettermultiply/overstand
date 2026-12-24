@@ -82,6 +82,8 @@ func main() {
 		err = runDoctor(args)
 	case "uninstall":
 		err = runUninstallCmd(ctx, args)
+	case "workspace":
+		err = runWorkspace(ctx, args)
 	case "dial":
 		err = runDial(ctx, args)
 	case "net-daemon":
@@ -180,6 +182,8 @@ func runUp(ctx context.Context, args []string) error {
 		idleStop    = fs.String("idle-stop", "", "Auto-stop after inactivity (e.g. '30m', or 'off'; env: OVERSTAND_IDLE_STOP)")
 		idleArchive = fs.String("idle-archive", "", "Auto-archive stopped disk with sparse zstd after duration (e.g. '2h', or 'off'; env: OVERSTAND_IDLE_ARCHIVE)")
 		workDir     = fs.String("work-dir", "", "Host directory to mount read-only under OverlayFS /workspace (default: '.', or 'none' for standalone disk)")
+		wsSlot      = fs.String("workspace-slot", "", "Internal: mount confined snapshot under $OVERSTAND_HOME/workspaces/<slot>")
+		wsRev       = fs.String("workspace-rev", "", "Internal: immutable revision ID under --workspace-slot")
 		name        = fs.String("name", "", "Optional explicit sandbox name (usually unnecessary; session routing is automatic)")
 		newInst     = fs.Bool("new", false, "Force creating a fresh parallel sandbox with an auto-generated name")
 		recreate    = fs.Bool("recreate", false, "Destroy and recreate the sandbox if already running, stopped, or archived")
@@ -269,7 +273,7 @@ Examples:
 	if targetDir == "" && fs.NArg() > 0 {
 		targetDir = fs.Arg(0)
 	}
-	if targetDir == "" {
+	if targetDir == "" && strings.TrimSpace(*wsSlot) == "" {
 		targetDir = "."
 	}
 
@@ -282,6 +286,8 @@ Examples:
 		Name:                *name,
 		NewInstance:         *newInst,
 		WorkDir:             targetDir,
+		WorkspaceSlot:       *wsSlot,
+		WorkspaceRev:        *wsRev,
 		ExtraAuthorizedKeys: authKeys,
 		Image:           selectedImage,
 		Template:        *template,

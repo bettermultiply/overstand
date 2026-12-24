@@ -339,6 +339,7 @@ func (m *Manager) GC(ctx context.Context, opts GCOptions) ([]GCAction, error) {
 			})
 		}
 	}
+	_, _ = m.PruneUnusedWorkspaceSnapshots(ctx, opts.DryRun)
 	return actions, nil
 }
 
