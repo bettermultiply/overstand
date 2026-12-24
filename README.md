@@ -137,27 +137,23 @@ overstand/
 
 ## 卸载
 
-一键停止所有运行中的沙箱并清理二进制、运行态 socket、SSH 配置块与本地数据：
-
-```bash
-make uninstall
-```
-
-支持预览、保留数据或同时清理可选依赖：
+任意目录下直接通过 `overstand uninstall` 停止所有运行中的沙箱并清理二进制、运行态 socket、SSH 配置块与本地数据：
 
 ```bash
 # 仅预览将执行的操作，不做实际修改
-DRY_RUN=1 make uninstall
+overstand uninstall --dry-run
 
 # 保留 ~/.local/share/overstand（镜像、模板、SSH 密钥）
-KEEP_DATA=1 make uninstall
+overstand uninstall --keep-data
 
-# 同时删除 cloud-hypervisor 二进制与 OpenCode 插件
-PURGE_DEPS=1 make uninstall
+# 彻底卸载（含本地镜像与模板）
+overstand uninstall
 
-# 也可直接调用脚本并组合参数
-./scripts/uninstall.sh --dry-run --purge-deps
+# 同时删除安装目录中的 cloud-hypervisor 二进制与 OpenCode 插件
+overstand uninstall --purge-deps
 ```
+
+也保留了仓库脚本入口：`make uninstall`（通过 `DRY_RUN=1` / `KEEP_DATA=1` / `PURGE_DEPS=1` 传参）或 `./scripts/uninstall.sh --dry-run --keep-data`。
 
 > 注：通过系统包管理器安装的 `virtiofsd`、`debootstrap`、`e2fsprogs` 不会自动卸载，如不再需要请使用 `apt`/`dnf` 手动移除。
 

@@ -9,6 +9,8 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"os/user"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"text/tabwriter"
@@ -58,6 +60,8 @@ func main() {
 		err = runTemplate(ctx, args)
 	case "doctor", "check":
 		err = runDoctor(args)
+	case "uninstall":
+		err = runUninstallCmd(ctx, args)
 	case "dial":
 		err = runDial(ctx, args)
 	case "net-daemon":
@@ -95,6 +99,7 @@ Commands:
   down      Destroy the current session's sandbox (or --all)
   env       Print 'export OVERSTAND_INSTANCE=<name>' for manual shell binding
   template  Build (Overstandfile) or snapshot reusable local images (build|save|list|rm)
+  uninstall Stop all sandboxes and remove overstand from this machine
   version   Show overstand version
 
 Common Examples:
@@ -898,4 +903,102 @@ func reorderFlagsFirst(args []string, boolFlags map[string]bool) []string {
 		positional = append(positional, a)
 	}
 	return append(flags, positional...)
+}
+
+func runUninstallCmd(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("uninstall", flag.ContinueOnError)
+	fs.SetOutput(os.Stdout)
+	var (
+		dryRun    = fs.Bool("dry-run", false, "Print actions without deleting or modifying anything")
+		keepData  = fs.Bool("keep-data", false, "Keep ~/.local/share/overstand (images, templates, SSH keys)")
+		purgeDeps = fs.Bool("purge-deps", false, "Also remove cloud-hypervisor binary in install dir and OpenCode plugin")
+	)
+	fs.Usage = func() {
+		fmt.Fprintf(fs.Output(), `Usage:
+  overstand uninstall [flags]
+
+Stop all sandboxes, clean managed SSH config blocks, remove runtime sockets,
+delete ~/.local/share/overstand (unless --keep-data), and remove the overstand binary.
+
+Flags:
+      --dry-run      Preview actions without deleting or modifying anything
+      --keep-data    Keep images, templates, and SSH keys under OVERSTAND_HOME
+      --purge-deps   Also remove installed cloud-hypervisor binary and OpenCode plugin
+
+Examples:
+  overstand uninstall --dry-run
+  overstand uninstall --keep-data
+  overstand uninstall --purge-deps
+`)
+	}
+	boolFlags := map[string]bool{
+		"--dry-run": true, "-dry-run": true,
+		"--keep-data": true, "-keep-data": true,
+		"--purge-deps": true, "-purge-deps": true,
+		"-h": true, "--help": true,
+	}
+	if err := fs.Parse(reorderFlagsFirst(args, boolFlags)); err != nil {
+		return err
+	}
+
+	targetHome, err := os.UserHomeDir()
+	if err != nil {
+		return err
+	}
+	targetUID := fmt.Sprintf("%d", os.Getuid())
+	if os.Geteuid() == 0 {
+		if sudoUser := strings.TrimSpace(os.Getenv("SUDO_USER")); sudoUser != "" && sudoUser != "root" {
+			if u, lookupErr := user.Lookup(sudoUser); lookupErr == nil {
+				if u.HomeDir != "" {
+					targetHome = u.HomeDir
+				}
+				if u.Uid != "" {
+					targetUID = u.Uid
+				}
+			}
+		}
+	}
+
+	stateRoot := strings.TrimSpace(os.Getenv("OVERSTAND_HOME"))
+	if stateRoot == "" {
+		stateRoot = filepath.Join(targetHome, ".local", "share", "overstand")
+	}
+	sshCfg := strings.TrimSpace(os.Getenv("OVERSTAND_SSH_CONFIG"))
+	if sshCfg == "" {
+		sshCfg = filepath.Join(targetHome, ".ssh", "config")
+	}
+	socketRoot := strings.TrimSpace(os.Getenv("OVERSTAND_RUNTIME_DIR"))
+	var extraRuntime []string
+	if socketRoot == "" {
+		if xdg := strings.TrimSpace(os.Getenv("XDG_RUNTIME_DIR")); xdg != "" {
+			socketRoot = filepath.Join(xdg, "overstand")
+		} else {
+			socketRoot = filepath.Join("/run/user", targetUID, "overstand")
+		}
+		extraRuntime = []string{
+			filepath.Join("/run/user", targetUID, "overstand"),
+			filepath.Join("/tmp", "overstand-"+targetUID),
+		}
+	}
+
+	mgr := &sandbox.Manager{
+		StateRoot:     stateRoot,
+		SocketRoot:    socketRoot,
+		SSHConfigPath: sshCfg,
+	}
+
+	pluginPath := strings.TrimSpace(os.Getenv("OPENCODE_PLUGIN"))
+	if pluginPath == "" {
+		pluginPath = filepath.Join(targetHome, ".config", "opencode", "plugins", "overstand-session.ts")
+	}
+
+	return mgr.Uninstall(ctx, sandbox.UninstallOptions{
+		DryRun:         *dryRun,
+		KeepData:       *keepData,
+		PurgeDeps:      *purgeDeps,
+		OpenCodePlugin: pluginPath,
+		ExtraRuntime:   extraRuntime,
+		TargetHome:     targetHome,
+		Out:            os.Stdout,
+	})
 }
