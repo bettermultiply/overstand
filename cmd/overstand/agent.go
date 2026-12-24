@@ -37,13 +37,17 @@ func printAgentUsage(w io.Writer) {
 	fmt.Fprintf(w, `Usage:
   overstand agent run [flags] "<prompt>"
 
-Run a pi sub-agent inside an isolated microVM sandbox (local or remote KVM host)
-with ephemeral tmpfs credential injection and per-task concurrent session routing.
-Sub-agents return their conclusions via stdout without writing diffs back to the host.
+Run a pi sub-agent inside an isolated microVM sandbox (local by default, or on a
+remote Linux KVM host via --remote / -R) with ephemeral tmpfs credential injection
+and per-task concurrent session routing. Sub-agents return their conclusions via
+stdout without writing diffs back to the host.
 
 Flags:
       --task <name>           Task slot name for parallel isolation & --continue wake (auto-generated if omitted)
   -c, --continue              Resume the previous pi session in the --task sandbox (auto-wakes if stopped/archived)
+  -R, --remote [<alias>]      Run the sub-agent sandbox on a configured remote KVM host (or user@host)
+  -H, --host <alias>          Explicit remote host alias or user@host (implies --remote)
+      --local                 Force running locally even when a --default remote host is configured
   -i, --image <name>          Sandbox template/image (default: OVERSTAND_AGENT_IMAGE or "pi")
       --model <provider/id>   Optional model override passed to guest pi --model
       --work-dir <dir|none>   Local workspace directory to snapshot read-only into /workspace, or "none"
@@ -59,12 +63,40 @@ Flags:
 
 Examples:
   overstand agent run --task tests "Run go test -race ./... and report any failures."
-  overstand agent run --task bench --work-dir none "Benchmark Redis vs Valkey in /tmp and summarize."
+  overstand agent run --remote --task bench --work-dir none "Benchmark Redis vs Valkey in /tmp and summarize."
+  overstand agent run -R lab --task gpu-check "Inspect kernel modules and summarize."
   overstand agent run --task tests --continue "Re-check only the failing package with -v."
 `)
 }
 
 func runAgentExec(ctx context.Context, args []string) error {
+	if wantsHelp(args) {
+		printAgentUsage(os.Stdout)
+		return nil
+	}
+
+	cfgPath, _ := remote.DefaultConfigPath()
+	var cfg *remote.Config
+	if cfgPath != "" {
+		cfg, _ = remote.LoadConfig(cfgPath)
+	}
+
+	hostFlag, restAfterHost, err := extractRemoteHostFlag(args)
+	if err != nil {
+		return err
+	}
+	sf, err := extractScopeFlags(cfg, "agent", restAfterHost)
+	if err != nil {
+		return err
+	}
+	if hostFlag != "" {
+		if sf.explicitLocal {
+			return fmt.Errorf("cannot specify both --local and --host")
+		}
+		sf.explicitRemote = true
+		sf.remoteSelector = hostFlag
+	}
+
 	fs := flag.NewFlagSet("agent run", flag.ContinueOnError)
 	fs.SetOutput(os.Stdout)
 	var (
@@ -98,7 +130,7 @@ func runAgentExec(ctx context.Context, args []string) error {
 		"--down": true, "-down": true,
 		"-h": true, "--help": true,
 	}
-	if err := fs.Parse(reorderFlagsFirst(args, boolFlags)); err != nil {
+	if err := fs.Parse(reorderFlagsFirst(sf.cleanedArgs, boolFlags)); err != nil {
 		return err
 	}
 
@@ -110,6 +142,15 @@ func runAgentExec(ctx context.Context, args []string) error {
 	prompt := strings.TrimSpace(strings.Join(fs.Args(), " "))
 	if prompt == "" {
 		return fmt.Errorf("prompt is required (usage: overstand agent run [flags] \"<prompt>\")")
+	}
+
+	// Validate explicit remote target early before packing credentials or booting.
+	var resolvedRemote *remote.Target
+	if sf.explicitRemote {
+		resolvedRemote, err = remote.ResolveExplicitTarget(cfgPath, sf.remoteSelector)
+		if err != nil {
+			return err
+		}
 	}
 
 	img := strings.TrimSpace(*image)
@@ -125,10 +166,10 @@ func runAgentExec(ctx context.Context, args []string) error {
 
 	// Resolve parent session ID consistently across local and remote modes.
 	clientID := "local"
-	if cfgPath, err := remote.DefaultConfigPath(); err == nil {
-		if cfg, err := remote.LoadConfig(cfgPath); err == nil && cfg.ClientID != "" {
-			clientID = cfg.ClientID
-		}
+	if cfg != nil && cfg.ClientID != "" {
+		clientID = cfg.ClientID
+	} else if resolvedRemote != nil && resolvedRemote.ClientID != "" {
+		clientID = resolvedRemote.ClientID
 	}
 	parentSession := remote.NormalizeClientSession(sandbox.CurrentSessionContext(), clientID)
 	taskID, childSession, err := agentauth.BuildTaskSessionKey(parentSession, *taskName)
@@ -155,9 +196,20 @@ func runAgentExec(ctx context.Context, args []string) error {
 		return fmt.Errorf("resolve overstand executable: %w", err)
 	}
 	taskEnv := withEnvOverride(os.Environ(), "OVERSTAND_SESSION", childSession)
+	if sf.explicitLocal {
+		taskEnv = withEnvOverride(taskEnv, "OVERSTAND_HOST", "local")
+	}
 
-	// Build `overstand up` arguments (works identically in local KVM and remote SSH modes).
 	upArgs := []string{"up", "--image", img}
+	if sf.explicitLocal {
+		upArgs = append(upArgs, "--local")
+	} else if resolvedRemote != nil {
+		sel := resolvedRemote.Alias
+		if sel == "" {
+			sel = resolvedRemote.Host
+		}
+		upArgs = append(upArgs, "--remote="+sel)
+	}
 	if wd := strings.TrimSpace(*workDir); wd != "" {
 		upArgs = append(upArgs, "--work-dir", wd)
 	}
@@ -189,7 +241,15 @@ func runAgentExec(ctx context.Context, args []string) error {
 		upArgs = append(upArgs, "--recreate")
 	}
 
-	fmt.Fprintf(os.Stderr, "[overstand agent] task=%s image=%s\n", taskID, img)
+	whereLabel := "local"
+	if resolvedRemote != nil {
+		if resolvedRemote.Alias != "" {
+			whereLabel = fmt.Sprintf("remote:%s (%s)", resolvedRemote.Alias, resolvedRemote.Host)
+		} else {
+			whereLabel = fmt.Sprintf("remote:%s", resolvedRemote.Host)
+		}
+	}
+	fmt.Fprintf(os.Stderr, "[overstand agent] task=%s image=%s target=%s\n", taskID, img, whereLabel)
 
 	upCmd := exec.CommandContext(ctx, selfBin, upArgs...)
 	upCmd.Env = taskEnv
@@ -219,7 +279,8 @@ func runAgentExec(ctx context.Context, args []string) error {
 	})
 
 	// Run guest pi over end-to-end encrypted inner SSH (`ssh -T overstand`).
-	// ProxyCommand inherits OVERSTAND_SESSION=<childSession> and dials the exact task sandbox.
+	// ProxyCommand inherits OVERSTAND_SESSION=<childSession> and dials the exact task sandbox
+	// (either locally or via the recorded SessionRoute on the remote KVM host).
 	sshCmd := exec.CommandContext(ctx, remote.SSHBinary(), "-T", "overstand", guestScript)
 	sshCmd.Env = taskEnv
 	if injectAuth {

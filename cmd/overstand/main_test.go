@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bettermultiply/overstand/internal/remote"
 	"github.com/bettermultiply/overstand/internal/sandbox"
 )
 
@@ -265,5 +266,51 @@ func TestUninstallRejectsRemoteFlag(t *testing.T) {
 	err := runUninstallCmd(context.Background(), []string{"--remote", "--dry-run"})
 	if err == nil {
 		t.Fatal("expected `overstand uninstall --remote` to be rejected so local clients cannot uninstall remote server installations")
+	}
+}
+
+func TestExtractScopeAndRemoteHostFlags(t *testing.T) {
+	cfg := &remote.Config{
+		Hosts: map[string]remote.HostConfig{
+			"lab":  {Host: "dev@lab"},
+			"mini": {Host: "user@mini"},
+		},
+	}
+
+	// 1. Bare `--remote` followed by another flag does not swallow the next flag.
+	sf1, err := extractScopeFlags(cfg, "up", []string{"--remote", "--image", "go"})
+	if err != nil || !sf1.explicitRemote || sf1.remoteSelector != "" || strings.Join(sf1.cleanedArgs, " ") != "--image go" {
+		t.Fatalf("unexpected sf1: %+v, err=%v", sf1, err)
+	}
+
+	// 2. `--remote lab` recognizes configured alias.
+	sf2, err := extractScopeFlags(cfg, "up", []string{"--remote", "lab", "--image", "go"})
+	if err != nil || !sf2.explicitRemote || sf2.remoteSelector != "lab" || strings.Join(sf2.cleanedArgs, " ") != "--image go" {
+		t.Fatalf("unexpected sf2: %+v, err=%v", sf2, err)
+	}
+
+	// 3. `--remote ./myrepo` treats `./myrepo` as positional work-dir rather than host alias.
+	sf3, err := extractScopeFlags(cfg, "up", []string{"--remote", "./myrepo"})
+	if err != nil || !sf3.explicitRemote || sf3.remoteSelector != "" || strings.Join(sf3.cleanedArgs, " ") != "./myrepo" {
+		t.Fatalf("unexpected sf3: %+v, err=%v", sf3, err)
+	}
+
+	// 4. `agent run -R "Run go test ./..."` does not swallow a multi-word prompt as a host selector.
+	sf4, err := extractScopeFlags(cfg, "agent", []string{"-R", "Run go test ./..."})
+	if err != nil || !sf4.explicitRemote || sf4.remoteSelector != "" || len(sf4.cleanedArgs) != 1 || sf4.cleanedArgs[0] != "Run go test ./..." {
+		t.Fatalf("unexpected sf4: %+v, err=%v", sf4, err)
+	}
+
+	// 5. `--local` and `--remote` together are rejected.
+	if _, err := extractScopeFlags(cfg, "up", []string{"--local", "--remote"}); err == nil {
+		t.Fatal("expected error when combining --local and --remote")
+	}
+
+	// 6. Top-level `template` and `list` are never hijacked by maybeForwardRemote even when remote hosts exist.
+	for _, localCmd := range []string{"template", "list", "doctor", "workspace", "uninstall"} {
+		handled, remErr := maybeForwardRemote(context.Background(), localCmd, []string{"list"})
+		if handled || remErr != nil {
+			t.Fatalf("expected top-level %q to stay strictly local (handled=%v, err=%v)", localCmd, handled, remErr)
+		}
 	}
 }

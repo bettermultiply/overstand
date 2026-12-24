@@ -56,6 +56,7 @@ func main() {
 		}
 		return
 	}
+	args = os.Args[2:]
 	switch cmd {
 	case "remote":
 		err = runRemote(ctx, args)
@@ -118,23 +119,23 @@ func printUsage(w io.Writer) {
 Usage:
   overstand <command> [arguments] [flags]
 
-Commands:
-  doctor    Verify KVM, cloud-hypervisor, virtiofsd, SSH routing, and guest images
-  up        Start, wake, or reuse a sandbox (auto-bound to current directory & agent session)
-  stop      Gracefully power off a sandbox while preserving its disk & /workspace changes
-  archive   Compress a sandbox disk with sparse-preserving zstd (auto-restores on wake)
-  gc        Sweep idle sandboxes (running -> stopped -> archived) or run --watch
-  list      List sandboxes (running / stopped / archived), idle status, ports, and images
+Commands (Local by default — use 'overstand remote ...' or 'up --remote' for remote servers):
+  doctor    Verify local KVM, cloud-hypervisor, virtiofsd, SSH routing, and guest images
+  up        Start, wake, or reuse a sandbox (local by default, or '--remote [alias]')
+  stop      Gracefully power off the current session's sandbox while preserving its disk
+  archive   Compress the current session's sandbox disk with sparse-preserving zstd
+  gc        Sweep local idle sandboxes (running -> stopped -> archived) or run --watch
+  list      List local sandboxes (running / stopped / archived), idle status, ports, and images
   logs      Show guest serial console log for the current session's sandbox
-  down      Destroy the current session's sandbox and its disk (or --all)
+  down      Destroy the current session's sandbox and its disk (or '--all' locally)
   env       Print 'export OVERSTAND_INSTANCE=<name>' for manual shell binding
-  template  Build (Overstandfile) or snapshot reusable local images (build|save|list|rm)
-  remote    Configure or clean client state on a remote Linux KVM host (set|show|clean|clear)
-  workspace Manage confined remote workspace snapshots (prune [--dry-run])
+  template  Manage LOCAL image templates (build|save|list|rm)
+  workspace Manage local confined workspace snapshots (list|rm|prune)
+  remote    Manage remote Linux KVM hosts, remote sandboxes, remote templates, & workspace snapshots
   auth      Manage isolated local model credentials for in-sandbox pi sub-agents (set|login|status|clear)
-  agent     Run concurrent in-sandbox pi sub-agents with ephemeral tmpfs auth (run)
+  agent     Run concurrent in-sandbox pi sub-agents with ephemeral tmpfs auth (run [--remote])
   skill     Install, list, or uninstall the overstand agent skill (pi|claude|codex|opencode|gemini|agents)
-  uninstall Stop all sandboxes and remove overstand from this machine
+  uninstall Stop all local sandboxes and remove overstand from THIS machine
   version   Show overstand version
 
 Common Examples:
@@ -227,6 +228,10 @@ Resources & Networking Flags:
       --memory <MiB>          Guest RAM in MiB (default: 2048 or template default)
       --net <mode>            Network mode: "user" (default, rootless internet) or "none" (offline)
   -p, --publish <spec>        Forward port [hostIP:]hostPort:guestPort (repeatable)
+
+Target Host Flags:
+  -R, --remote [<alias>]      Start/wake on a configured remote Linux KVM host (binds this session to remote)
+      --local                 Force local execution even when a --default remote host is configured
 
 Lifecycle & Naming Flags:
       --idle-stop <dur|off>   Gracefully stop after inactivity (default: 30m, env: OVERSTAND_IDLE_STOP)
@@ -804,7 +809,10 @@ Flags:
 	}
 
 	if len(items) == 0 {
-		fmt.Println("No active sandboxes.")
+		fmt.Println("No active local sandboxes.")
+		if routes, _ := remote.ListRoutes(mgr.StateRoot); len(routes) > 0 {
+			fmt.Printf("Note: %d remote session route(s) active — run `overstand remote list` to inspect remote sandboxes.\n", len(routes))
+		}
 		return nil
 	}
 
@@ -839,7 +847,13 @@ Flags:
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
 			it.Name, sandbox.DirectSSHAlias(it.Name), it.Status, idleStr, netMode, portsStr, tpl, wd, age)
 	}
-	return tw.Flush()
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	if routes, _ := remote.ListRoutes(mgr.StateRoot); len(routes) > 0 {
+		fmt.Printf("\nNote: %d remote session route(s) active — run `overstand remote list` to inspect remote sandboxes.\n", len(routes))
+	}
+	return nil
 }
 
 func runEnv(ctx context.Context, args []string) error {
@@ -1237,6 +1251,13 @@ Flags:
 		fmt.Print(sandbox.FormatDoctorReport(report))
 	}
 	if !report.OK {
+		if !*asJSON {
+			if cfgPath, err := remote.DefaultConfigPath(); err == nil {
+				if cfg, err := remote.LoadConfig(cfgPath); err == nil && len(cfg.Hosts) > 0 {
+					fmt.Println("Tip: remote KVM host(s) are configured — run `overstand remote doctor` to verify remote readiness.")
+				}
+			}
+		}
 		os.Exit(1)
 	}
 	return nil
@@ -1383,13 +1404,28 @@ Examples:
 		return err
 	}
 
-	activeTarget, _ := remote.ActiveTarget()
-	if *cleanRemote && activeTarget != nil {
-		report, err := remote.CleanClientState(ctx, *activeTarget, *dryRun)
-		if err != nil {
-			return err
+	var configuredHosts []remote.NamedHost
+	var clientID string
+	if cfgPath, err := remote.DefaultConfigPath(); err == nil {
+		if cfg, err := remote.LoadConfig(cfgPath); err == nil {
+			configuredHosts = cfg.ListHosts()
+			clientID = strings.TrimSpace(cfg.ClientID)
 		}
-		printRemoteCleanSummary(os.Stdout, activeTarget.Host, report)
+	}
+	if *cleanRemote && len(configuredHosts) > 0 && clientID != "" {
+		for _, h := range configuredHosts {
+			tgt := remote.Target{
+				Alias:     h.Alias,
+				Host:      h.Host,
+				RemoteBin: h.RemoteBin,
+				ClientID:  clientID,
+			}
+			report, err := remote.CleanClientState(ctx, tgt, *dryRun)
+			if err != nil {
+				return err
+			}
+			printRemoteCleanSummary(os.Stdout, tgt.Host, report)
+		}
 	}
 
 	targetHome, err := os.UserHomeDir()
@@ -1484,12 +1520,16 @@ Examples:
 	if err != nil {
 		return err
 	}
-	if activeTarget != nil && !*cleanRemote {
+	if len(configuredHosts) > 0 && !*cleanRemote {
 		prefix := "[uninstall]"
 		if *dryRun {
 			prefix = "[dry-run]"
 		}
-		fmt.Printf("%s Note: remote host %q was configured and left untouched (use `overstand remote clean` to remove this client's remote sandboxes/snapshots; uninstall the remote server directly on that host if desired).\n", prefix, activeTarget.Host)
+		var labels []string
+		for _, h := range configuredHosts {
+			labels = append(labels, fmt.Sprintf("%s (%s)", h.Alias, h.Host))
+		}
+		fmt.Printf("%s Note: remote host(s) [%s] were left untouched (use `overstand remote purge` before uninstalling to remove this client's remote sandboxes/snapshots; uninstall a remote server directly on that host if desired).\n", prefix, strings.Join(labels, ", "))
 	}
 	return nil
 }

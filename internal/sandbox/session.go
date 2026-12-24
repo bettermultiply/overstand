@@ -208,3 +208,23 @@ func selectBySession(candidates []InstanceState, caller SessionContext) (*Instan
 
 	return nil, false
 }
+
+// WithFileLock runs fn under an exclusive advisory file lock on lockPath.
+func WithFileLock(lockPath string, fn func() error) error {
+	return withInstanceLock(lockPath, fn)
+}
+
+// SelectCandidateBySession exports selectBySession for unified local + remote session routing.
+func SelectCandidateBySession(candidates []InstanceState, caller SessionContext) (*InstanceState, bool) {
+	return selectBySession(candidates, caller)
+}
+
+// IsSameLiveSession exports isSameLiveSession for unified local + remote session routing.
+func IsSameLiveSession(caller SessionContext, st *InstanceState) bool {
+	return isSameLiveSession(caller, st)
+}
+
+// IsPathWithin exports isPathWithin for unified local + remote workspace prefix matching.
+func IsPathWithin(path, root string) bool {
+	return isPathWithin(path, root)
+}

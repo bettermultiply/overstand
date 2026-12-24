@@ -65,10 +65,10 @@
 
 面向“主 `pi` Agent 运行在个人电脑（macOS / 无 KVM Linux），实验环境与多个并行 `pi` 子 Agent 运行在远端 Linux KVM 服务器”的场景，`overstand` 通过四层边界解耦实现零常驻守护进程与最小暴露面：
 
-1. **无守护进程 SSH 远端路由与端到端加密内层 SSH（`internal/remote`）**
-   - 通过 `overstand remote set <user@host>`（保存到 `~/.config/overstand/config.json`）或环境变量 `OVERSTAND_HOST` 启用远端模式（`OVERSTAND_HOST=local` 强制切回本地）。
-   - 控制面命令（`up`、`stop`、`archive`、`gc`、`down`、`list`、`logs`、`env`、`template`）通过标准 `ssh -T <host> env OVERSTAND_SESSION=... overstand ...` 转发到远端执行，不在服务器引入新监听端口或 HTTP daemon。
-   - 数据面 `ssh overstand` 经本机 `ProxyCommand overstand dial %h` 桥接到远端 `overstand dial %h` 再接入 `virtio-vsock`。启动时通过 `--authorized-key` 将本机 Ed25519 公钥直接注入 Guest `/root/.ssh/authorized_keys`，使内层 SSH 会话在“本机 ↔ Guest `sshd`”之间端到端加密，远端宿主机仅透传密文字节流。
+1. **本地/远端严格分层、多主机管理与会话级路由（`internal/remote`）**
+   - **默认本地、远端显式**：顶层资源管理命令（`overstand template`、`overstand workspace`、`overstand list`、`overstand doctor`、`overstand uninstall`）始终操作本机；远端多主机配置与远端资源管理统一收归 `overstand remote <add|set|use|show|rm|doctor|list|down|template|workspace|purge>`（保存到 `~/.config/overstand/config.json`，自动探测远端 `~/.local/bin` 与 `/usr/local/bin`）。
+   - **会话级本地/远端并发路由**：通过 `overstand up --remote [<alias>]`（或在无本地 KVM 的机器上显式设置 `--default` / `OVERSTAND_HOST`）启动远端沙箱时，本机在 `$OVERSTAND_HOME/remote-routes/routes.json` 记录当前会话（`SessionKey` + 进程祖先链 + 本地目录）到目标远端实例的路由绑定。后续该会话执行 `ssh overstand`（`overstand dial`）、`overstand stop`、`overstand archive`、`overstand logs`、`overstand down` 自动按会话路由至对应远端主机，而本机其他终端会话可同时并行运行本地沙箱互不干扰。
+   - **端到端加密内层 SSH 与按 `client_id` 清理边界**：启动时通过 `--authorized-key` 将本机 Ed25519 公钥直接注入 Guest `/root/.ssh/authorized_keys`，内层 SSH 在“本机 ↔ Guest `sshd`”之间端到端加密。所有由客户端创建的远端沙箱与快照槽位均标记 `OVERSTAND_CLIENT_ID`，客户端侧 `remote down --all`、`remote workspace rm` 与 `remote purge` 严格限制在本客户端资源范围内，绝不跨界卸载远端服务端二进制、基础镜像、模板或其他客户端沙箱。
 
 2. **受管远端工作区与单向 `rsync --link-dest` 不可变代际快照（`internal/sandbox/workspace_slot.go`、`internal/remote/sync.go`）**
    - 远端 `virtiofsd` 严禁挂载服务器任意主机路径，只允许挂载受管目录 `$OVERSTAND_HOME/workspaces/<slot>/revs/<rev>`（服务端严格校验 slot/rev 标识符与 `filepath.Rel` 逃逸防护），或以 `--work-dir none` 启动纯独立磁盘沙箱。

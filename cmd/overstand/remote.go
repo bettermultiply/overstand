@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"text/tabwriter"
 
 	"github.com/bettermultiply/overstand/internal/remote"
 	"github.com/bettermultiply/overstand/internal/sandbox"
@@ -29,154 +31,607 @@ func runRemote(ctx context.Context, args []string) error {
 	rest := args[1:]
 
 	switch sub {
+	case "add":
+		return runRemoteAddOrSet(cfgPath, rest, true)
+
 	case "set":
-		fs := flag.NewFlagSet("remote set", flag.ContinueOnError)
-		fs.SetOutput(os.Stdout)
-		remoteBin := fs.String("bin", "", "Optional custom path to overstand on the remote host (auto-detects PATH, ~/.local/bin, /usr/local/bin)")
-		fs.Usage = func() { printRemoteUsage(fs.Output()) }
-		if err := fs.Parse(reorderFlagsFirst(rest, map[string]bool{"-h": true, "--help": true})); err != nil {
-			return err
-		}
-		if fs.NArg() == 0 {
-			return fmt.Errorf("usage: overstand remote set <user@host> [--bin <remote-overstand-bin>]")
-		}
-		host := strings.TrimSpace(fs.Arg(0))
-		if strings.HasPrefix(strings.ToLower(host), "ssh://") {
-			host = strings.TrimSpace(host[len("ssh://"):])
-		}
-		if host == "" {
-			return fmt.Errorf("remote host must not be empty")
-		}
-		cfg, err := remote.LoadConfig(cfgPath)
-		if err != nil {
-			return err
-		}
-		cfg.RemoteHost = host
-		cfg.RemoteBin = strings.TrimSpace(*remoteBin)
-		if strings.TrimSpace(cfg.ClientID) == "" {
-			if id, idErr := remote.EnsureClientID(cfgPath); idErr == nil && id != "" {
-				cfg.ClientID = id
-			}
-		}
-		if err := remote.SaveConfig(cfgPath, cfg); err != nil {
-			return err
-		}
-		if strings.TrimSpace(cfg.ClientID) == "" {
-			_, _ = remote.EnsureClientID(cfgPath)
-		}
-		mgr, err := sandbox.NewDefaultManager()
-		if err == nil {
-			_, _ = remote.EnsureLocalClientSSH(mgr, "")
-		}
-		fmt.Printf("Remote host configured: %s (bin: %s)\n", cfg.RemoteHost, remote.ResolveRemoteBin(cfg))
-		fmt.Printf("Run `overstand doctor` to verify SSH connectivity and remote KVM readiness.\n")
-		return nil
+		return runRemoteAddOrSet(cfgPath, rest, false)
 
-	case "show", "status":
-		cfg, err := remote.LoadConfig(cfgPath)
+	case "use":
+		return runRemoteUse(cfgPath, rest)
+
+	case "show", "status", "hosts":
+		return runRemoteShow(cfgPath, rest)
+
+	case "rm", "remove", "unset", "clear":
+		return runRemoteRemoveHost(ctx, cfgPath, rest)
+
+	case "doctor", "check":
+		hostSel, subArgs, err := extractRemoteHostFlag(rest)
 		if err != nil {
 			return err
 		}
-		effectiveHost := remote.ResolveHost(cfg)
-		if effectiveHost == "" {
-			fmt.Println("Mode: local (no remote host configured)")
-			if cfg.RemoteHost != "" {
-				fmt.Printf("  Saved config: %s (overridden by OVERSTAND_HOST=%s)\n", cfg.RemoteHost, os.Getenv("OVERSTAND_HOST"))
-			}
+		if wantsHelp(subArgs) {
+			printRemoteUsage(os.Stdout)
 			return nil
 		}
-		source := cfgPath
-		if env := strings.TrimSpace(os.Getenv("OVERSTAND_HOST")); env != "" {
-			source = "OVERSTAND_HOST"
-		}
-		clientID := strings.TrimSpace(cfg.ClientID)
-		if clientID == "" {
-			clientID, _ = remote.EnsureClientID(cfgPath)
-		}
-		fmt.Printf("Mode: remote\n")
-		fmt.Printf("  Host      : %s (from %s)\n", effectiveHost, source)
-		fmt.Printf("  Remote bin: %s (auto-searches PATH, ~/.local/bin, /usr/local/bin)\n", remote.ResolveRemoteBin(cfg))
-		if clientID != "" {
-			fmt.Printf("  Client ID : %s\n", clientID)
-		}
-		return nil
-
-	case "clean":
-		fs := flag.NewFlagSet("remote clean", flag.ContinueOnError)
-		fs.SetOutput(os.Stdout)
-		dryRun := fs.Bool("dry-run", false, "Preview client-owned remote sandboxes and workspace slots without deleting")
-		asJSON := fs.Bool("json", false, "Output structured JSON")
-		fs.Usage = func() { printRemoteUsage(fs.Output()) }
-		boolFlags := map[string]bool{"--dry-run": true, "-dry-run": true, "--json": true, "-json": true, "-h": true, "--help": true}
-		if err := fs.Parse(reorderFlagsFirst(rest, boolFlags)); err != nil {
-			return err
-		}
-		target, err := remote.ResolveTarget(cfgPath)
+		target, err := remote.ResolveExplicitTarget(cfgPath, hostSel)
 		if err != nil {
 			return err
 		}
-		if target == nil {
-			return fmt.Errorf("no remote host configured (configure one with `overstand remote set <user@host>` or set OVERSTAND_HOST)")
-		}
-		report, err := remote.CleanClientState(ctx, *target, *dryRun)
+		return runRemoteDoctor(ctx, *target, subArgs)
+
+	case "list", "ls":
+		return runRemoteList(ctx, cfgPath, rest)
+
+	case "stop", "archive", "logs", "gc":
+		hostSel, subArgs, err := extractRemoteHostFlag(rest)
 		if err != nil {
 			return err
 		}
-		if *asJSON {
-			enc := json.NewEncoder(os.Stdout)
-			enc.SetIndent("", "  ")
-			return enc.Encode(report)
-		}
-		printRemoteCleanSummary(os.Stdout, target.Host, report)
-		return nil
-
-	case "clear", "unset", "rm":
-		fs := flag.NewFlagSet("remote clear", flag.ContinueOnError)
-		fs.SetOutput(os.Stdout)
-		cleanRemote := fs.Bool("clean", false, "First remove this client's sandboxes and synced workspace slots on the remote host")
-		dryRun := fs.Bool("dry-run", false, "With --clean, preview remote cleanup without modifying remote or local state")
-		fs.Usage = func() { printRemoteUsage(fs.Output()) }
-		boolFlags := map[string]bool{"--clean": true, "-clean": true, "--dry-run": true, "-dry-run": true, "-h": true, "--help": true}
-		if err := fs.Parse(reorderFlagsFirst(rest, boolFlags)); err != nil {
-			return err
-		}
-		if *cleanRemote {
-			target, err := remote.ResolveTarget(cfgPath)
-			if err != nil {
-				return err
-			}
-			if target != nil {
-				report, err := remote.CleanClientState(ctx, *target, *dryRun)
-				if err != nil {
-					return err
-				}
-				printRemoteCleanSummary(os.Stdout, target.Host, report)
-			}
-			if *dryRun {
-				fmt.Println("[dry-run] Would clear local remote host configuration.")
-				return nil
-			}
-		} else if *dryRun {
-			fmt.Println("[dry-run] Would clear local remote host configuration.")
+		if wantsHelp(subArgs) {
+			printRemoteUsage(os.Stdout)
 			return nil
 		}
-
-		cfg, err := remote.LoadConfig(cfgPath)
+		target, err := remote.ResolveExplicitTarget(cfgPath, hostSel)
 		if err != nil {
 			return err
 		}
-		cfg.RemoteHost = ""
-		cfg.RemoteBin = ""
-		if err := remote.SaveConfig(cfgPath, cfg); err != nil {
-			return err
-		}
-		fmt.Println("Cleared remote host configuration (reverted to local mode).")
-		return nil
+		env := remote.ForwardEnv(target.ClientID)
+		fwdArgs := append([]string{sub}, subArgs...)
+		return propagateExitErr(remote.RunCommand(ctx, remote.ExecOptions{
+			Target: *target,
+			Env:    env,
+			Args:   fwdArgs,
+			Stdout: os.Stdout,
+			Stderr: os.Stderr,
+		}))
+
+	case "down":
+		return runRemoteDown(ctx, cfgPath, rest)
+
+	case "template", "tpl":
+		return runRemoteTemplate(ctx, cfgPath, rest)
+
+	case "workspace", "ws":
+		return runRemoteWorkspace(ctx, cfgPath, rest)
+
+	case "purge", "clean":
+		return runRemotePurge(ctx, cfgPath, rest)
 
 	default:
 		printRemoteUsage(os.Stderr)
-		return fmt.Errorf("unknown remote subcommand %q (expected: set, show, clean, clear)", sub)
+		return fmt.Errorf("unknown remote subcommand %q", sub)
 	}
+}
+
+func runRemoteAddOrSet(cfgPath string, args []string, requireAlias bool) error {
+	fs := flag.NewFlagSet("remote set", flag.ContinueOnError)
+	fs.SetOutput(os.Stdout)
+	remoteBin := fs.String("bin", "", "Optional custom path to overstand on the remote host (auto-detects PATH, ~/.local/bin, /usr/local/bin)")
+	makeDefault := fs.Bool("default", false, "Make this remote host the default target for bare `overstand up` (useful on macOS / non-KVM laptops)")
+	fs.Usage = func() { printRemoteUsage(fs.Output()) }
+	boolFlags := map[string]bool{"--default": true, "-default": true, "-h": true, "--help": true}
+	if err := fs.Parse(reorderFlagsFirst(args, boolFlags)); err != nil {
+		return err
+	}
+
+	var alias, host string
+	switch fs.NArg() {
+	case 1:
+		if requireAlias {
+			return fmt.Errorf("usage: overstand remote add <alias> <user@host> [--bin <path>] [--default]")
+		}
+		alias = "default"
+		host = fs.Arg(0)
+	case 2:
+		alias = fs.Arg(0)
+		host = fs.Arg(1)
+	default:
+		if requireAlias {
+			return fmt.Errorf("usage: overstand remote add <alias> <user@host> [--bin <path>] [--default]")
+		}
+		return fmt.Errorf("usage: overstand remote set [<alias>] <user@host> [--bin <path>] [--default]")
+	}
+
+	cfg, err := remote.LoadConfig(cfgPath)
+	if err != nil {
+		return err
+	}
+	if err := cfg.AddOrUpdateHost(alias, host, *remoteBin, *makeDefault); err != nil {
+		return err
+	}
+	if strings.TrimSpace(cfg.ClientID) == "" {
+		if id, idErr := remote.EnsureClientID(cfgPath); idErr == nil && id != "" {
+			cfg.ClientID = id
+		}
+	}
+	if err := remote.SaveConfig(cfgPath, cfg); err != nil {
+		return err
+	}
+	if strings.TrimSpace(cfg.ClientID) == "" {
+		_, _ = remote.EnsureClientID(cfgPath)
+	}
+	if mgr, err := sandbox.NewDefaultManager(); err == nil {
+		_, _ = remote.EnsureLocalClientSSH(mgr, "")
+	}
+
+	hc := cfg.Hosts[alias]
+	modeNote := "top-level commands remain local by default; use `overstand up --remote` or `overstand remote ...`"
+	if cfg.DefaultHost == alias {
+		modeNote = "marked as default host for bare `overstand up` (use `--local` or `overstand remote use local` for local execution)"
+	}
+	fmt.Printf("Configured remote host [%s]: %s (bin: %s)\n", alias, hc.Host, remote.ResolveHostBin(hc.Bin))
+	fmt.Printf("  Mode : %s\n", modeNote)
+	fmt.Printf("  Check: overstand remote doctor -H %s\n", alias)
+	return nil
+}
+
+func runRemoteUse(cfgPath string, args []string) error {
+	if len(args) == 0 || wantsHelp(args) {
+		fmt.Println("Usage: overstand remote use <alias | local>")
+		return nil
+	}
+	choice := strings.TrimSpace(args[0])
+	cfg, err := remote.LoadConfig(cfgPath)
+	if err != nil {
+		return err
+	}
+	if remote.IsLocalKeyword(choice) {
+		cfg.DefaultHost = ""
+		if err := remote.SaveConfig(cfgPath, cfg); err != nil {
+			return err
+		}
+		fmt.Println("Default `overstand up` target set to: local (use `overstand up --remote [alias]` for remote sandboxes).")
+		return nil
+	}
+	if _, ok := cfg.Hosts[choice]; !ok {
+		return fmt.Errorf("remote host alias %q not found (configured: %s)", choice, strings.Join(cfg.Aliases(), ", "))
+	}
+	cfg.DefaultHost = choice
+	cfg.PrimaryAlias = choice
+	if err := remote.SaveConfig(cfgPath, cfg); err != nil {
+		return err
+	}
+	fmt.Printf("Default `overstand up` target set to remote [%s] (%s).\n", choice, cfg.Hosts[choice].Host)
+	fmt.Println("Note: `overstand template`, `overstand list`, `overstand doctor`, and `overstand uninstall` still operate locally; use `overstand remote <subcommand>` for remote management.")
+	return nil
+}
+
+func runRemoteShow(cfgPath string, args []string) error {
+	fs := flag.NewFlagSet("remote show", flag.ContinueOnError)
+	fs.SetOutput(os.Stdout)
+	asJSON := fs.Bool("json", false, "Output structured JSON")
+	fs.Usage = func() { printRemoteUsage(fs.Output()) }
+	if err := fs.Parse(reorderFlagsFirst(args, map[string]bool{"--json": true, "-json": true, "-h": true, "--help": true})); err != nil {
+		return err
+	}
+	cfg, err := remote.LoadConfig(cfgPath)
+	if err != nil {
+		return err
+	}
+	hosts := cfg.ListHosts()
+	clientID := strings.TrimSpace(cfg.ClientID)
+	if clientID == "" && len(hosts) > 0 {
+		clientID, _ = remote.EnsureClientID(cfgPath)
+	}
+
+	if *asJSON {
+		out := map[string]any{
+			"default_up_mode": func() string {
+				if cfg.DefaultHost != "" {
+					return "remote:" + cfg.DefaultHost
+				}
+				return "local"
+			}(),
+			"primary_alias": cfg.PrimaryAlias,
+			"default_host":  cfg.DefaultHost,
+			"client_id":     clientID,
+			"hosts":         hosts,
+		}
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(out)
+	}
+
+	if len(hosts) == 0 {
+		fmt.Println("No remote KVM hosts configured (default `overstand up` mode: local).")
+		if env := strings.TrimSpace(os.Getenv("OVERSTAND_HOST")); env != "" {
+			fmt.Printf("  OVERSTAND_HOST override: %s\n", env)
+		}
+		fmt.Println("  Add one with: overstand remote add <alias> <user@host>")
+		return nil
+	}
+
+	defMode := "local (use `overstand up --remote [alias]` for remote sandboxes)"
+	if cfg.DefaultHost != "" {
+		defMode = fmt.Sprintf("remote [%s] (%s)", cfg.DefaultHost, cfg.Hosts[cfg.DefaultHost].Host)
+	}
+	fmt.Printf("Default `up` target: %s\n", defMode)
+	if clientID != "" {
+		fmt.Printf("Client ID          : %s\n", clientID)
+	}
+	if env := strings.TrimSpace(os.Getenv("OVERSTAND_HOST")); env != "" {
+		fmt.Printf("OVERSTAND_HOST env : %s\n", env)
+	}
+	fmt.Println()
+	tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(tw, "ALIAS\tSSH HOST\tREMOTE BIN\tROLE")
+	for _, h := range hosts {
+		var roles []string
+		if h.IsDefault {
+			roles = append(roles, "default-up")
+		}
+		if h.IsPrimary {
+			roles = append(roles, "primary")
+		}
+		roleStr := "-"
+		if len(roles) > 0 {
+			roleStr = strings.Join(roles, ",")
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", h.Alias, h.Host, h.RemoteBin, roleStr)
+	}
+	return tw.Flush()
+}
+
+func runRemoteRemoveHost(ctx context.Context, cfgPath string, args []string) error {
+	fs := flag.NewFlagSet("remote rm", flag.ContinueOnError)
+	fs.SetOutput(os.Stdout)
+	purgeRemote := fs.Bool("purge", false, "First remove this client's sandboxes and synced workspace slots on that remote host")
+	cleanAlias := fs.Bool("clean", false, "Alias for --purge")
+	dryRun := fs.Bool("dry-run", false, "Preview actions without modifying remote or local state")
+	all := fs.Bool("all", false, "Remove all configured remote host aliases")
+	fs.Usage = func() { printRemoteUsage(fs.Output()) }
+	boolFlags := map[string]bool{
+		"--purge": true, "-purge": true,
+		"--clean": true, "-clean": true,
+		"--dry-run": true, "-dry-run": true,
+		"--all": true, "-all": true,
+		"-h": true, "--help": true,
+	}
+	if err := fs.Parse(reorderFlagsFirst(args, boolFlags)); err != nil {
+		return err
+	}
+	doPurge := *purgeRemote || *cleanAlias
+
+	cfg, err := remote.LoadConfig(cfgPath)
+	if err != nil {
+		return err
+	}
+	if len(cfg.Hosts) == 0 {
+		fmt.Println("No remote host configured.")
+		return nil
+	}
+
+	var aliases []string
+	if *all {
+		aliases = cfg.Aliases()
+	} else if fs.NArg() > 0 {
+		aliases = fs.Args()
+	} else {
+		// Default to primary or sole configured host.
+		if cfg.PrimaryAlias != "" {
+			aliases = []string{cfg.PrimaryAlias}
+		} else if len(cfg.Hosts) == 1 {
+			aliases = cfg.Aliases()
+		} else {
+			return fmt.Errorf("multiple remote hosts configured (%s); specify `<alias>` or `--all`", strings.Join(cfg.Aliases(), ", "))
+		}
+	}
+
+	clientID := strings.TrimSpace(cfg.ClientID)
+	if clientID == "" {
+		clientID, _ = remote.EnsureClientID(cfgPath)
+	}
+	mgr, _ := sandbox.NewDefaultManager()
+
+	for _, a := range aliases {
+		hc, ok := cfg.Hosts[a]
+		if !ok {
+			return fmt.Errorf("remote host alias %q not found", a)
+		}
+		if doPurge {
+			tgt := remote.Target{
+				Alias:     a,
+				Host:      hc.Host,
+				RemoteBin: remote.ResolveHostBin(hc.Bin),
+				ClientID:  clientID,
+			}
+			rep, err := remote.CleanClientState(ctx, tgt, *dryRun)
+			if err != nil {
+				return err
+			}
+			printRemoteCleanSummary(os.Stdout, tgt.Host, rep)
+		}
+		if *dryRun {
+			fmt.Printf("[dry-run] Would remove remote host [%s] (%s) from local configuration.\n", a, hc.Host)
+			continue
+		}
+		_, _, err := cfg.RemoveHost(a)
+		if err != nil {
+			return err
+		}
+		if mgr != nil {
+			_ = remote.RemoveRoutes(mgr.StateRoot, func(r remote.SessionRoute) bool {
+				return r.HostAlias == a || r.Host == hc.Host
+			})
+		}
+		fmt.Printf("Removed remote host [%s] (%s) from local configuration.\n", a, hc.Host)
+	}
+	if !*dryRun {
+		if err := remote.SaveConfig(cfgPath, cfg); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func runRemoteList(ctx context.Context, cfgPath string, args []string) error {
+	hostSel, rest, err := extractRemoteHostFlag(args)
+	if err != nil {
+		return err
+	}
+	fs := flag.NewFlagSet("remote list", flag.ContinueOnError)
+	fs.SetOutput(os.Stdout)
+	allClients := fs.Bool("all", false, "List sandboxes from all clients on the remote server (default: only this client)")
+	asJSON := fs.Bool("json", false, "Output structured JSON")
+	fs.Usage = func() { printRemoteUsage(fs.Output()) }
+	boolFlags := map[string]bool{"--all": true, "-all": true, "--json": true, "-json": true, "-h": true, "--help": true}
+	if err := fs.Parse(reorderFlagsFirst(rest, boolFlags)); err != nil {
+		return err
+	}
+
+	target, err := remote.ResolveExplicitTarget(cfgPath, hostSel)
+	if err != nil {
+		return err
+	}
+	fwdArgs := []string{"list"}
+	if !*allClients && target.ClientID != "" {
+		fwdArgs = append(fwdArgs, "--client-id", target.ClientID)
+	}
+	if *asJSON {
+		fwdArgs = append(fwdArgs, "--json")
+	} else {
+		label := target.Host
+		if target.Alias != "" {
+			label = fmt.Sprintf("%s (%s)", target.Alias, target.Host)
+		}
+		scope := fmt.Sprintf("client %s", target.ClientID)
+		if *allClients {
+			scope = "all clients"
+		}
+		fmt.Printf("Remote host: %s [%s]\n", label, scope)
+	}
+	return propagateExitErr(remote.RunCommand(ctx, remote.ExecOptions{
+		Target: *target,
+		Env:    remote.ForwardEnv(target.ClientID),
+		Args:   fwdArgs,
+		Stdout: os.Stdout,
+		Stderr: os.Stderr,
+	}))
+}
+
+func runRemoteDown(ctx context.Context, cfgPath string, args []string) error {
+	hostSel, rest, err := extractRemoteHostFlag(args)
+	if err != nil {
+		return err
+	}
+	if wantsHelp(rest) {
+		printRemoteUsage(os.Stdout)
+		return nil
+	}
+	target, err := remote.ResolveExplicitTarget(cfgPath, hostSel)
+	if err != nil {
+		return err
+	}
+
+	hasAll := false
+	var explicitName string
+	for i := 0; i < len(rest); i++ {
+		a := rest[i]
+		if a == "--all" || a == "-all" {
+			hasAll = true
+		} else if (a == "--name" || a == "-name") && i+1 < len(rest) {
+			i++
+			explicitName = rest[i]
+		} else if strings.HasPrefix(a, "--name=") {
+			explicitName = strings.TrimPrefix(a, "--name=")
+		} else if !strings.HasPrefix(a, "-") && explicitName == "" {
+			explicitName = a
+		}
+	}
+
+	fwdArgs := append([]string{"down"}, rest...)
+	if hasAll && target.ClientID != "" {
+		fwdArgs = append(fwdArgs, "--client-id", target.ClientID)
+	}
+	err = remote.RunCommand(ctx, remote.ExecOptions{
+		Target: *target,
+		Env:    remote.ForwardEnv(target.ClientID),
+		Args:   fwdArgs,
+		Stdout: os.Stdout,
+		Stderr: os.Stderr,
+	})
+	if err != nil {
+		return propagateExitErr(err)
+	}
+
+	if mgr, mgrErr := sandbox.NewDefaultManager(); mgrErr == nil {
+		if hasAll {
+			_ = remote.RemoveRoutes(mgr.StateRoot, func(r remote.SessionRoute) bool {
+				return r.Host == target.Host
+			})
+		} else if explicitName != "" {
+			clean := strings.TrimSuffix(explicitName, "."+sandbox.CanonicalSSHHost)
+			_ = remote.RemoveRoutes(mgr.StateRoot, func(r remote.SessionRoute) bool {
+				return r.Host == target.Host && (r.RemoteInstance == clean || r.RemoteInstance == sandbox.InstanceNameFromTarget(clean))
+			})
+		}
+	}
+	return nil
+}
+
+func runRemoteTemplate(ctx context.Context, cfgPath string, args []string) error {
+	hostSel, rest, err := extractRemoteHostFlag(args)
+	if err != nil {
+		return err
+	}
+	if len(rest) == 0 || rest[0] == "-h" || rest[0] == "--help" || rest[0] == "help" {
+		fmt.Fprintf(os.Stdout, `Usage:
+  overstand remote template list [-H <alias>] [--json]
+  overstand remote template build [-H <alias>] -f <local-Overstandfile> --as <name> [--force]
+  overstand remote template save [-H <alias>] [instance] --as <name> [--stop] [--force]
+  overstand remote template rm [-H <alias>] <name>
+
+Manage image templates on a remote Linux KVM host (whereas top-level 'overstand template ...'
+manages templates on your local machine).
+`)
+		return nil
+	}
+	target, err := remote.ResolveExplicitTarget(cfgPath, hostSel)
+	if err != nil {
+		return err
+	}
+	env := remote.ForwardEnv(target.ClientID)
+	if rest[0] == "build" {
+		if wantsHelp(rest[1:]) {
+			return runTemplate(ctx, rest)
+		}
+		recipePath, passThrough := parseRemoteTemplateBuildArgs(rest[1:])
+		return propagateExitErr(remote.RunRemoteTemplateBuild(ctx, *target, env, recipePath, passThrough, os.Stdout, os.Stderr))
+	}
+	fwdArgs := append([]string{"template"}, rest...)
+	return propagateExitErr(remote.RunCommand(ctx, remote.ExecOptions{
+		Target: *target,
+		Env:    env,
+		Args:   fwdArgs,
+		Stdout: os.Stdout,
+		Stderr: os.Stderr,
+	}))
+}
+
+func runRemoteWorkspace(ctx context.Context, cfgPath string, args []string) error {
+	hostSel, rest, err := extractRemoteHostFlag(args)
+	if err != nil {
+		return err
+	}
+	if len(rest) == 0 || rest[0] == "-h" || rest[0] == "--help" || rest[0] == "help" {
+		fmt.Fprintf(os.Stdout, `Usage:
+  overstand remote workspace list [-H <alias>] [--all] [--json]
+  overstand remote workspace rm [-H <alias>] <slot...> [--force]
+  overstand remote workspace rm [-H <alias>] --all [--force]
+  overstand remote workspace prune [-H <alias>] [--dry-run]
+
+Inspect and delete confined workspace snapshot environments synced to a remote Linux KVM host.
+By default, 'list' and 'rm' operate on slots created by this client (client_id).
+`)
+		return nil
+	}
+	target, err := remote.ResolveExplicitTarget(cfgPath, hostSel)
+	if err != nil {
+		return err
+	}
+	sub := rest[0]
+	subRest := rest[1:]
+	fwdArgs := []string{"workspace", sub}
+
+	// Scope `list` and `rm` to this client_id by default unless caller explicitly passed `--all` on `list` or `--client-id`.
+	hasClientID := false
+	hasAll := false
+	for _, a := range subRest {
+		if a == "--client-id" || strings.HasPrefix(a, "--client-id=") {
+			hasClientID = true
+		}
+		if a == "--all" || a == "-all" {
+			hasAll = true
+		}
+	}
+	fwdArgs = append(fwdArgs, subRest...)
+	if !hasClientID && target.ClientID != "" {
+		switch sub {
+		case "list", "ls":
+			if !hasAll {
+				fwdArgs = append(fwdArgs, "--client-id", target.ClientID)
+			}
+		case "rm", "remove", "delete":
+			fwdArgs = append(fwdArgs, "--client-id", target.ClientID)
+		}
+	}
+
+	return propagateExitErr(remote.RunCommand(ctx, remote.ExecOptions{
+		Target: *target,
+		Env:    remote.ForwardEnv(target.ClientID),
+		Args:   fwdArgs,
+		Stdout: os.Stdout,
+		Stderr: os.Stderr,
+	}))
+}
+
+func runRemotePurge(ctx context.Context, cfgPath string, args []string) error {
+	hostSel, rest, err := extractRemoteHostFlag(args)
+	if err != nil {
+		return err
+	}
+	fs := flag.NewFlagSet("remote purge", flag.ContinueOnError)
+	fs.SetOutput(os.Stdout)
+	dryRun := fs.Bool("dry-run", false, "Preview client-owned remote sandboxes and workspace slots without deleting")
+	asJSON := fs.Bool("json", false, "Output structured JSON")
+	fs.Usage = func() { printRemoteUsage(fs.Output()) }
+	boolFlags := map[string]bool{"--dry-run": true, "-dry-run": true, "--json": true, "-json": true, "-h": true, "--help": true}
+	if err := fs.Parse(reorderFlagsFirst(rest, boolFlags)); err != nil {
+		return err
+	}
+	target, err := remote.ResolveExplicitTarget(cfgPath, hostSel)
+	if err != nil {
+		return err
+	}
+	report, err := remote.CleanClientState(ctx, *target, *dryRun)
+	if err != nil {
+		return err
+	}
+	if !*dryRun {
+		if mgr, mgrErr := sandbox.NewDefaultManager(); mgrErr == nil {
+			_ = remote.RemoveRoutes(mgr.StateRoot, func(r remote.SessionRoute) bool {
+				return r.Host == target.Host
+			})
+		}
+	}
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(report)
+	}
+	printRemoteCleanSummary(os.Stdout, target.Host, report)
+	return nil
+}
+
+// extractRemoteHostFlag strips `-H <host>` / `--host <host>` anywhere in args so subcommands
+// accept `-H` either before or after subcommand arguments.
+func extractRemoteHostFlag(args []string) (host string, rest []string, err error) {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			rest = append(rest, args[i:]...)
+			break
+		}
+		switch {
+		case a == "-H" || a == "--host" || a == "-host":
+			if i+1 >= len(args) {
+				return "", nil, fmt.Errorf("flag %s requires a host alias or user@host value", a)
+			}
+			i++
+			host = strings.TrimSpace(args[i])
+		case strings.HasPrefix(a, "-H="):
+			host = strings.TrimSpace(strings.TrimPrefix(a, "-H="))
+		case strings.HasPrefix(a, "--host="):
+			host = strings.TrimSpace(strings.TrimPrefix(a, "--host="))
+		case strings.HasPrefix(a, "-host="):
+			host = strings.TrimSpace(strings.TrimPrefix(a, "-host="))
+		default:
+			rest = append(rest, a)
+		}
+	}
+	return host, rest, nil
 }
 
 func printRemoteCleanSummary(w io.Writer, host string, report *sandbox.ClientCleanReport) {
@@ -199,26 +654,37 @@ func printRemoteCleanSummary(w io.Writer, host string, report *sandbox.ClientCle
 
 func printRemoteUsage(w io.Writer) {
 	fmt.Fprintf(w, `Usage:
-  overstand remote set <user@host> [--bin <remote-overstand-bin>]
-  overstand remote show
-  overstand remote clean [--dry-run] [--json]
-  overstand remote clear [--clean] [--dry-run]
+  # 1. Manage remote Linux KVM host connections (supports multiple named hosts)
+  overstand remote add <alias> <user@host> [--bin <path>] [--default]
+  overstand remote set [<alias>] <user@host> [--bin <path>] [--default]
+  overstand remote use <alias | local>
+  overstand remote show [--json]
+  overstand remote rm [<alias>] [--purge] [--dry-run]
+  overstand remote doctor [-H <alias>] [--json] [--template <name>]
 
-Configure a daemonless remote Linux KVM host accessed over standard OpenSSH.
-Remote commands automatically search PATH, ~/.local/bin, and /usr/local/bin on
-the remote host (and expand ~/ when --bin is specified), so --bin is only needed
-for non-standard install locations.
+  # 2. Manage remote sandboxes (pass -H <alias> when multiple hosts are configured)
+  overstand up --remote [<alias>] [flags]
+  overstand remote list [-H <alias>] [--all] [--json]
+  overstand remote stop [-H <alias>] [<name> | --all]
+  overstand remote archive [-H <alias>] [<name> | --all] [--stop]
+  overstand remote logs [-H <alias>] [<name>]
+  overstand remote down [-H <alias>] [<name> | --all]
 
-Client-scoped cleanup ('overstand remote clean' or 'overstand remote clear --clean')
-removes ONLY the sandboxes and synced workspace snapshots created by this client
-(client_id) on the remote server—never uninstalling remote binaries, base images,
-templates, or other clients' sandboxes.
+  # 3. Manage remote templates & synced workspace snapshot environments
+  overstand remote template <list|build|save|rm> [-H <alias>] ...
+  overstand remote workspace <list|rm|prune> [-H <alias>] ...
 
-Examples:
-  overstand remote set dev@kvm-server
-  overstand remote show
-  overstand remote clean --dry-run
-  overstand remote clear --clean
+  # 4. One-shot purge of this client's remote sandboxes & workspace snapshots
+  overstand remote purge [-H <alias>] [--dry-run] [--json]
+
+Local vs. Remote Separation:
+  - Top-level 'overstand template', 'overstand list', 'overstand doctor', and 'overstand uninstall'
+    ALWAYS operate on your local machine.
+  - 'overstand up' runs locally by default unless '--remote [alias]' ('-R') is passed (or a host
+    was explicitly marked '--default' for non-KVM clients like macOS).
+  - Once a terminal/agent session starts a remote sandbox with 'overstand up --remote', subsequent
+    'ssh overstand', 'overstand stop', 'overstand archive', 'overstand logs', and 'overstand down'
+    in THAT session automatically route to its remote sandbox while other sessions stay local.
 `)
 }
 
@@ -234,13 +700,146 @@ func wantsHelp(args []string) bool {
 	return false
 }
 
-// maybeForwardRemote checks if a remote SSH host is active for cmd and executes it remotely.
-// Returns (handled, err).
+type scopeFlags struct {
+	explicitLocal  bool
+	explicitRemote bool
+	remoteSelector string
+	cleanedArgs    []string
+}
+
+func extractScopeFlags(cfg *remote.Config, cmd string, args []string) (scopeFlags, error) {
+	var sf scopeFlags
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			sf.cleanedArgs = append(sf.cleanedArgs, args[i:]...)
+			break
+		}
+		switch {
+		case a == "--local" || a == "-local":
+			sf.explicitLocal = true
+		case a == "--remote" || a == "-remote" || a == "-R":
+			sf.explicitRemote = true
+			if i+1 < len(args) && looksLikeRemoteSelector(cfg, cmd, args[i+1]) {
+				i++
+				sf.remoteSelector = strings.TrimSpace(args[i])
+			}
+		case strings.HasPrefix(a, "--remote="):
+			sf.explicitRemote = true
+			sf.remoteSelector = strings.TrimSpace(strings.TrimPrefix(a, "--remote="))
+		case strings.HasPrefix(a, "-remote="):
+			sf.explicitRemote = true
+			sf.remoteSelector = strings.TrimSpace(strings.TrimPrefix(a, "-remote="))
+		case strings.HasPrefix(a, "-R="):
+			sf.explicitRemote = true
+			sf.remoteSelector = strings.TrimSpace(strings.TrimPrefix(a, "-R="))
+		default:
+			sf.cleanedArgs = append(sf.cleanedArgs, a)
+		}
+	}
+	if sf.explicitLocal && sf.explicitRemote {
+		return sf, fmt.Errorf("cannot specify both --local and --remote")
+	}
+	return sf, nil
+}
+
+// looksLikeRemoteSelector determines whether the token immediately following `--remote` / `-R`
+// is an optional host alias / `user@host` rather than a local directory (`up`) or prompt (`agent run`).
+func looksLikeRemoteSelector(cfg *remote.Config, cmd, tok string) bool {
+	t := strings.TrimSpace(tok)
+	if t == "" || strings.HasPrefix(t, "-") {
+		return false
+	}
+	if strings.ContainsAny(t, " \t\n") {
+		return false
+	}
+	if cfg != nil && cfg.Hosts != nil {
+		if _, ok := cfg.Hosts[t]; ok {
+			return true
+		}
+	}
+	if strings.Contains(t, "@") || strings.HasPrefix(strings.ToLower(t), "ssh://") {
+		return true
+	}
+	if strings.HasPrefix(t, ".") || strings.HasPrefix(t, "/") || strings.HasPrefix(t, "~") {
+		return false
+	}
+	if cmd == "up" {
+		if info, err := os.Stat(t); err == nil && info.IsDir() {
+			return false
+		}
+		return true
+	}
+	return false
+}
+
+// maybeForwardRemote checks if a sandbox session command (`up`, `dial`, `stop`, `archive`,
+// `down`, `logs`, `env`) targets a remote host—either via explicit `--remote [alias]`, an
+// active per-session remote route, `OVERSTAND_HOST`, or an explicit `--default` remote host.
+// Top-level `template`, `workspace`, `list`, `doctor`, and `uninstall` are NEVER forwarded here;
+// they remain strictly local while their remote counterparts live under `overstand remote ...`.
 func maybeForwardRemote(ctx context.Context, cmd string, args []string) (bool, error) {
+	switch cmd {
+	case "up", "dial", "stop", "archive", "down", "logs", "env":
+	default:
+		return false, nil
+	}
 	if wantsHelp(args) {
 		return false, nil
 	}
-	target, err := remote.ActiveTarget()
+
+	cfgPath, err := remote.DefaultConfigPath()
+	if err != nil {
+		return false, nil
+	}
+	cfg, err := remote.LoadConfig(cfgPath)
+	if err != nil {
+		return true, err
+	}
+
+	sf, err := extractScopeFlags(cfg, cmd, args)
+	if err != nil {
+		return true, err
+	}
+	if sf.explicitLocal {
+		// Strip `--local` before handing off to the local command parser.
+		os.Args = append([]string{os.Args[0], cmd}, sf.cleanedArgs...)
+		return false, nil
+	}
+
+	// Top-level `overstand down --all` (without `--remote`) is strictly local so a user never
+	// wipes remote sandboxes by accident; `overstand remote down --all` handles remote bulk down.
+	if cmd == "down" && !sf.explicitRemote && hasAllFlag(sf.cleanedArgs) && strings.TrimSpace(os.Getenv("OVERSTAND_HOST")) == "" && cfg.DefaultHost == "" {
+		return false, nil
+	}
+
+	mgr, err := sandbox.NewDefaultManager()
+	if err != nil {
+		return true, err
+	}
+
+	var explicitInst string
+	var targetCwd string
+	if cmd == "up" {
+		parsed := parseRemoteUpArgs(sf.cleanedArgs)
+		targetCwd = parsed.localWorkDir
+		if targetCwd == "" {
+			targetCwd = "."
+		}
+	} else {
+		explicitInst = extractExplicitInstanceArg(cmd, sf.cleanedArgs)
+	}
+
+	target, err := remote.ResolveExecutionTarget(ctx, mgr, cfgPath, remote.RouteResolveOptions{
+		ExplicitLocal:         sf.explicitLocal,
+		ExplicitRemote:        sf.explicitRemote,
+		RemoteSelector:        sf.remoteSelector,
+		ExplicitInstance:      explicitInst,
+		EnvInstance:           os.Getenv("OVERSTAND_INSTANCE"),
+		Cwd:                   targetCwd,
+		ForUp:                 cmd == "up",
+		DisableSingleFallback: cmd == "down" || cmd == "stop" || cmd == "archive",
+	})
 	if err != nil {
 		return true, err
 	}
@@ -251,22 +850,17 @@ func maybeForwardRemote(ctx context.Context, cmd string, args []string) (bool, e
 	switch cmd {
 	case "dial":
 		env := remote.ForwardEnv(target.ClientID)
-		return true, propagateExitErr(remote.DialBridge(ctx, *target, env, args, os.Stdin, os.Stdout, os.Stderr))
-
-	case "doctor", "check":
-		return true, runRemoteDoctor(ctx, *target, args)
+		return true, propagateExitErr(remote.DialBridge(ctx, *target, env, sf.cleanedArgs, os.Stdin, os.Stdout, os.Stderr))
 
 	case "up":
-		return true, runRemoteUp(ctx, *target, args)
+		return true, runRemoteUp(ctx, mgr, *target, sf.cleanedArgs)
 
-	case "template", "tpl":
-		if len(args) > 0 && args[0] == "build" {
-			env := remote.ForwardEnv(target.ClientID)
-			recipePath, passThrough := parseRemoteTemplateBuildArgs(args[1:])
-			return true, propagateExitErr(remote.RunRemoteTemplateBuild(ctx, *target, env, recipePath, passThrough, os.Stdout, os.Stderr))
-		}
+	case "down":
+		return true, runSessionRemoteDown(ctx, mgr, *target, explicitInst, sf.cleanedArgs)
+
+	case "stop", "archive", "logs", "env":
 		env := remote.ForwardEnv(target.ClientID)
-		fwdArgs := append([]string{cmd}, args...)
+		fwdArgs := append([]string{cmd}, sf.cleanedArgs...)
 		return true, propagateExitErr(remote.RunCommand(ctx, remote.ExecOptions{
 			Target: *target,
 			Env:    env,
@@ -274,25 +868,61 @@ func maybeForwardRemote(ctx context.Context, cmd string, args []string) (bool, e
 			Stdout: os.Stdout,
 			Stderr: os.Stderr,
 		}))
-
-	case "stop", "archive", "gc", "down", "list", "ls", "logs", "env", "workspace":
-		env := remote.ForwardEnv(target.ClientID)
-		fwdArgs := append([]string{cmd}, args...)
-		return true, propagateExitErr(remote.RunCommand(ctx, remote.ExecOptions{
-			Target: *target,
-			Env:    env,
-			Args:   fwdArgs,
-			Stdout: os.Stdout,
-			Stderr: os.Stderr,
-		}))
-
-	default:
-		return false, nil
 	}
+	return false, nil
+}
+
+func hasAllFlag(args []string) bool {
+	for _, a := range args {
+		if a == "--" {
+			return false
+		}
+		if a == "--all" || a == "-all" {
+			return true
+		}
+	}
+	return false
+}
+
+func extractExplicitInstanceArg(cmd string, args []string) string {
+	boolFlags := map[string]bool{
+		"--all": true, "-all": true,
+		"--stop": true, "-stop": true,
+		"--clean-ssh": true, "-clean-ssh": true,
+		"--no-wake": true, "-no-wake": true,
+		"--unset": true, "-unset": true,
+		"-h": true, "--help": true,
+	}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			if i+1 < len(args) {
+				return args[i+1]
+			}
+			return ""
+		}
+		switch {
+		case (a == "--name" || a == "-name") && i+1 < len(args):
+			return args[i+1]
+		case strings.HasPrefix(a, "--name="):
+			return strings.TrimPrefix(a, "--name=")
+		case strings.HasPrefix(a, "-name="):
+			return strings.TrimPrefix(a, "-name=")
+		case strings.HasPrefix(a, "-"):
+			if !strings.Contains(a, "=") && !boolFlags[a] && i+1 < len(args) {
+				i++
+			}
+		default:
+			if cmd == "dial" || cmd == "stop" || cmd == "archive" || cmd == "down" || cmd == "logs" || cmd == "env" {
+				return a
+			}
+		}
+	}
+	return ""
 }
 
 func runRemoteDoctor(ctx context.Context, target remote.Target, args []string) error {
-	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	fs := flag.NewFlagSet("remote doctor", flag.ContinueOnError)
 	fs.SetOutput(os.Stdout)
 	asJSON := fs.Bool("json", false, "Output structured JSON report")
 	template := fs.String("template", "", "Validate a specific template name")
@@ -369,11 +999,7 @@ func parseRemoteUpArgs(args []string) parsedRemoteUpArgs {
 	return out
 }
 
-func runRemoteUp(ctx context.Context, target remote.Target, args []string) error {
-	mgr, err := sandbox.NewDefaultManager()
-	if err != nil {
-		return err
-	}
+func runRemoteUp(ctx context.Context, mgr *sandbox.Manager, target remote.Target, args []string) error {
 	localPubKey, err := remote.EnsureLocalClientSSH(mgr, "")
 	if err != nil {
 		return fmt.Errorf("prepare local client SSH config/key: %w", err)
@@ -382,12 +1008,16 @@ func runRemoteUp(ctx context.Context, target remote.Target, args []string) error
 	parsed := parseRemoteUpArgs(args)
 	fwdArgs := append([]string{"up"}, parsed.passThrough...)
 
+	canonLocalDir := ""
 	if sandbox.IsWorkDirNone(parsed.localWorkDir) {
 		fwdArgs = append(fwdArgs, "--work-dir", sandbox.WorkDirNone)
 	} else {
 		localDir := parsed.localWorkDir
 		if localDir == "" {
 			localDir = "."
+		}
+		if c, err := sandbox.CanonicalDir(localDir); err == nil {
+			canonLocalDir = c
 		}
 		slot, revID, err := remote.SyncWorkspace(ctx, target, localDir, remote.SyncOptions{
 			NoSync:  parsed.noSync,
@@ -406,14 +1036,82 @@ func runRemoteUp(ctx context.Context, target remote.Target, args []string) error
 		fwdArgs = append(fwdArgs, "--authorized-key", localPubKey)
 	}
 
+	caller := sandbox.CurrentSessionContext()
 	env := remote.ForwardEnv(target.ClientID)
-	return propagateExitErr(remote.RunCommand(ctx, remote.ExecOptions{
+
+	var capture bytes.Buffer
+	err = remote.RunCommand(ctx, remote.ExecOptions{
 		Target: target,
 		Env:    env,
 		Args:   fwdArgs,
-		Stdout: os.Stdout,
+		Stdout: io.MultiWriter(os.Stdout, &capture),
 		Stderr: os.Stderr,
-	}))
+	})
+	if err != nil {
+		return propagateExitErr(err)
+	}
+
+	remoteInst := remote.ParseUpSandboxName(capture.String())
+	_ = remote.UpsertSessionRoute(mgr.StateRoot, remote.SessionRoute{
+		HostAlias:      target.Alias,
+		Host:           target.Host,
+		RemoteBin:      target.RemoteBin,
+		ClientID:       target.ClientID,
+		RemoteInstance: remoteInst,
+		LocalWorkDir:   canonLocalDir,
+		RawSessionKey:  caller.SessionKey,
+		NormSessionKey: remote.NormalizeClientSession(caller, target.ClientID),
+		OwnerAncestors: caller.Ancestors,
+	})
+	return nil
+}
+
+func runSessionRemoteDown(ctx context.Context, mgr *sandbox.Manager, target remote.Target, explicitInst string, cleanedArgs []string) error {
+	fwdArgs := append([]string{"down"}, cleanedArgs...)
+	if hasAllFlag(cleanedArgs) && target.ClientID != "" {
+		fwdArgs = append(fwdArgs, "--client-id", target.ClientID)
+	}
+	var capture bytes.Buffer
+	err := remote.RunCommand(ctx, remote.ExecOptions{
+		Target: target,
+		Env:    remote.ForwardEnv(target.ClientID),
+		Args:   fwdArgs,
+		Stdout: io.MultiWriter(os.Stdout, &capture),
+		Stderr: os.Stderr,
+	})
+	if err != nil {
+		return propagateExitErr(err)
+	}
+
+	destroyedInst := remote.ParseUpSandboxName(capture.String())
+	if destroyedInst == "" && explicitInst != "" {
+		destroyedInst = strings.TrimSuffix(explicitInst, "."+sandbox.CanonicalSSHHost)
+	}
+	caller := sandbox.CurrentSessionContext()
+	normSess := remote.NormalizeClientSession(caller, target.ClientID)
+	cwd, _ := os.Getwd()
+	if cwd != "" {
+		if c, err := sandbox.CanonicalDir(cwd); err == nil {
+			cwd = c
+		}
+	}
+
+	_ = remote.RemoveRoutes(mgr.StateRoot, func(r remote.SessionRoute) bool {
+		if r.Host != target.Host {
+			return false
+		}
+		if hasAllFlag(cleanedArgs) {
+			return true
+		}
+		if destroyedInst != "" && r.RemoteInstance == destroyedInst {
+			return true
+		}
+		if normSess != "" && r.NormSessionKey == normSess && (r.LocalWorkDir == cwd || r.LocalWorkDir == "") {
+			return true
+		}
+		return false
+	})
+	return nil
 }
 
 func propagateExitErr(err error) error {
