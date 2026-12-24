@@ -1,0 +1,298 @@
+package remote
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"github.com/bettermultiply/overstand/internal/sandbox"
+	"github.com/bettermultiply/overstand/internal/sshconfig"
+)
+
+// ExecOptions configures a forwarded command execution over SSH.
+type ExecOptions struct {
+	Target Target
+	Env    map[string]string
+	Args   []string
+	Stdin  io.Reader
+	Stdout io.Writer
+	Stderr io.Writer
+	Batch  bool // pass -o BatchMode=yes for non-interactive probes
+}
+
+// SSHBinary returns the local SSH client executable (overrideable via OVERSTAND_SSH_BIN for tests).
+func SSHBinary() string {
+	if v := strings.TrimSpace(os.Getenv("OVERSTAND_SSH_BIN")); v != "" {
+		return v
+	}
+	return "ssh"
+}
+
+// ShellQuote safely wraps a string in POSIX single quotes.
+func ShellQuote(s string) string {
+	if s == "" {
+		return "''"
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// BuildRemoteCommand formats an env-prefixed remote overstand invocation suitable for `ssh -T`.
+func BuildRemoteCommand(remoteBin string, env map[string]string, args []string) string {
+	if strings.TrimSpace(remoteBin) == "" {
+		remoteBin = "overstand"
+	}
+	var parts []string
+	if len(env) > 0 {
+		keys := make([]string, 0, len(env))
+		for k, v := range env {
+			if strings.TrimSpace(k) == "" || strings.TrimSpace(v) == "" {
+				continue
+			}
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		if len(keys) > 0 {
+			parts = append(parts, "env")
+			for _, k := range keys {
+				parts = append(parts, ShellQuote(k+"="+env[k]))
+			}
+		}
+	}
+	parts = append(parts, ShellQuote(remoteBin))
+	for _, a := range args {
+		parts = append(parts, ShellQuote(a))
+	}
+	return strings.Join(parts, " ")
+}
+
+// NormalizeClientSession produces a cross-host-stable session identifier for OVERSTAND_SESSION.
+//   - If the caller already has a native SessionKey (e.g. PI_SESSION_ID=..., OVERSTAND_SESSION=...),
+//     use it directly (stripping a redundant OVERSTAND_SESSION= prefix so the remote side does not double-wrap).
+//   - Otherwise derive a deterministic ancestor key from the closest non-transient local process anchor.
+func NormalizeClientSession(sc sandbox.SessionContext, clientID string) string {
+	if k := strings.TrimSpace(sc.SessionKey); k != "" {
+		if strings.HasPrefix(k, "OVERSTAND_SESSION=") {
+			return strings.TrimPrefix(k, "OVERSTAND_SESSION=")
+		}
+		return k
+	}
+	if anchor, ok := pickClientPrimaryAnchor(sc.Ancestors); ok {
+		cid := strings.TrimSpace(clientID)
+		if cid == "" {
+			cid = "client"
+		}
+		return fmt.Sprintf("client:%s:%d:%d", cid, anchor.PID, anchor.StartTime)
+	}
+	return ""
+}
+
+func pickClientPrimaryAnchor(ancestors []sandbox.ProcessAnchor) (sandbox.ProcessAnchor, bool) {
+	for _, a := range ancestors {
+		if a.PID <= 1 {
+			continue
+		}
+		if !isTransientComm(a.Comm) {
+			return a, true
+		}
+	}
+	for _, a := range ancestors {
+		if a.PID > 1 {
+			return a, true
+		}
+	}
+	return sandbox.ProcessAnchor{}, false
+}
+
+func isTransientComm(comm string) bool {
+	switch strings.ToLower(strings.TrimSpace(comm)) {
+	case "sh", "bash", "dash", "zsh", "ash", "fish", "ksh", "ssh":
+		return true
+	default:
+		return false
+	}
+}
+
+// ForwardEnv builds the standard environment variables propagated to remote overstand commands.
+func ForwardEnv(clientID string) map[string]string {
+	env := make(map[string]string)
+	if sess := NormalizeClientSession(sandbox.CurrentSessionContext(), clientID); sess != "" {
+		env["OVERSTAND_SESSION"] = sess
+	}
+	if inst := strings.TrimSpace(os.Getenv("OVERSTAND_INSTANCE")); inst != "" {
+		env["OVERSTAND_INSTANCE"] = inst
+	}
+	if img := strings.TrimSpace(os.Getenv("OVERSTAND_IMAGE")); img != "" {
+		env["OVERSTAND_IMAGE"] = img
+	}
+	if tpl := strings.TrimSpace(os.Getenv("OVERSTAND_TEMPLATE")); tpl != "" {
+		env["OVERSTAND_TEMPLATE"] = tpl
+	}
+	if idleStop := strings.TrimSpace(os.Getenv("OVERSTAND_IDLE_STOP")); idleStop != "" {
+		env["OVERSTAND_IDLE_STOP"] = idleStop
+	}
+	if idleArch := strings.TrimSpace(os.Getenv("OVERSTAND_IDLE_ARCHIVE")); idleArch != "" {
+		env["OVERSTAND_IDLE_ARCHIVE"] = idleArch
+	}
+	return env
+}
+
+// EnsureLocalClientSSH guarantees the local Ed25519 keypair and `~/.ssh/config`
+// `Host overstand *.overstand` stanza exist, returning the local public key line.
+func EnsureLocalClientSSH(mgr *sandbox.Manager, overstandBin string) (string, error) {
+	if err := mgr.EnsureSSHConfig(overstandBin); err != nil {
+		return "", err
+	}
+	_, pubLine, err := sshconfig.EnsureKeypair(filepath.Join(mgr.StateRoot, "ssh"))
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(pubLine), nil
+}
+
+// RunCommand executes a remote overstand command over SSH streaming stdio directly.
+func RunCommand(ctx context.Context, opts ExecOptions) error {
+	if strings.TrimSpace(opts.Target.Host) == "" {
+		return errors.New("remote host must not be empty")
+	}
+	remoteCmd := BuildRemoteCommand(opts.Target.RemoteBin, opts.Env, opts.Args)
+	sshArgs := []string{"-T"}
+	if opts.Batch {
+		sshArgs = append(sshArgs, "-o", "BatchMode=yes", "-o", "ConnectTimeout=8")
+	}
+	sshArgs = append(sshArgs, opts.Target.Host, remoteCmd)
+
+	cmd := exec.CommandContext(ctx, SSHBinary(), sshArgs...)
+	cmd.Stdin = opts.Stdin
+	cmd.Stdout = opts.Stdout
+	cmd.Stderr = opts.Stderr
+	return cmd.Run()
+}
+
+// RunCommandCapture executes a remote overstand command and returns (stdout, stderr, err).
+func RunCommandCapture(ctx context.Context, opts ExecOptions) ([]byte, []byte, error) {
+	var stdout, stderr bytes.Buffer
+	opts.Stdout = &stdout
+	opts.Stderr = &stderr
+	err := RunCommand(ctx, opts)
+	return stdout.Bytes(), stderr.Bytes(), err
+}
+
+// DialBridge connects local stdin/stdout to `overstand dial <args...>` on the remote KVM host.
+func DialBridge(ctx context.Context, target Target, env map[string]string, dialArgs []string, stdin io.Reader, stdout, stderr io.Writer) error {
+	args := append([]string{"dial"}, dialArgs...)
+	return RunCommand(ctx, ExecOptions{
+		Target: target,
+		Env:    env,
+		Args:   args,
+		Stdin:  stdin,
+		Stdout: stdout,
+		Stderr: stderr,
+	})
+}
+
+// DoctorRemote checks local SSH client prerequisites and merges `overstand doctor --json`
+// from the configured remote KVM host into a single DoctorReport.
+func DoctorRemote(ctx context.Context, mgr *sandbox.Manager, target Target, template string) *sandbox.DoctorReport {
+	report := &sandbox.DoctorReport{OK: true}
+	add := func(c sandbox.CheckResult) {
+		if c.Status == "fail" {
+			report.OK = false
+		}
+		report.Checks = append(report.Checks, c)
+	}
+
+	sshBin := SSHBinary()
+	if resolved, err := exec.LookPath(sshBin); err == nil {
+		add(sandbox.CheckResult{
+			ID:     "ssh",
+			Name:   "OpenSSH client (local)",
+			Status: "pass",
+			Detail: resolved,
+		})
+	} else if info, statErr := os.Stat(sshBin); statErr == nil && !info.IsDir() {
+		add(sandbox.CheckResult{
+			ID:     "ssh",
+			Name:   "OpenSSH client (local)",
+			Status: "pass",
+			Detail: sshBin,
+		})
+	} else {
+		add(sandbox.CheckResult{
+			ID:          "ssh",
+			Name:        "OpenSSH client (local)",
+			Status:      "fail",
+			Detail:      fmt.Sprintf("%q not found in PATH", sshBin),
+			Remediation: "Install openssh-client so overstand can reach the remote KVM host.",
+		})
+		return report
+	}
+
+	if _, err := EnsureLocalClientSSH(mgr, ""); err == nil {
+		add(sandbox.CheckResult{
+			ID:     "ssh-config",
+			Name:   "SSH routing (local Host overstand)",
+			Status: "pass",
+			Detail: mgr.SSHConfigPath,
+		})
+	} else {
+		add(sandbox.CheckResult{
+			ID:          "ssh-config",
+			Name:        "SSH routing (local Host overstand)",
+			Status:      "warn",
+			Detail:      err.Error(),
+			Remediation: fmt.Sprintf("Check permissions on %s.", mgr.SSHConfigPath),
+		})
+	}
+
+	docArgs := []string{"doctor", "--json"}
+	if strings.TrimSpace(template) != "" {
+		docArgs = append(docArgs, "--template", strings.TrimSpace(template))
+	}
+	stdout, stderr, err := RunCommandCapture(ctx, ExecOptions{
+		Target: target,
+		Args:   docArgs,
+		Batch:  true,
+	})
+
+	var remoteReport sandbox.DoctorReport
+	parseErr := json.Unmarshal(bytes.TrimSpace(stdout), &remoteReport)
+	if parseErr != nil {
+		detail := strings.TrimSpace(string(stderr))
+		if detail == "" && err != nil {
+			detail = err.Error()
+		}
+		if detail == "" {
+			detail = parseErr.Error()
+		}
+		add(sandbox.CheckResult{
+			ID:          "remote-host",
+			Name:        fmt.Sprintf("Remote host (%s)", target.Host),
+			Status:      "fail",
+			Detail:      detail,
+			Remediation: fmt.Sprintf("Verify passwordless SSH (`ssh %s %s version`) or clear with `overstand remote clear`.", target.Host, target.RemoteBin),
+		})
+		return report
+	}
+
+	add(sandbox.CheckResult{
+		ID:     "remote-host",
+		Name:   fmt.Sprintf("Remote host (%s)", target.Host),
+		Status: "pass",
+		Detail: fmt.Sprintf("reachable (%s)", target.RemoteBin),
+	})
+	for _, c := range remoteReport.Checks {
+		c.ID = "remote-" + c.ID
+		c.Name = "[remote] " + c.Name
+		add(c)
+	}
+	report.Templates = remoteReport.Templates
+	return report
+}
