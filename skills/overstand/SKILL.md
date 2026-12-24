@@ -56,7 +56,7 @@ overstand agent run --task tests --continue "Re-run only the failing package wit
 # 4. Local vs. Remote resource inspection & management
 overstand list                                    # Local sandboxes
 overstand template list                           # Local templates
-overstand remote show                             # Configured remote KVM hosts & client_id
+overstand remote show                             # Configured remote KVM hosts, client_id & active session routes
 overstand remote list [-H <alias>]                # Remote sandboxes for this client (--all for all)
 overstand remote template list [-H <alias>]       # Remote templates (build | save | rm)
 overstand remote workspace list [-H <alias>]      # Remote synced workspace snapshot slots (rm | prune)

@@ -392,9 +392,10 @@ func runStop(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("stop", flag.ContinueOnError)
 	fs.SetOutput(os.Stdout)
 	var (
-		name    = fs.String("name", "", "Optional explicit sandbox name (defaults to current session/directory)")
-		all     = fs.Bool("all", false, "Gracefully stop all running sandboxes")
-		timeout = fs.Duration("timeout", sandbox.DefaultStopTimeout, "Graceful guest shutdown timeout before forceful termination")
+		name     = fs.String("name", "", "Optional explicit sandbox name (defaults to current session/directory)")
+		all      = fs.Bool("all", false, "Gracefully stop all running sandboxes")
+		clientID = fs.String("client-id", "", "With --all, restrict stopping to sandboxes owned by this client ID")
+		timeout  = fs.Duration("timeout", sandbox.DefaultStopTimeout, "Graceful guest shutdown timeout before forceful termination")
 	)
 	fs.Usage = func() {
 		fmt.Fprintf(fs.Output(), `Usage:
@@ -407,6 +408,7 @@ The next 'ssh overstand' or 'overstand up' will automatically restart it.
 Flags:
       --name <name>     Explicit sandbox name to stop
       --all             Gracefully stop all running sandboxes
+      --client-id <id>  With --all, restrict stopping to sandboxes owned by this client ID
       --timeout <dur>   Graceful guest shutdown timeout (default: 10s)
 
 Examples:
@@ -429,11 +431,19 @@ Examples:
 	}
 
 	if *all {
-		n, err := mgr.StopAll(ctx, sandbox.StopOptions{GraceTimeout: *timeout})
+		cid := strings.TrimSpace(*clientID)
+		n, err := mgr.StopAll(ctx, sandbox.StopOptions{
+			GraceTimeout: *timeout,
+			ClientID:     cid,
+		})
 		if err != nil {
 			return err
 		}
-		fmt.Printf("Stopped %d running sandbox(es) (disks preserved).\n", n)
+		if cid != "" {
+			fmt.Printf("Stopped %d running sandbox(es) for client %s (disks preserved).\n", n, cid)
+		} else {
+			fmt.Printf("Stopped %d running sandbox(es) (disks preserved).\n", n)
+		}
 		return nil
 	}
 
@@ -469,11 +479,12 @@ func runArchive(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("archive", flag.ContinueOnError)
 	fs.SetOutput(os.Stdout)
 	var (
-		name    = fs.String("name", "", "Optional explicit sandbox name (defaults to current session/directory)")
-		all     = fs.Bool("all", false, "Archive all stopped sandboxes (pass --stop to also stop and archive running ones)")
-		stopRun = fs.Bool("stop", false, "With --all, also gracefully stop and archive running sandboxes")
-		level   = fs.Int("level", sandbox.DefaultZstdLevel, "Zstd compression level (1=fastest, 3=default, 9=best)")
-		timeout = fs.Duration("timeout", sandbox.DefaultStopTimeout, "Graceful guest shutdown timeout if running")
+		name     = fs.String("name", "", "Optional explicit sandbox name (defaults to current session/directory)")
+		all      = fs.Bool("all", false, "Archive all stopped sandboxes (pass --stop to also stop and archive running ones)")
+		clientID = fs.String("client-id", "", "With --all, restrict archiving to sandboxes owned by this client ID")
+		stopRun  = fs.Bool("stop", false, "With --all, also gracefully stop and archive running sandboxes")
+		level    = fs.Int("level", sandbox.DefaultZstdLevel, "Zstd compression level (1=fastest, 3=default, 9=best)")
+		timeout  = fs.Duration("timeout", sandbox.DefaultStopTimeout, "Graceful guest shutdown timeout if running")
 	)
 	fs.Usage = func() {
 		fmt.Fprintf(fs.Output(), `Usage:
@@ -487,6 +498,7 @@ The next 'ssh overstand' or 'overstand up' transparently decompresses and restar
 Flags:
       --name <name>     Explicit sandbox name to archive
       --all             Archive all stopped sandboxes
+      --client-id <id>  With --all, restrict archiving to sandboxes owned by this client ID
       --stop            With --all, also gracefully stop and archive running sandboxes
       --level <n>       Zstd compression level (default: 3)
       --timeout <dur>   Graceful guest shutdown timeout when stopping (default: 10s)
@@ -512,10 +524,12 @@ Examples:
 	}
 
 	if *all {
+		cid := strings.TrimSpace(*clientID)
 		results, err := mgr.ArchiveAll(ctx, sandbox.ArchiveOptions{
 			GraceTimeout:  *timeout,
 			StopIfRunning: *stopRun,
 			ZstdLevel:     *level,
+			ClientID:      cid,
 		})
 		if err != nil {
 			return err
@@ -524,7 +538,11 @@ Examples:
 		for _, r := range results {
 			totalArchive += r.Stats.ArchiveBytes
 		}
-		fmt.Printf("Archived %d sandbox(es) (%s total compressed).\n", len(results), formatBytes(totalArchive))
+		if cid != "" {
+			fmt.Printf("Archived %d sandbox(es) for client %s (%s total compressed).\n", len(results), cid, formatBytes(totalArchive))
+		} else {
+			fmt.Printf("Archived %d sandbox(es) (%s total compressed).\n", len(results), formatBytes(totalArchive))
+		}
 		return nil
 	}
 

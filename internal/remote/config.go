@@ -36,10 +36,11 @@ type Config struct {
 
 // Target describes a resolved remote execution endpoint.
 type Target struct {
-	Alias     string `json:"alias,omitempty"`
-	Host      string `json:"host"`
-	RemoteBin string `json:"remote_bin"`
-	ClientID  string `json:"client_id"`
+	Alias          string `json:"alias,omitempty"`
+	Host           string `json:"host"`
+	RemoteBin      string `json:"remote_bin"`
+	ClientID       string `json:"client_id"`
+	RemoteInstance string `json:"remote_instance,omitempty"`
 }
 
 // NamedHost pairs an alias with its HostConfig and role flags for display/JSON output.
@@ -126,17 +127,6 @@ func normalizeConfig(cfg *Config) {
 			cfg.PrimaryAlias = ""
 		}
 	}
-	if cfg.PrimaryAlias == "" {
-		if cfg.DefaultHost != "" {
-			cfg.PrimaryAlias = cfg.DefaultHost
-		} else if _, ok := cfg.Hosts["default"]; ok {
-			cfg.PrimaryAlias = "default"
-		} else if len(cfg.Hosts) == 1 {
-			for a := range cfg.Hosts {
-				cfg.PrimaryAlias = a
-			}
-		}
-	}
 }
 
 // LoadConfig reads Config from path. Missing files return an empty Config without error.
@@ -205,7 +195,6 @@ func (cfg *Config) AddOrUpdateHost(alias, sshHost, remoteBin string, makeDefault
 		Host: host,
 		Bin:  strings.TrimSpace(remoteBin),
 	}
-	cfg.PrimaryAlias = alias
 	if makeDefault {
 		cfg.DefaultHost = alias
 	}
@@ -213,20 +202,20 @@ func (cfg *Config) AddOrUpdateHost(alias, sshHost, remoteBin string, makeDefault
 	return nil
 }
 
-// RemoveHost deletes an alias (or the sole/primary alias when alias is empty) from cfg,
-// returning the removed alias and HostConfig.
+// RemoveHost deletes an alias (or the sole configured alias when alias is empty) from cfg,
+// returning the removed alias and HostConfig. When multiple hosts are configured and alias is
+// empty, RemoveHost fails closed instead of implicitly deleting a primary host.
 func (cfg *Config) RemoveHost(alias string) (string, HostConfig, error) {
 	normalizeConfig(cfg)
 	targetAlias := strings.TrimSpace(alias)
 	if targetAlias == "" {
-		if cfg.PrimaryAlias != "" {
-			targetAlias = cfg.PrimaryAlias
-		} else if len(cfg.Hosts) == 1 {
+		if len(cfg.Hosts) == 0 {
+			return "", HostConfig{}, nil
+		}
+		if len(cfg.Hosts) == 1 {
 			for a := range cfg.Hosts {
 				targetAlias = a
 			}
-		} else if len(cfg.Hosts) == 0 {
-			return "", HostConfig{}, nil
 		} else {
 			return "", HostConfig{}, fmt.Errorf("multiple remote hosts configured (%s); specify which alias to remove", strings.Join(cfg.Aliases(), ", "))
 		}
@@ -273,7 +262,6 @@ func (cfg *Config) ListHosts() []NamedHost {
 			Alias:     a,
 			Host:      hc.Host,
 			RemoteBin: ResolveHostBin(hc.Bin),
-			IsPrimary: cfg.PrimaryAlias == a,
 			IsDefault: cfg.DefaultHost == a,
 		})
 	}
@@ -354,12 +342,10 @@ func ResolveExplicitTarget(configPath, selector string) (*Target, error) {
 		}, nil
 	}
 
-	// Pick default/primary/single configured host.
+	// Pick explicit default host or sole configured host; otherwise fail closed.
 	pick := ""
 	if cfg.DefaultHost != "" {
 		pick = cfg.DefaultHost
-	} else if cfg.PrimaryAlias != "" {
-		pick = cfg.PrimaryAlias
 	} else if len(cfg.Hosts) == 1 {
 		for a := range cfg.Hosts {
 			pick = a
@@ -379,7 +365,7 @@ func ResolveExplicitTarget(configPath, selector string) (*Target, error) {
 	if len(cfg.Hosts) == 0 {
 		return nil, fmt.Errorf("no remote host configured (run `overstand remote add <alias> <user@host>` or `overstand remote set <user@host>`)")
 	}
-	return nil, fmt.Errorf("multiple remote hosts configured (%s); pass `-H <alias>`", strings.Join(cfg.Aliases(), ", "))
+	return nil, fmt.Errorf("multiple remote hosts configured (%s); pass `-H <alias>` or run `overstand remote use <alias>`", strings.Join(cfg.Aliases(), ", "))
 }
 
 // ResolveEnvOrDefaultTarget returns a remote Target ONLY when:

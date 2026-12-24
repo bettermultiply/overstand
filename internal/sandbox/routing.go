@@ -151,7 +151,13 @@ func (m *Manager) ResolveInstance(ctx context.Context, opts ResolveOptions) (*In
 		}
 	}
 
-	items, err := m.List(ctx)
+	var items []InstanceStatus
+	var err error
+	if callerClientID := strings.TrimSpace(os.Getenv("OVERSTAND_CLIENT_ID")); callerClientID != "" && ValidateClientID(callerClientID) == nil {
+		items, err = m.ListClientSandboxes(ctx, callerClientID)
+	} else {
+		items, err = m.List(ctx)
+	}
 	if err != nil {
 		return nil, err
 	}

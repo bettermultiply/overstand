@@ -294,7 +294,7 @@ func (m *Manager) loadStateByName(name string) (*InstanceState, error) {
 	raw, err := os.ReadFile(m.stateFile(name))
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, fmt.Errorf("sandbox %q not found (run `overstand up` first)", name)
+			return nil, errors.New(m.formatNotFoundWithAudit(name))
 		}
 		return nil, fmt.Errorf("read state for %q: %w", name, err)
 	}
@@ -706,6 +706,10 @@ func buildVirtiofsdArgs(binPath, sockPath, sharedDir, sandboxMode string) []stri
 // the `Host overstand *.overstand` stanza in ~/.ssh/config so `ssh overstand`
 // always returns a clear `overstand` message instead of a DNS error.
 func (m *Manager) Down(ctx context.Context, nameOrHost string) error {
+	return m.downWithSource(ctx, nameOrHost, "down", "")
+}
+
+func (m *Manager) downWithSource(ctx context.Context, nameOrHost, source, detail string) error {
 	st, err := m.LoadState(nameOrHost)
 	if err != nil {
 		name := InstanceNameFromTarget(nameOrHost)
@@ -718,6 +722,15 @@ func (m *Manager) Down(ctx context.Context, nameOrHost string) error {
 		return m.teardownState(ctx, st, false)
 	})
 	_ = os.Remove(m.lockFile(st.Name))
+	if err == nil {
+		m.RecordAuditEvent(AuditEvent{
+			Instance: st.Name,
+			ClientID: st.ClientID,
+			Event:    "destroyed",
+			Source:   source,
+			Detail:   detail,
+		})
+	}
 	return err
 }
 
@@ -736,6 +749,12 @@ func (m *Manager) DownAll(ctx context.Context) (int, error) {
 		if err != nil {
 			return count, err
 		}
+		m.RecordAuditEvent(AuditEvent{
+			Instance: it.Name,
+			ClientID: it.ClientID,
+			Event:    "destroyed",
+			Source:   "down-all",
+		})
 		count++
 	}
 	m.stopIdleWatchdog()
@@ -826,6 +845,34 @@ func (m *Manager) ListAt(ctx context.Context, now time.Time) ([]InstanceStatus, 
 			cancel()
 		} else if isArchivedState(st) {
 			status.Status = "archived"
+		} else if st.CHPID > 0 && st.StoppedAt == nil && st.ArchivedAt == nil {
+			// Record unexpected CHPID exit once and clear stale PIDs under a non-blocking lock
+			// so concurrent transitions (Stop/Archive/Up) are never raced and logs don't spam.
+			if f, locked, lockErr := tryExclusiveLockFile(m.lockFile(st.Name)); lockErr == nil && locked {
+				if cur, loadErr := m.loadStateByName(st.Name); loadErr == nil &&
+					!processAlive(cur.CHPID) &&
+					!isArchivedState(cur) &&
+					cur.CHPID > 0 &&
+					cur.StoppedAt == nil &&
+					cur.ArchivedAt == nil {
+					deadPID := cur.CHPID
+					m.RecordAuditEvent(AuditEvent{
+						Instance: cur.Name,
+						ClientID: cur.ClientID,
+						Event:    "crashed",
+						Source:   "process-exit",
+						Detail:   fmt.Sprintf("cloud-hypervisor pid %d exited unexpectedly", deadPID),
+					})
+					cur.CHPID = 0
+					cur.VirtiofsdPID = 0
+					cur.NetPID = 0
+					stoppedNow := now.UTC()
+					cur.StoppedAt = &stoppedNow
+					_ = m.saveState(cur)
+					status.InstanceState = *cur
+				}
+				unlockAndCloseFile(f)
+			}
 		}
 		out = append(out, status)
 	}
