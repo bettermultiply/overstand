@@ -162,7 +162,23 @@ func maybeForwardRemote(ctx context.Context, cmd string, args []string) (bool, e
 	case "up":
 		return true, runRemoteUp(ctx, *target, args)
 
-	case "stop", "archive", "gc", "down", "list", "ls", "logs", "env", "template", "tpl":
+	case "template", "tpl":
+		if len(args) > 0 && args[0] == "build" {
+			env := remote.ForwardEnv(target.ClientID)
+			recipePath, passThrough := parseRemoteTemplateBuildArgs(args[1:])
+			return true, propagateExitErr(remote.RunRemoteTemplateBuild(ctx, *target, env, recipePath, passThrough, os.Stdout, os.Stderr))
+		}
+		env := remote.ForwardEnv(target.ClientID)
+		fwdArgs := append([]string{cmd}, args...)
+		return true, propagateExitErr(remote.RunCommand(ctx, remote.ExecOptions{
+			Target: *target,
+			Env:    env,
+			Args:   fwdArgs,
+			Stdout: os.Stdout,
+			Stderr: os.Stderr,
+		}))
+
+	case "stop", "archive", "gc", "down", "list", "ls", "logs", "env", "workspace":
 		env := remote.ForwardEnv(target.ClientID)
 		fwdArgs := append([]string{cmd}, args...)
 		return true, propagateExitErr(remote.RunCommand(ctx, remote.ExecOptions{
@@ -312,4 +328,37 @@ func propagateExitErr(err error) error {
 		os.Exit(exitErr.ExitCode())
 	}
 	return err
+}
+
+func parseRemoteTemplateBuildArgs(args []string) (recipePath string, passThrough []string) {
+	recipePath = "Overstandfile"
+	boolFlags := map[string]bool{
+		"--force": true, "-force": true,
+		"-h": true, "--help": true,
+	}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "-f" || a == "--file" || a == "-file":
+			if i+1 < len(args) {
+				i++
+				recipePath = args[i]
+			}
+		case strings.HasPrefix(a, "-f="):
+			recipePath = strings.TrimPrefix(a, "-f=")
+		case strings.HasPrefix(a, "--file="):
+			recipePath = strings.TrimPrefix(a, "--file=")
+		case strings.HasPrefix(a, "-file="):
+			recipePath = strings.TrimPrefix(a, "-file=")
+		case strings.HasPrefix(a, "-") && a != "-":
+			passThrough = append(passThrough, a)
+			if !strings.Contains(a, "=") && !boolFlags[a] && i+1 < len(args) {
+				i++
+				passThrough = append(passThrough, args[i])
+			}
+		default:
+			passThrough = append(passThrough, a)
+		}
+	}
+	return recipePath, passThrough
 }

@@ -236,3 +236,27 @@ srv.serve_forever()
 		t.Fatalf("expected archived restart notice on stderr, got %q", errBuf.String())
 	}
 }
+
+func TestParseRemoteTemplateBuildArgs(t *testing.T) {
+	recipe, pass := parseRemoteTemplateBuildArgs([]string{"-f", "templates/pi.Overstandfile", "--as", "pi", "--force", "--cpus", "4"})
+	if recipe != "templates/pi.Overstandfile" {
+		t.Fatalf("recipe = %q, want templates/pi.Overstandfile", recipe)
+	}
+	want := "--as pi --force --cpus 4"
+	if got := strings.Join(pass, " "); got != want {
+		t.Fatalf("pass = %q, want %q", got, want)
+	}
+
+	recipe2, pass2 := parseRemoteTemplateBuildArgs([]string{"--as=go", "--file=custom/go.Overstandfile"})
+	if recipe2 != "custom/go.Overstandfile" {
+		t.Fatalf("recipe2 = %q, want custom/go.Overstandfile", recipe2)
+	}
+	if got := strings.Join(pass2, " "); got != "--as=go" {
+		t.Fatalf("pass2 = %q, want --as=go", got)
+	}
+
+	recipe3, _ := parseRemoteTemplateBuildArgs([]string{"--as", "default"})
+	if recipe3 != "Overstandfile" {
+		t.Fatalf("default recipe = %q, want Overstandfile", recipe3)
+	}
+}

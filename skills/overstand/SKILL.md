@@ -57,6 +57,7 @@ overstand agent run --task tests --continue "Re-run only the failing package wit
 # 4. Manage remote KVM host & isolated sub-agent credentials (one-time setup)
 overstand remote set dev@kvm-server
 overstand remote show
+overstand workspace prune --dry-run
 overstand auth status
 
 # 5. Inspect states, stop (free RAM), archive (sparse zstd), view logs, or destroy

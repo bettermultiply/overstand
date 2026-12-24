@@ -130,6 +130,7 @@ Commands:
   env       Print 'export OVERSTAND_INSTANCE=<name>' for manual shell binding
   template  Build (Overstandfile) or snapshot reusable local images (build|save|list|rm)
   remote    Configure a daemonless remote Linux KVM host over OpenSSH (set|show|clear)
+  workspace Manage confined remote workspace snapshots (prune [--dry-run])
   auth      Manage isolated local model credentials for in-sandbox pi sub-agents (set|login|status|clear)
   agent     Run concurrent in-sandbox pi sub-agents with ephemeral tmpfs auth (run)
   skill     Install, list, or uninstall the overstand agent skill (pi|claude|codex|opencode|gemini|agents)
