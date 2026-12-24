@@ -14,60 +14,217 @@ import (
 	"github.com/bettermultiply/overstand/internal/sandbox"
 )
 
-func TestConfigAndTargetResolution(t *testing.T) {
+func TestMultiHostConfigAndLocalByDefault(t *testing.T) {
 	tmp := t.TempDir()
 	cfgPath := filepath.Join(tmp, "config.json")
-
-	// Missing config returns empty host cleanly.
-	tgt, err := ResolveTarget(cfgPath)
-	if err != nil {
-		t.Fatalf("ResolveTarget empty: %v", err)
-	}
-	if tgt != nil {
-		t.Fatalf("expected nil target when unconfigured, got %+v", tgt)
-	}
-
-	// Persist remote host and verify resolution.
-	if err := SaveConfig(cfgPath, &Config{
-		RemoteHost: "ssh://dev@kvm-box",
-		RemoteBin:  "/usr/local/bin/overstand",
-	}); err != nil {
-		t.Fatalf("SaveConfig: %v", err)
-	}
-
 	t.Setenv("OVERSTAND_HOST", "")
 	t.Setenv("OVERSTAND_REMOTE_BIN", "")
-	tgt, err = ResolveTarget(cfgPath)
-	if err != nil {
-		t.Fatalf("ResolveTarget saved: %v", err)
+
+	// 1. Legacy single-host config migrates to alias "default" WITHOUT hijacking DefaultHost.
+	legacyJSON := `{"remote_host":"ssh://dev@kvm-box","remote_bin":"/usr/local/bin/overstand","client_id":"cid-legacy"}`
+	if err := os.WriteFile(cfgPath, []byte(legacyJSON), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	if tgt == nil || tgt.Host != "dev@kvm-box" || tgt.RemoteBin != "/usr/local/bin/overstand" || tgt.ClientID == "" {
-		t.Fatalf("unexpected target: %+v", tgt)
+	cfg, err := LoadConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadConfig legacy: %v", err)
+	}
+	if cfg.DefaultHost != "" || cfg.PrimaryAlias != "default" || cfg.Hosts["default"].Host != "dev@kvm-box" {
+		t.Fatalf("unexpected migrated config: %+v", cfg)
 	}
 
-	// OVERSTAND_HOST=local overrides persistent config.
+	// Default top-level target must remain nil (local!) when DefaultHost is empty.
+	defTgt, err := ResolveEnvOrDefaultTarget(cfgPath, true)
+	if err != nil {
+		t.Fatalf("ResolveEnvOrDefaultTarget: %v", err)
+	}
+	if defTgt != nil {
+		t.Fatalf("expected nil default target (local-by-default), got %+v", defTgt)
+	}
+
+	// Explicit remote target without selector picks PrimaryAlias ("default").
+	expTgt, err := ResolveExplicitTarget(cfgPath, "")
+	if err != nil {
+		t.Fatalf("ResolveExplicitTarget empty selector: %v", err)
+	}
+	if expTgt == nil || expTgt.Alias != "default" || expTgt.Host != "dev@kvm-box" {
+		t.Fatalf("unexpected explicit target: %+v", expTgt)
+	}
+
+	// 2. Add multiple named hosts ("mini" and "lab" with --default on "lab").
+	if err := cfg.AddOrUpdateHost("mini", "user@mini-pc", "", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.AddOrUpdateHost("lab", "dev@gpu-lab", "~/.local/bin/overstand", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveConfig(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	miniTgt, err := ResolveExplicitTarget(cfgPath, "mini")
+	if err != nil || miniTgt.Host != "user@mini-pc" || miniTgt.Alias != "mini" {
+		t.Fatalf("ResolveExplicitTarget(mini): %+v, err=%v", miniTgt, err)
+	}
+	defTgt2, err := ResolveEnvOrDefaultTarget(cfgPath, true)
+	if err != nil || defTgt2 == nil || defTgt2.Alias != "lab" || defTgt2.Host != "dev@gpu-lab" {
+		t.Fatalf("expected DefaultHost=lab, got %+v, err=%v", defTgt2, err)
+	}
+
+	// OVERSTAND_HOST=local overrides even an explicit DefaultHost.
 	t.Setenv("OVERSTAND_HOST", "local")
-	tgtLocal, err := ResolveTarget(cfgPath)
-	if err != nil {
-		t.Fatalf("ResolveTarget local override: %v", err)
+	localOverride, err := ResolveEnvOrDefaultTarget(cfgPath, true)
+	if err != nil || localOverride != nil {
+		t.Fatalf("expected nil target for OVERSTAND_HOST=local, got %+v, err=%v", localOverride, err)
 	}
-	if tgtLocal != nil {
-		t.Fatalf("expected nil target for OVERSTAND_HOST=local, got %+v", tgtLocal)
+	t.Setenv("OVERSTAND_HOST", "")
+
+	// Removing "lab" clears DefaultHost and leaves "default" and "mini".
+	cfg2, _ := LoadConfig(cfgPath)
+	if _, _, err := cfg2.RemoveHost("lab"); err != nil {
+		t.Fatalf("RemoveHost(lab): %v", err)
+	}
+	if cfg2.DefaultHost != "" {
+		t.Fatalf("expected DefaultHost cleared after removing lab, got %q", cfg2.DefaultHost)
+	}
+}
+
+func TestConcurrentLocalAndMultiRemoteSessionRouting(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	cfgPath := filepath.Join(root, "config.json")
+	stateRoot := filepath.Join(root, "state")
+	repoDir := filepath.Join(root, "repo")
+	for _, d := range []string{stateRoot, repoDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	canonRepo, _ := sandbox.CanonicalDir(repoDir)
+
+	cfg := &Config{ClientID: "cid-local"}
+	_ = cfg.AddOrUpdateHost("mini", "user@mini", "", false)
+	_ = cfg.AddOrUpdateHost("lab", "dev@lab", "", false)
+	if err := SaveConfig(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OVERSTAND_HOST", "")
+
+	mgr := &sandbox.Manager{
+		StateRoot:     stateRoot,
+		SocketRoot:    filepath.Join(root, "run"),
+		SSHConfigPath: filepath.Join(root, "ssh_config"),
 	}
 
-	// OVERSTAND_HOST overrides host directly.
-	t.Setenv("OVERSTAND_HOST", "root@other-server")
-	tgtEnv, err := ResolveTarget(cfgPath)
-	if err != nil {
-		t.Fatalf("ResolveTarget env override: %v", err)
+	// Create a local stopped sandbox in canonRepo owned by PI_SESSION_ID=sess-local.
+	localInstDir := filepath.Join(stateRoot, "instances", "repo-local")
+	if err := os.MkdirAll(localInstDir, 0o700); err != nil {
+		t.Fatal(err)
 	}
-	if tgtEnv == nil || tgtEnv.Host != "root@other-server" {
-		t.Fatalf("expected root@other-server, got %+v", tgtEnv)
+	localDisk := filepath.Join(localInstDir, "rootfs.raw")
+	if err := os.WriteFile(localDisk, []byte("disk"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	localState := sandbox.InstanceState{
+		Name:        "repo-local",
+		WorkDir:     canonRepo,
+		SessionKey:  "PI_SESSION_ID=sess-local",
+		InstanceDir: localInstDir,
+		RuntimeDir:  filepath.Join(root, "run", "repo-local"),
+		RootfsCopy:  localDisk,
+	}
+	rawState, _ := json.MarshalIndent(localState, "", "  ")
+	if err := os.WriteFile(filepath.Join(localInstDir, "state.json"), rawState, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Register two concurrent remote session routes in the SAME repository for different sessions!
+	if err := UpsertSessionRoute(stateRoot, SessionRoute{
+		HostAlias:      "lab",
+		Host:           "dev@lab",
+		ClientID:       "cid-local",
+		RemoteInstance: "repo-lab-1",
+		LocalWorkDir:   canonRepo,
+		RawSessionKey:  "PI_SESSION_ID=sess-lab",
+		NormSessionKey: "PI_SESSION_ID=sess-lab",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := UpsertSessionRoute(stateRoot, SessionRoute{
+		HostAlias:      "mini",
+		Host:           "user@mini",
+		ClientID:       "cid-local",
+		RemoteInstance: "repo-mini-1",
+		LocalWorkDir:   canonRepo,
+		RawSessionKey:  "PI_SESSION_ID=sess-mini",
+		NormSessionKey: "PI_SESSION_ID=sess-mini",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Session 1 (sess-local) resolves to nil (LOCAL sandbox).
+	tgtLocal, err := ResolveExecutionTarget(ctx, mgr, cfgPath, RouteResolveOptions{
+		Cwd:     canonRepo,
+		Session: &sandbox.SessionContext{SessionKey: "PI_SESSION_ID=sess-local"},
+	})
+	if err != nil || tgtLocal != nil {
+		t.Fatalf("expected local target (nil) for sess-local, got %+v, err=%v", tgtLocal, err)
+	}
+
+	// 2. Session 2 (sess-lab) resolves to remote "lab".
+	tgtLab, err := ResolveExecutionTarget(ctx, mgr, cfgPath, RouteResolveOptions{
+		Cwd:     canonRepo,
+		Session: &sandbox.SessionContext{SessionKey: "PI_SESSION_ID=sess-lab"},
+	})
+	if err != nil || tgtLab == nil || tgtLab.Host != "dev@lab" || tgtLab.Alias != "lab" {
+		t.Fatalf("expected lab remote target for sess-lab, got %+v, err=%v", tgtLab, err)
+	}
+
+	// 3. Session 3 (sess-mini) resolves to remote "mini", including for subsequent `overstand up`.
+	tgtMiniUp, err := ResolveExecutionTarget(ctx, mgr, cfgPath, RouteResolveOptions{
+		Cwd:     canonRepo,
+		ForUp:   true,
+		Session: &sandbox.SessionContext{SessionKey: "PI_SESSION_ID=sess-mini"},
+	})
+	if err != nil || tgtMiniUp == nil || tgtMiniUp.Host != "user@mini" {
+		t.Fatalf("expected mini remote target on repeat ForUp for sess-mini, got %+v, err=%v", tgtMiniUp, err)
+	}
+
+	// 4. Unrelated Session 4 in canonRepo fails closed instead of guessing between local, lab, and mini!
+	_, ambigErr := ResolveExecutionTarget(ctx, mgr, cfgPath, RouteResolveOptions{
+		Cwd:     canonRepo,
+		Session: &sandbox.SessionContext{SessionKey: "PI_SESSION_ID=unrelated"},
+	})
+	if ambigErr == nil {
+		t.Fatal("expected fail-closed ambiguity error when local and remote sandboxes share cwd without session match")
+	}
+
+	// 5. Direct instance name routing (`ssh repo-lab-1.overstand`) routes directly to lab.
+	tgtDirect, err := ResolveExecutionTarget(ctx, mgr, cfgPath, RouteResolveOptions{
+		ExplicitInstance: "repo-lab-1.overstand",
+		Cwd:              root,
+		Session:          &sandbox.SessionContext{SessionKey: "PI_SESSION_ID=unrelated"},
+	})
+	if err != nil || tgtDirect == nil || tgtDirect.Host != "dev@lab" {
+		t.Fatalf("expected direct instance route to dev@lab, got %+v, err=%v", tgtDirect, err)
+	}
+
+	// 6. Verify ParseUpSandboxName across ready/reused/restarted banners.
+	for _, tc := range []struct {
+		out  string
+		want string
+	}{
+		{`Sandbox "app-1234abcd" is ready!`, "app-1234abcd"},
+		{`Sandbox "app-1234abcd" already running for /workspace`, "app-1234abcd"},
+		{`Sandbox "app-1234abcd" restarted from archived state!`, "app-1234abcd"},
+	} {
+		if got := ParseUpSandboxName(tc.out); got != tc.want {
+			t.Fatalf("ParseUpSandboxName(%q) = %q, want %q", tc.out, got, tc.want)
+		}
 	}
 }
 
 func TestNormalizeClientSessionAndCommandQuoting(t *testing.T) {
-	// Native session env var passes through cleanly.
 	got := NormalizeClientSession(sandbox.SessionContext{
 		SessionKey: "PI_SESSION_ID=sess-123",
 	}, "cid1")
@@ -75,7 +232,6 @@ func TestNormalizeClientSessionAndCommandQuoting(t *testing.T) {
 		t.Fatalf("unexpected normalized native session: %q", got)
 	}
 
-	// Existing OVERSTAND_SESSION does not double-prefix.
 	got = NormalizeClientSession(sandbox.SessionContext{
 		SessionKey: "OVERSTAND_SESSION=custom-42",
 	}, "cid1")
@@ -83,7 +239,6 @@ func TestNormalizeClientSessionAndCommandQuoting(t *testing.T) {
 		t.Fatalf("unexpected normalized OVERSTAND_SESSION: %q", got)
 	}
 
-	// Fallback to non-transient local process anchor.
 	got = NormalizeClientSession(sandbox.SessionContext{
 		Ancestors: []sandbox.ProcessAnchor{
 			{PID: 500, StartTime: 100, Comm: "bash"},
@@ -101,7 +256,6 @@ func TestNormalizeClientSessionAndCommandQuoting(t *testing.T) {
 		t.Fatalf("unexpected remote command: %s", cmd)
 	}
 
-	// ForwardEnv includes OVERSTAND_CLIENT_ID when valid.
 	fenv := ForwardEnv("client_42")
 	if fenv["OVERSTAND_CLIENT_ID"] != "client_42" {
 		t.Fatalf("expected OVERSTAND_CLIENT_ID=client_42, got %+v", fenv)
@@ -119,7 +273,6 @@ func TestBuildRemoteCommandDiscoversLocalBinAndExpandsTilde(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. Bare "overstand" (no --bin) discovers ~/.local/bin/overstand even when PATH lacks ~/.local/bin.
 	cmdStr := BuildRemoteCommand("overstand", map[string]string{"OVERSTAND_CLIENT_ID": "c1"}, []string{"version"})
 	sh := exec.Command("sh", "-c", cmdStr)
 	sh.Env = []string{"HOME=" + fakeHome, "PATH=/usr/bin:/bin"}
@@ -131,7 +284,6 @@ func TestBuildRemoteCommandDiscoversLocalBinAndExpandsTilde(t *testing.T) {
 		t.Fatalf("unexpected output: %q", string(out))
 	}
 
-	// 2. Explicit "~/..." expands $HOME properly instead of failing inside single quotes.
 	cmdTilde := BuildRemoteCommand("~/.local/bin/overstand", nil, []string{"doctor"})
 	sh2 := exec.Command("sh", "-c", cmdTilde)
 	sh2.Env = []string{"HOME=" + fakeHome, "PATH=/usr/bin:/bin"}
@@ -183,7 +335,6 @@ func TestDialBridgeAndDoctorRemoteWithMockSSH(t *testing.T) {
 import json, sys
 
 args = sys.argv[1:]
-# Last arg is the remote command string.
 remote_cmd = args[-1]
 if "doctor" in remote_cmd:
     rep = {
@@ -213,7 +364,6 @@ sys.exit(1)
 
 	target := Target{Host: "dev@server", RemoteBin: "overstand", ClientID: "testcid"}
 
-	// 1. Verify DialBridge streams stdin/stdout and forwards OVERSTAND_SESSION.
 	var outBuf, errBuf bytes.Buffer
 	err := DialBridge(
 		ctx,
@@ -231,7 +381,6 @@ sys.exit(1)
 		t.Fatalf("unexpected DialBridge output: %q", outBuf.String())
 	}
 
-	// 2. Verify DoctorRemote aggregates local SSH + remote doctor --json.
 	mgr := &sandbox.Manager{
 		StateRoot:     filepath.Join(tmp, "state"),
 		SocketRoot:    filepath.Join(tmp, "run"),
@@ -266,7 +415,6 @@ func TestRunCommandPassesDashNWhenStdinNil(t *testing.T) {
 	}
 	t.Setenv("OVERSTAND_SSH_BIN", mockSSH)
 
-	// Stdin == nil must pass -n so ssh never consumes caller stdin in pipelines/heredocs.
 	if err := RunCommand(context.Background(), ExecOptions{
 		Target: Target{Host: "dev@kvm-box", RemoteBin: "overstand"},
 		Args:   []string{"list"},
@@ -278,7 +426,6 @@ func TestRunCommandPassesDashNWhenStdinNil(t *testing.T) {
 		t.Fatalf("expected -n flag when Stdin is nil, got:\n%s", string(raw))
 	}
 
-	// Stdin != nil (e.g. DialBridge) must NOT pass -n.
 	if err := RunCommand(context.Background(), ExecOptions{
 		Target: Target{Host: "dev@kvm-box", RemoteBin: "overstand"},
 		Args:   []string{"dial", "overstand"},

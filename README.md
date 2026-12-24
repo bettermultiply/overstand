@@ -7,7 +7,7 @@
 ## 核心特性
 
 - **通用极简底座 + `--image` 镜像参数 + `Overstandfile` 模板**：基础镜像只包含最小 Linux、`openssh-server` 和 `standd`。支持通过 `overstand up --image <模板名或本地 .raw 路径>`（或 `--template` / `--rootfs` / `--kernel` / `--initramfs`）按需指定镜像；也可通过 `overstand template build -f templates/ebpf.Overstandfile --as ebpf` 分层构建只读模板，后续经 `cp --reflink=auto` 秒级克隆。
-- **远端 Linux KVM 宿主机直连与受管单向快照（`overstand remote`）**：主 Agent 可运行在个人电脑（macOS 或无 KVM Linux），通过 `overstand remote set <user@host>`（或 `OVERSTAND_HOST`）经标准 OpenSSH 无守护进程驱动远端 KVM 服务器。远端工作区采用 `rsync --link-dest` 单向增量同步到受管不可变代际目录（`$OVERSTAND_HOME/workspaces/<slot>/revs/<rev>`）供 `virtiofsd --readonly` 只读挂载，拒绝暴露远端宿主机任意路径，并支持 `--work-dir none`（纯独立磁盘无挂载）、`--no-sync` 与 `--sync-all`。
+- **本地与远端严格分离、多主机支持与受管单向快照（`overstand remote`）**：顶层命令（`overstand template`、`overstand list`、`overstand doctor`、`overstand uninstall`）**永远只管理本机**，绝不隐式劫持本地操作；远端管理全部显式归入 `overstand remote <subcommand>`（支持 `remote add <alias> <user@host>` 多服务器别名、`remote template`、`remote workspace`、`remote list/down`、`remote purge`）。在终端或 Agent 会话中通过 `overstand up --remote [<alias>]`（或在本机无 KVM 的 macOS 上用 `--default`）拉起远端沙箱后，**仅该会话**的 `ssh overstand`、`overstand stop/archive/down` 自动路由到对应远端沙箱，同一台电脑的其他终端可同时并行使用本地沙箱。远端工作区采用 `rsync --link-dest` 单向增量同步到受管不可变目录（`$OVERSTAND_HOME/workspaces/<slot>/revs/<rev>`）供 `virtiofsd --readonly` 只读挂载，并支持 `--work-dir none`、`--no-sync` 与 `--sync-all`。
 - **并行沙箱内 `pi` 子 Agent 与独立凭证 `tmpfs` 注入（`overstand agent` / `overstand auth`）**：主 `pi` Agent 可通过 `overstand agent run --task <name> "<prompt>"` 并发拉起多个隔离沙箱子 Agent（按 `<parent>:task:<task-id>` 自动路由，支持 `--continue` 唤醒续跑），仅经 `stdout` 返回验证结论、不回写宿主机 diff。子 Agent 模型凭证独立存放在本机 `~/.config/overstand/credentials/pi`（与 `~/.pi/agent` 隔离），每次执行经端到端加密内层 SSH 流式注入 Guest `/run`（`tmpfs`，非 `tmpfs` 时 Fail-Closed），退出即由 `trap` 立即清除且绝不落盘。
 - **零记名自动会话路由（Agent 无需记沙箱名）**：`~/.ssh/config` 仅维护唯一一条受管规则 `Host overstand *.overstand`（内置 `ControlMaster no` 防止连接复用串会话）。多个 Agent 在同一仓库并行时，全员只需用 `overstand up`、`ssh overstand "..."`、`overstand stop`、`overstand archive` 和 `overstand down`——`overstand` 会按以下顺序自动反查归属沙箱：
   1. **原生会话环境变量**：`OVERSTAND_SESSION`、`PI_SESSION_ID`（pi）、`CODEX_THREAD_ID` / `CODEX_SESSION_ID`（Codex）、`CLAUDE_CODE_SESSION_ID`（Claude Code）、`OPENCODE_SESSION_ID`、`GEMINI_SESSION_ID`、`TMUX_PANE` / `TERM_SESSION_ID` / `WT_SESSION`。
@@ -87,35 +87,44 @@ overstand logs
 overstand down
 ```
 
-## 远端 KVM 宿主机 & 并行 `pi` 子 Agent
+## 多端远端 KVM 宿主机 & 并行 `pi` 子 Agent
 
-适合“主 `pi` Agent 跑在个人电脑，实验沙箱与多个并行 `pi` 子 Agent 跑在远端 Linux KVM 服务器”的场景：
+`overstand` 严格区分**本地**与**远端**：顶层 `overstand template`、`overstand list`、`overstand doctor`、`overstand uninstall` 永远操作本机；远端模板、远端工作区快照与远端沙箱全部通过 `overstand remote ...`（或 `up --remote` / `agent run --remote`）显式操作，本地沙箱与多台远端服务器沙箱可在同一台机器的不同会话中同时并行。
 
 ```bash
-# 1. 绑定远端 Linux KVM 服务器并体检（一次性配置）
-overstand remote set dev@kvm-server
-overstand doctor
+# 1. 登记一台或多台远端 Linux KVM 服务器并体检（自动探测远端 ~/.local/bin 与 /usr/local/bin）
+overstand remote add lab dev@kvm-server
+# 若本机是无 KVM 的 macOS，可加 --default 让无参 overstand up 默认落到该远端：
+# overstand remote add lab dev@kvm-server --default
+overstand remote show
+overstand remote doctor -H lab
 
-# 2. 在远端构建干净的 pi 子 Agent 模板（自动将本地 Overstandfile 及 COPY 资源临时流式传输到远端，构建完自动清理）
-overstand template build -f templates/pi.Overstandfile --as pi
+# 2. 管理远端模板（本地模板用 overstand template ...；远端模板用 overstand remote template ...）
+overstand remote template build -H lab -f templates/pi.Overstandfile --as pi
+overstand remote template list -H lab
+# 单独删除远端某个模板：overstand remote template rm -H lab <name>
 
-# 3. 在本机配置 overstand 专用的隔离模型凭证（与 ~/.pi/agent 隔离）
+# 3. 按会话启动远端沙箱（仅当前会话的 ssh overstand / stop / down 自动连该远端，不影响其他本地终端）
+overstand up --remote lab
+ssh overstand "uname -a"
+
+# 4. 在本机配置 overstand 专用的隔离模型凭证，并并发派发远端（或本地）沙箱内 pi 子 Agent
 echo "$ANTHROPIC_API_KEY" | overstand auth set anthropic --key-stdin
-# 或者交互式 OAuth 登录：overstand auth login
-overstand auth status
-
-# 4. 并发派发多个沙箱内 pi 子 Agent（各自独立沙箱，凭证仅驻留 Guest tmpfs，stdout 返回结论）
-overstand agent run --task tests "Run go test -race ./... and summarize any failures." &
-overstand agent run --task bench --work-dir none "Benchmark Redis vs Valkey in /tmp and summarize." &
+overstand agent run -R lab --task tests "Run go test -race ./... and summarize any failures." &
+overstand agent run -R lab --task bench --work-dir none "Benchmark Redis vs Valkey in /tmp and summarize." &
 wait
 
-# 5. 唤醒并继续同一任务的上下文（支持 stopped / archived 自动唤醒）
+# 唤醒续跑同一子任务（已绑定远端路由，无需重复传 -R）
 overstand agent run --task tests --continue "Re-run only the failing package with -v."
 
-# 6. 清理远端不再被引用的历史快照，或清理本客户端在远端的所有沙箱与工作区快照
-overstand workspace prune --dry-run
-overstand remote clean --dry-run
-overstand remote clear --clean
+# 5. 查看与精细清理远端资源（严格按本机 client_id 隔离，绝不误删其他客户端或远端服务端安装）
+overstand remote list -H lab                        # 查看本客户端在远端的沙箱（--all 查看全服）
+overstand remote workspace list -H lab              # 查看远端工作区快照槽位、本地源目录、体积与挂载沙箱
+overstand remote workspace rm -H lab <slot>         # 单独删除某个项目的远端工作区快照槽位
+overstand remote workspace prune -H lab --dry-run   # 回收未引用的历史快照版本
+overstand remote down -H lab --all                  # 销毁本客户端在该远端的所有沙箱
+overstand remote purge -H lab --dry-run             # 一键预览/清空本客户端在该远端的所有沙箱 + 快照
+overstand remote rm lab --purge                     # 清空本客户端在该远端的数据并移除本地主机配置
 ```
 
 查看完整参数与环境变量说明：
@@ -205,7 +214,7 @@ overstand/
 overstand uninstall --dry-run
 
 # 若绑定了远端 KVM 服务器，本地只能清理“本客户端（client_id）”在远端创建的沙箱与工作区快照，绝不会越界卸载远端服务端本身
-overstand remote clean --dry-run
+overstand remote purge --dry-run
 overstand uninstall --clean-remote
 
 # 保留 ~/.local/share/overstand 与 ~/.config/overstand（镜像、模板、SSH 密钥、远端配置与凭证）
