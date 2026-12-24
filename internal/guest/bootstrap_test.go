@@ -88,6 +88,56 @@ func TestParseKernelCmdlineAndAuthorizedKey(t *testing.T) {
 	}
 }
 
+func TestMountlessWorkspaceAndMultiKeyAuthorizedKeys(t *testing.T) {
+	if !IsMountlessWorkspaceTag("none") || !IsMountlessWorkspaceTag("NONE") || !IsMountlessWorkspaceTag("-") {
+		t.Fatalf("expected IsMountlessWorkspaceTag to match 'none' and '-'")
+	}
+	if IsMountlessWorkspaceTag("hostworkspace") {
+		t.Fatalf("did not expect hostworkspace to be mountless")
+	}
+
+	tmp := t.TempDir()
+	wsDir := filepath.Join(tmp, "workspace")
+	cfg := DefaultConfig()
+	cfg.WorkspaceTag = WorkspaceTagNone
+	cfg.WorkspaceDir = wsDir
+
+	if err := SetupWorkspaceOverlay(cfg); err != nil {
+		t.Fatalf("SetupWorkspaceOverlay(none): %v", err)
+	}
+	info, err := os.Stat(wsDir)
+	if err != nil || !info.IsDir() {
+		t.Fatalf("expected standalone workspace directory at %s, err=%v", wsDir, err)
+	}
+
+	keyServer := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIServerKey overstand-server"
+	keyClient := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIClientKey overstand-client"
+	combined := keyServer + "\n" + keyClient + "\n" + keyServer
+	b64 := base64.RawURLEncoding.EncodeToString([]byte(combined))
+
+	parsed := ParseKernelCmdline("overstand.workspace_tag=none overstand.pubkey=" + b64)
+	if !IsMountlessWorkspaceTag(parsed.WorkspaceTag) {
+		t.Fatalf("expected mountless tag, got %q", parsed.WorkspaceTag)
+	}
+
+	rootHome := filepath.Join(tmp, "root")
+	if err := InstallAuthorizedKey(rootHome, parsed.AuthorizedKey); err != nil {
+		t.Fatalf("InstallAuthorizedKey multi: %v", err)
+	}
+	// Re-run with reversed order to verify deduplication.
+	if err := InstallAuthorizedKey(rootHome, keyClient+"\n"+keyServer); err != nil {
+		t.Fatalf("InstallAuthorizedKey multi idempotent: %v", err)
+	}
+	raw, err := os.ReadFile(filepath.Join(rootHome, ".ssh", "authorized_keys"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 2 || lines[0] != keyServer || lines[1] != keyClient {
+		t.Fatalf("expected exact 2 deduplicated keys, got %v", lines)
+	}
+}
+
 func TestParseKernelCmdlineHostTime(t *testing.T) {
 	cfg := ParseKernelCmdline("console=ttyS0 overstand.time=1766420911 overstand.net=user")
 	if cfg.HostTime != 1766420911 {

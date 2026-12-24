@@ -164,16 +164,18 @@ func runUp(ctx context.Context, args []string) error {
 		netMode     = fs.String("net", "user", "Network mode: 'user' (rootless full outbound internet) or 'none' (offline)")
 		idleStop    = fs.String("idle-stop", "", "Auto-stop after inactivity (e.g. '30m', or 'off'; env: OVERSTAND_IDLE_STOP)")
 		idleArchive = fs.String("idle-archive", "", "Auto-archive stopped disk with sparse zstd after duration (e.g. '2h', or 'off'; env: OVERSTAND_IDLE_ARCHIVE)")
-		workDir     = fs.String("work-dir", "", "Host directory to mount read-only under OverlayFS /workspace (default: '.')")
+		workDir     = fs.String("work-dir", "", "Host directory to mount read-only under OverlayFS /workspace (default: '.', or 'none' for standalone disk)")
 		name        = fs.String("name", "", "Optional explicit sandbox name (usually unnecessary; session routing is automatic)")
 		newInst     = fs.Bool("new", false, "Force creating a fresh parallel sandbox with an auto-generated name")
 		recreate    = fs.Bool("recreate", false, "Destroy and recreate the sandbox if already running, stopped, or archived")
 		noWait      = fs.Bool("no-wait", false, "Return immediately after vm.boot without waiting for SSH readiness")
 		timeout     = fs.Duration("timeout", 25*time.Second, "Boot & SSH readiness timeout")
 		pubFlags    multiStringFlag
+		authKeys    multiStringFlag
 	)
 	fs.Var(&pubFlags, "p", "Publish guest port to host: [hostIP:]hostPort:guestPort (repeatable)")
 	fs.Var(&pubFlags, "publish", "Publish guest port to host: [hostIP:]hostPort:guestPort (repeatable)")
+	fs.Var(&authKeys, "authorized-key", "Additional SSH public key line authorized in guest /root/.ssh/authorized_keys (repeatable)")
 
 	fs.Usage = func() {
 		fmt.Fprintf(fs.Output(), `Usage:
@@ -198,7 +200,8 @@ Resources & Networking Flags:
 Lifecycle & Naming Flags:
       --idle-stop <dur|off>   Gracefully stop after inactivity (default: 30m, env: OVERSTAND_IDLE_STOP)
       --idle-archive <dur|off> Sparse-zstd archive after stopped duration (default: 2h, env: OVERSTAND_IDLE_ARCHIVE)
-      --work-dir <dir>        Host directory to mount read-only under /workspace
+      --work-dir <dir|none>   Host directory to mount read-only under /workspace (or "none" for standalone disk)
+      --authorized-key <key>  Extra SSH public key authorized inside the guest (repeatable)
       --recreate              Destroy and recreate the current session's sandbox from a clean image
       --name <name>           Optional explicit sandbox name (connect via: ssh <name>.overstand)
       --new                   Force a brand-new parallel sandbox with an auto-generated name
@@ -261,9 +264,10 @@ Examples:
 	}
 
 	st, err := mgr.Up(ctx, sandbox.UpOptions{
-		Name:            *name,
-		NewInstance:     *newInst,
-		WorkDir:         targetDir,
+		Name:                *name,
+		NewInstance:         *newInst,
+		WorkDir:             targetDir,
+		ExtraAuthorizedKeys: authKeys,
 		Image:           selectedImage,
 		Template:        *template,
 		Recreate:        *recreate,
@@ -285,9 +289,13 @@ Examples:
 	}
 
 	directAlias := sandbox.DirectSSHAlias(st.Name)
+	wsDisplay := st.WorkDir
+	if strings.TrimSpace(wsDisplay) == "" {
+		wsDisplay = "(standalone disk)"
+	}
 	if st.ReusedExisting {
 		fmt.Printf("Sandbox %q already running for %s (connect via: ssh %s or ssh %s; pass --recreate to reset).\n",
-			st.Name, st.WorkDir, st.SSHAlias, directAlias)
+			st.Name, wsDisplay, st.SSHAlias, directAlias)
 		return nil
 	}
 
@@ -310,7 +318,11 @@ Examples:
 	} else {
 		fmt.Printf("  Session  : auto-bound via process ancestry + workspace dir\n")
 	}
-	fmt.Printf("  Workspace: %s -> /workspace (virtio-fs ro + guest OverlayFS)\n", st.WorkDir)
+	if strings.TrimSpace(st.WorkDir) == "" {
+		fmt.Printf("  Workspace: /workspace (standalone disk, no host virtio-fs mount)\n")
+	} else {
+		fmt.Printf("  Workspace: %s -> /workspace (virtio-fs ro + guest OverlayFS)\n", st.WorkDir)
+	}
 	fmt.Printf("  Runtime  : %s (%d vCPU, %d MiB RAM, net=%s)\n", sourceLabel, st.CPUs, st.MemoryMiB, st.NetMode)
 	if len(st.Ports) > 0 {
 		var ps []string
@@ -768,8 +780,12 @@ Flags:
 			}
 			portsStr = strings.Join(ps, ",")
 		}
+		wd := it.WorkDir
+		if strings.TrimSpace(wd) == "" {
+			wd = "(none)"
+		}
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-			it.Name, sandbox.DirectSSHAlias(it.Name), it.Status, idleStr, netMode, portsStr, tpl, it.WorkDir, age)
+			it.Name, sandbox.DirectSSHAlias(it.Name), it.Status, idleStr, netMode, portsStr, tpl, wd, age)
 	}
 	return tw.Flush()
 }

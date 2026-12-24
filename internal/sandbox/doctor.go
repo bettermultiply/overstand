@@ -336,7 +336,9 @@ func (m *Manager) preflightUpError(opts UpOptions) error {
 		opts.CloudHypervisor,
 		"Install with `./scripts/install-deps.sh` (or set OVERSTAND_CH_BIN).",
 	))
-	check(checkVirtiofsd(opts.Virtiofsd))
+	if !IsWorkDirNone(opts.WorkDir) {
+		check(checkVirtiofsd(opts.Virtiofsd))
+	}
 	if _, err := os.Stat(opts.KernelPath); err != nil {
 		missing = append(missing, fmt.Sprintf(
 			"  - Guest kernel (vmlinux): not found at %s\n    Fix: Build once with `sudo ./scripts/build-guest-image.sh`, OR pass --kernel / set OVERSTAND_KERNEL.",

@@ -41,6 +41,9 @@ func CanonicalDir(path string) (string, error) {
 // canonical host workspace directory so multiple project directories can run
 // concurrent sandboxes without colliding or requiring manual --name flags.
 func DeriveInstanceName(workDir string) string {
+	if strings.TrimSpace(workDir) == "" || IsWorkDirNone(workDir) {
+		return "sandbox-standalone"
+	}
 	clean := filepath.Clean(workDir)
 	base := filepath.Base(clean)
 
@@ -170,7 +173,10 @@ func (m *Manager) ResolveInstance(ctx context.Context, opts ResolveOptions) (*In
 		var matches []InstanceState
 		bestLen := -1
 		for i := range candidates {
-			wd := candidates[i].WorkDir
+			wd := strings.TrimSpace(candidates[i].WorkDir)
+			if wd == "" || IsWorkDirNone(wd) {
+				continue
+			}
 			if canonWD, err := CanonicalDir(wd); err == nil {
 				wd = canonWD
 			}
@@ -254,8 +260,8 @@ func isPathWithin(path, root string) bool {
 }
 
 func displayDir(d string) string {
-	if d == "" {
-		return "<unknown>"
+	if strings.TrimSpace(d) == "" {
+		return "(none)"
 	}
 	return d
 }

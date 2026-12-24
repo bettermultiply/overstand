@@ -27,7 +27,7 @@ func main() {
 		ctrlPort   = flag.Uint("ctrl-port", uint(cfg.CtrlVsockPort), "AF_VSOCK port for lifecycle control (graceful poweroff)")
 		netMode    = flag.String("net", cfg.NetMode, "Guest network mode (user | none)")
 		sshdFlag   = flag.String("sshd-addr", cfg.SSHDAddr, "Local sshd TCP address to forward to")
-		tagFlag    = flag.String("workspace-tag", cfg.WorkspaceTag, "virtio-fs tag for read-only host workspace")
+		tagFlag    = flag.String("workspace-tag", cfg.WorkspaceTag, "virtio-fs tag for read-only host workspace (or 'none')")
 		skipMounts = flag.Bool("skip-mounts", false, "Skip filesystem & authorized_keys setup (bridge only)")
 	)
 	flag.Parse()
@@ -51,6 +51,8 @@ func main() {
 
 		if err := guest.SetupWorkspaceOverlay(cfg); err != nil {
 			log.Printf("warning: workspace overlay mount issue: %v", err)
+		} else if guest.IsMountlessWorkspaceTag(cfg.WorkspaceTag) {
+			log.Printf("initialized standalone workspace at %s (no host virtio-fs mount)", cfg.WorkspaceDir)
 		} else {
 			log.Printf("mounted virtio-fs tag=%q (ro) + OverlayFS at %s (preserve_overlay=%v)", cfg.WorkspaceTag, cfg.WorkspaceDir, cfg.PreserveOverlay)
 		}
