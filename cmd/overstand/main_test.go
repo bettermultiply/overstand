@@ -24,27 +24,30 @@ func TestReorderFlagsFirst(t *testing.T) {
 	}
 }
 
-func TestPrintUsageIncludesImageSessionRoutingAndStop(t *testing.T) {
+func TestPrintUsageIncludesImageSessionRoutingStopAndArchive(t *testing.T) {
 	var buf bytes.Buffer
 	printUsage(&buf)
 	out := buf.String()
-	for _, want := range []string{"stop", "--image", "OVERSTAND_IMAGE", "OVERSTAND_SESSION", "PI_SESSION_ID", "CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID"} {
+	for _, want := range []string{"stop", "archive", "--image", "OVERSTAND_IMAGE", "OVERSTAND_SESSION", "PI_SESSION_ID", "CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("expected top-level usage to mention %q, got:\n%s", want, out)
 		}
 	}
 }
 
-func TestUpAndStopHelpReturnsErrHelp(t *testing.T) {
+func TestUpStopAndArchiveHelpReturnsErrHelp(t *testing.T) {
 	if err := runUp(context.Background(), []string{"--help"}); !errors.Is(err, flag.ErrHelp) {
 		t.Fatalf("expected flag.ErrHelp from `up --help`, got %v", err)
 	}
 	if err := runStop(context.Background(), []string{"--help"}); !errors.Is(err, flag.ErrHelp) {
 		t.Fatalf("expected flag.ErrHelp from `stop --help`, got %v", err)
 	}
+	if err := runArchive(context.Background(), []string{"--help"}); !errors.Is(err, flag.ErrHelp) {
+		t.Fatalf("expected flag.ErrHelp from `archive --help`, got %v", err)
+	}
 }
 
-func TestDialAutoWakesStoppedSandboxAndEmitsNoticeToStderrOnly(t *testing.T) {
+func TestDialAutoWakesArchivedSandboxAndEmitsNoticeToStderrOnly(t *testing.T) {
 	tmp := t.TempDir()
 	sockRoot, err := os.MkdirTemp("/tmp", "ost-dial-")
 	if err != nil {
@@ -197,11 +200,11 @@ srv.serve_forever()
 	}
 	defer func() { _ = mgr.Down(ctx, st.Name) }()
 
-	if _, err := mgr.Stop(ctx, st.Name, sandbox.StopOptions{GraceTimeout: 5 * time.Second}); err != nil {
-		t.Fatalf("Stop: %v", err)
+	if _, err := mgr.Archive(ctx, st.Name, sandbox.ArchiveOptions{GraceTimeout: 5 * time.Second, StopIfRunning: true}); err != nil {
+		t.Fatalf("Archive: %v", err)
 	}
 
-	// Capture os.Stdin, os.Stdout, and os.Stderr around runDial.
+	// Capture os.Stdin, os.Stdout, and os.Stderr around runDial waking from archived state.
 	inR, inW, _ := os.Pipe()
 	_ = inW.Close() // immediate EOF on stdin
 	outR, outW, _ := os.Pipe()
@@ -215,7 +218,7 @@ srv.serve_forever()
 	os.Stdin, os.Stdout, os.Stderr = origIn, origOut, origErr
 
 	if dialErr != nil {
-		t.Fatalf("runDial on stopped sandbox: %v", dialErr)
+		t.Fatalf("runDial on archived sandbox: %v", dialErr)
 	}
 
 	var outBuf, errBuf bytes.Buffer
@@ -225,7 +228,7 @@ srv.serve_forever()
 	if outBuf.String() != "SSH-2.0-OpenSSH_Mock\r\n" {
 		t.Fatalf("expected pure SSH banner on stdout without notice pollution, got %q", outBuf.String())
 	}
-	if !strings.Contains(errBuf.String(), "[overstand] notice:") || !strings.Contains(errBuf.String(), "processes and /tmp state are gone") {
-		t.Fatalf("expected restart notice on stderr, got %q", errBuf.String())
+	if !strings.Contains(errBuf.String(), "[overstand] notice:") || !strings.Contains(errBuf.String(), "restarted from archived state") {
+		t.Fatalf("expected archived restart notice on stderr, got %q", errBuf.String())
 	}
 }

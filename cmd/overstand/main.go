@@ -50,6 +50,8 @@ func main() {
 		err = runUp(ctx, args)
 	case "stop":
 		err = runStop(ctx, args)
+	case "archive":
+		err = runArchive(ctx, args)
 	case "down":
 		err = runDown(ctx, args)
 	case "list", "ls":
@@ -99,7 +101,8 @@ Commands:
   doctor    Verify KVM, cloud-hypervisor, virtiofsd, SSH routing, and guest images
   up        Start, wake, or reuse a sandbox (auto-bound to current directory & agent session)
   stop      Gracefully power off a sandbox while preserving its disk & /workspace changes
-  list      List sandboxes (running / stopped), images, ports, and SSH hosts
+  archive   Compress a sandbox disk with sparse-preserving zstd (auto-restores on wake)
+  list      List sandboxes (running / stopped / archived), images, ports, and SSH hosts
   logs      Show guest serial console log for the current session's sandbox
   down      Destroy the current session's sandbox and its disk (or --all)
   env       Print 'export OVERSTAND_INSTANCE=<name>' for manual shell binding
@@ -115,8 +118,9 @@ Common Examples:
   overstand up --image ./custom-rootfs.raw      Start using a local raw ext4 image file
   overstand up --kernel ./vmlinux --rootfs ./rootfs.raw -p 8080:8080
   overstand up --net none                       Start an offline-isolated sandbox
-  ssh overstand "make test"                     Run commands inside your session's sandbox (auto-wakes if stopped)
+  ssh overstand "make test"                     Run commands inside your session's sandbox (auto-wakes if stopped/archived)
   overstand stop                                Gracefully stop VM and free RAM while preserving disk
+  overstand archive                             Gracefully stop (if running) and compress disk with sparse zstd
   overstand down                                Destroy your session's sandbox and delete its disk
 
 Session Auto-Routing (no sandbox names to remember):
@@ -156,7 +160,7 @@ func runUp(ctx context.Context, args []string) error {
 		workDir   = fs.String("work-dir", "", "Host directory to mount read-only under OverlayFS /workspace (default: '.')")
 		name      = fs.String("name", "", "Optional explicit sandbox name (usually unnecessary; session routing is automatic)")
 		newInst   = fs.Bool("new", false, "Force creating a fresh parallel sandbox with an auto-generated name")
-		recreate  = fs.Bool("recreate", false, "Destroy and recreate the sandbox if already running or stopped")
+		recreate  = fs.Bool("recreate", false, "Destroy and recreate the sandbox if already running, stopped, or archived")
 		noWait    = fs.Bool("no-wait", false, "Return immediately after vm.boot without waiting for SSH readiness")
 		timeout   = fs.Duration("timeout", 25*time.Second, "Boot & SSH readiness timeout")
 		pubFlags  multiStringFlag
@@ -390,6 +394,125 @@ Examples:
 	return nil
 }
 
+func runArchive(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("archive", flag.ContinueOnError)
+	fs.SetOutput(os.Stdout)
+	var (
+		name    = fs.String("name", "", "Optional explicit sandbox name (defaults to current session/directory)")
+		all     = fs.Bool("all", false, "Archive all stopped sandboxes (pass --stop to also stop and archive running ones)")
+		stopRun = fs.Bool("stop", false, "With --all, also gracefully stop and archive running sandboxes")
+		level   = fs.Int("level", sandbox.DefaultZstdLevel, "Zstd compression level (1=fastest, 3=default, 9=best)")
+		timeout = fs.Duration("timeout", sandbox.DefaultStopTimeout, "Graceful guest shutdown timeout if running")
+	)
+	fs.Usage = func() {
+		fmt.Fprintf(fs.Output(), `Usage:
+  overstand archive [name] [flags]
+
+Compress a sandbox's disk using sparse-preserving zstd (skipping filesystem holes and
+zeroed 4 KiB blocks on compression, and restoring unallocated holes on decompression).
+If the target sandbox is running, it is gracefully stopped first.
+The next 'ssh overstand' or 'overstand up' transparently decompresses and restarts it.
+
+Flags:
+      --name <name>     Explicit sandbox name to archive
+      --all             Archive all stopped sandboxes
+      --stop            With --all, also gracefully stop and archive running sandboxes
+      --level <n>       Zstd compression level (default: 3)
+      --timeout <dur>   Graceful guest shutdown timeout when stopping (default: 10s)
+
+Examples:
+  overstand archive
+  overstand archive --all
+  overstand archive --all --stop
+`)
+	}
+	boolFlags := map[string]bool{
+		"--all": true, "-all": true,
+		"--stop": true, "-stop": true,
+		"-h": true, "--help": true,
+	}
+	if err := fs.Parse(reorderFlagsFirst(args, boolFlags)); err != nil {
+		return err
+	}
+
+	mgr, err := sandbox.NewDefaultManager()
+	if err != nil {
+		return err
+	}
+
+	if *all {
+		results, err := mgr.ArchiveAll(ctx, sandbox.ArchiveOptions{
+			GraceTimeout:  *timeout,
+			StopIfRunning: *stopRun,
+			ZstdLevel:     *level,
+		})
+		if err != nil {
+			return err
+		}
+		var totalArchive int64
+		for _, r := range results {
+			totalArchive += r.Stats.ArchiveBytes
+		}
+		fmt.Printf("Archived %d sandbox(es) (%s total compressed).\n", len(results), formatBytes(totalArchive))
+		return nil
+	}
+
+	target := *name
+	if target == "" && fs.NArg() > 0 {
+		target = fs.Arg(0)
+	}
+
+	st, err := mgr.ResolveInstance(ctx, sandbox.ResolveOptions{
+		ExplicitTarget:        target,
+		EnvInstance:           os.Getenv("OVERSTAND_INSTANCE"),
+		RunningOnly:           false,
+		DisableSingleFallback: true,
+	})
+	if err != nil {
+		return err
+	}
+
+	res, err := mgr.Archive(ctx, st.Name, sandbox.ArchiveOptions{
+		GraceTimeout:  *timeout,
+		StopIfRunning: true,
+		ZstdLevel:     *level,
+	})
+	if err != nil {
+		return err
+	}
+	if res.AlreadyArchived {
+		fmt.Printf("Sandbox %q (%s) is already archived (%s).\n",
+			res.Instance.Name, res.Instance.WorkDir, formatBytes(res.Stats.ArchiveBytes))
+		return nil
+	}
+	fmt.Printf("Sandbox %q (%s) archived (%s logical, %s allocated -> %s sparse zstd; next `ssh overstand` or `overstand up` will decompress & restart it).\n",
+		res.Instance.Name,
+		res.Instance.WorkDir,
+		formatBytes(res.Stats.LogicalBytes),
+		formatBytes(res.Stats.AllocatedBytes),
+		formatBytes(res.Stats.ArchiveBytes),
+	)
+	return nil
+}
+
+func formatBytes(b int64) string {
+	const (
+		kib = 1024
+		mib = 1024 * kib
+		gib = 1024 * mib
+	)
+	switch {
+	case b >= gib:
+		return fmt.Sprintf("%.1f GiB", float64(b)/float64(gib))
+	case b >= mib:
+		return fmt.Sprintf("%.1f MiB", float64(b)/float64(mib))
+	case b >= kib:
+		return fmt.Sprintf("%.1f KiB", float64(b)/float64(kib))
+	default:
+		return fmt.Sprintf("%d B", b)
+	}
+}
+
 func runDown(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("down", flag.ContinueOnError)
 	fs.SetOutput(os.Stdout)
@@ -479,7 +602,7 @@ func runList(ctx context.Context, args []string) error {
 		fmt.Fprintf(fs.Output(), `Usage:
   overstand list [flags]
 
-List all active and stopped sandboxes along with their SSH hosts, network mode, ports, and images.
+List all running, stopped, and archived sandboxes along with their SSH hosts, network mode, ports, and images.
 
 Flags:
       --json   Output structured JSON
@@ -932,12 +1055,12 @@ Flags:
 
 // runDial is a plumbing subcommand used by OpenSSH ProxyCommand (`overstand dial %h --port 2222`).
 // It supports both `ssh overstand` (session/cwd auto-routed) and `ssh <name>.overstand` (direct routing).
-// If the resolved sandbox is stopped (unless --no-wake is set), runDial automatically restarts it
-// from its preserved disk and emits an explicit notice to stderr without polluting SSH stdout.
+// If the resolved sandbox is stopped or archived (unless --no-wake is set), runDial automatically
+// restores/restarts it and emits an explicit notice to stderr without polluting SSH stdout.
 func runDial(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("dial", flag.ContinueOnError)
 	port := fs.Uint("port", uint(vsock.DefaultSSHVsockPort), "Target guest AF_VSOCK port")
-	noWake := fs.Bool("no-wake", false, "Do not auto-wake a stopped sandbox")
+	noWake := fs.Bool("no-wake", false, "Do not auto-wake a stopped or archived sandbox")
 	boolFlags := map[string]bool{
 		"--no-wake": true, "-no-wake": true,
 		"-h": true, "--help": true,
@@ -967,7 +1090,7 @@ func runDial(ctx context.Context, args []string) error {
 	if !*noWake {
 		st, err = mgr.EnsureRunning(ctx, st.Name, sandbox.WakeOptions{
 			WaitSSH:     true,
-			WaitTimeout: 25 * time.Second,
+			WaitTimeout: 45 * time.Second,
 		})
 		if err != nil {
 			return err
