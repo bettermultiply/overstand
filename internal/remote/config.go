@@ -17,6 +17,7 @@ var aliasRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}$`)
 // HostConfig describes one named remote KVM host entry.
 type HostConfig struct {
 	Host string `json:"host"`
+	Port int    `json:"port,omitempty"`
 	Bin  string `json:"bin,omitempty"`
 }
 
@@ -38,6 +39,7 @@ type Config struct {
 type Target struct {
 	Alias          string `json:"alias,omitempty"`
 	Host           string `json:"host"`
+	Port           int    `json:"port,omitempty"`
 	RemoteBin      string `json:"remote_bin"`
 	ClientID       string `json:"client_id"`
 	RemoteInstance string `json:"remote_instance,omitempty"`
@@ -47,9 +49,18 @@ type Target struct {
 type NamedHost struct {
 	Alias     string `json:"alias"`
 	Host      string `json:"host"`
+	Port      int    `json:"port,omitempty"`
 	RemoteBin string `json:"remote_bin"`
 	IsPrimary bool   `json:"is_primary,omitempty"`
 	IsDefault bool   `json:"is_default,omitempty"`
+}
+
+// ValidatePort checks that port is either 0 (default SSH port) or within 1..65535.
+func ValidatePort(port int) error {
+	if port < 0 || port > 65535 {
+		return fmt.Errorf("invalid SSH port %d (must be between 1 and 65535)", port)
+	}
+	return nil
 }
 
 // ValidateAlias checks that alias is a valid remote host alias and not a reserved keyword.
@@ -112,8 +123,13 @@ func normalizeConfig(cfg *Config) {
 			delete(cfg.Hosts, alias)
 			continue
 		}
+		port := hc.Port
+		if port < 0 || port > 65535 {
+			port = 0
+		}
 		cfg.Hosts[alias] = HostConfig{
 			Host: cleanHost,
+			Port: port,
 			Bin:  strings.TrimSpace(hc.Bin),
 		}
 	}
@@ -177,11 +193,19 @@ func SaveConfig(path string, cfg *Config) error {
 
 // AddOrUpdateHost registers or updates a named remote host in cfg.
 func (cfg *Config) AddOrUpdateHost(alias, sshHost, remoteBin string, makeDefault bool) error {
+	return cfg.AddOrUpdateHostWithPort(alias, sshHost, remoteBin, 0, makeDefault)
+}
+
+// AddOrUpdateHostWithPort registers or updates a named remote host with an optional SSH port in cfg.
+func (cfg *Config) AddOrUpdateHostWithPort(alias, sshHost, remoteBin string, port int, makeDefault bool) error {
 	alias = strings.TrimSpace(alias)
 	if alias == "" {
 		alias = "default"
 	}
 	if err := ValidateAlias(alias); err != nil {
+		return err
+	}
+	if err := ValidatePort(port); err != nil {
 		return err
 	}
 	host := stripSSHScheme(sshHost)
@@ -193,6 +217,7 @@ func (cfg *Config) AddOrUpdateHost(alias, sshHost, remoteBin string, makeDefault
 	}
 	cfg.Hosts[alias] = HostConfig{
 		Host: host,
+		Port: port,
 		Bin:  strings.TrimSpace(remoteBin),
 	}
 	if makeDefault {
@@ -261,6 +286,7 @@ func (cfg *Config) ListHosts() []NamedHost {
 		out = append(out, NamedHost{
 			Alias:     a,
 			Host:      hc.Host,
+			Port:      hc.Port,
 			RemoteBin: ResolveHostBin(hc.Bin),
 			IsDefault: cfg.DefaultHost == a,
 		})
@@ -331,6 +357,7 @@ func ResolveExplicitTarget(configPath, selector string) (*Target, error) {
 			return &Target{
 				Alias:     sel,
 				Host:      hc.Host,
+				Port:      hc.Port,
 				RemoteBin: ResolveHostBin(hc.Bin),
 				ClientID:  clientID,
 			}, nil
@@ -356,6 +383,7 @@ func ResolveExplicitTarget(configPath, selector string) (*Target, error) {
 			return &Target{
 				Alias:     pick,
 				Host:      hc.Host,
+				Port:      hc.Port,
 				RemoteBin: ResolveHostBin(hc.Bin),
 				ClientID:  clientID,
 			}, nil

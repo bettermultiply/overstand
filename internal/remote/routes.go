@@ -26,6 +26,7 @@ var upSandboxNameRe = regexp.MustCompile(`(?m)^Sandbox "([^"]+)" `)
 type SessionRoute struct {
 	HostAlias      string                  `json:"host_alias,omitempty"`
 	Host           string                  `json:"host"`
+	Port           int                     `json:"port,omitempty"`
 	RemoteBin      string                  `json:"remote_bin,omitempty"`
 	ClientID       string                  `json:"client_id,omitempty"`
 	RemoteInstance string                  `json:"remote_instance,omitempty"`
@@ -44,6 +45,7 @@ func (r SessionRoute) target(fallbackClientID string) Target {
 	return Target{
 		Alias:          r.HostAlias,
 		Host:           r.Host,
+		Port:           r.Port,
 		RemoteBin:      ResolveHostBin(r.RemoteBin),
 		ClientID:       cid,
 		RemoteInstance: strings.TrimSpace(r.RemoteInstance),

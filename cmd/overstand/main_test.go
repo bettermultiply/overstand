@@ -563,3 +563,59 @@ func TestForwardLifecycleEnvBindsMatchedRemoteInstance(t *testing.T) {
 		t.Fatalf("expected empty OVERSTAND_INSTANCE when --all is set, got %q", env["OVERSTAND_INSTANCE"])
 	}
 }
+
+func TestRemoteAddBootstrapDoesNotPersistPersonalKey(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "cfg", "config.json")
+	stateRoot := filepath.Join(tmp, "state")
+	t.Setenv("OVERSTAND_CONFIG", cfgPath)
+	t.Setenv("OVERSTAND_HOME", stateRoot)
+	t.Setenv("OVERSTAND_SSH_CONFIG", filepath.Join(tmp, "ssh_config"))
+	t.Setenv("OVERSTAND_SSH_MUX", "0")
+
+	personalKey := filepath.Join(tmp, "my_secret_personal_ed25519")
+	if err := os.WriteFile(personalKey, []byte("fake-personal-key"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	argsLog := filepath.Join(tmp, "ssh_args.log")
+	mockSSH := filepath.Join(tmp, "mock-ssh.py")
+	script := `#!/usr/bin/env python3
+import sys
+with open(` + `"` + argsLog + `"` + `, "a") as f:
+    f.write(" ".join(sys.argv[1:]) + "\n")
+sys.exit(0)
+`
+	if err := os.WriteFile(mockSSH, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OVERSTAND_SSH_BIN", mockSSH)
+
+	if err := runRemoteAddOrSet(context.Background(), cfgPath, []string{"lab", "dev@kvm-lab", "-i", personalKey, "-p", "22022"}, true); err != nil {
+		t.Fatalf("runRemoteAddOrSet: %v", err)
+	}
+
+	rawCfg, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("read config.json: %v", err)
+	}
+	if strings.Contains(string(rawCfg), personalKey) || strings.Contains(string(rawCfg), "my_secret_personal_ed25519") {
+		t.Fatalf("personal identity key path must NEVER be persisted in config.json:\n%s", string(rawCfg))
+	}
+	cfg, err := remote.LoadConfig(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Hosts["lab"].Port != 22022 {
+		t.Fatalf("expected persisted port 22022, got %+v", cfg.Hosts["lab"])
+	}
+
+	rawLog, _ := os.ReadFile(argsLog)
+	if !strings.Contains(string(rawLog), "-i "+personalKey) || !strings.Contains(string(rawLog), "-p 22022") {
+		t.Fatalf("expected interactive bootstrap SSH to use -i and -p, got:\n%s", string(rawLog))
+	}
+	if !strings.Contains(string(rawLog), "overstand-client:") {
+		t.Fatalf("expected managed public key comment overstand-client:, got:\n%s", string(rawLog))
+	}
+}
+

@@ -674,17 +674,26 @@ func (m *Manager) RunNetDaemon(ctx context.Context, nameOrHost string) error {
 	}
 }
 
+func virtiofsdSupportsReadonly(helpText string) bool {
+	return strings.Contains(helpText, "--readonly")
+}
+
 func buildVirtiofsdArgs(binPath, sockPath, sharedDir, sandboxMode string) []string {
 	out, _ := exec.Command(binPath, "--help").CombinedOutput()
 	helpText := string(out)
 	if strings.Contains(helpText, "--shared-dir") {
-		return []string{
+		args := []string{
 			"--socket-path", sockPath,
 			"--shared-dir", sharedDir,
-			"--readonly",
+		}
+		if virtiofsdSupportsReadonly(helpText) {
+			args = append(args, "--readonly")
+		}
+		args = append(args,
 			"--cache", "auto",
 			"--sandbox", sandboxMode,
-		}
+		)
+		return args
 	}
 	opts := fmt.Sprintf("source=%s,cache=auto", sharedDir)
 	if sandboxMode == "none" || sandboxMode == "chroot" {
@@ -696,7 +705,7 @@ func buildVirtiofsdArgs(binPath, sockPath, sharedDir, sandboxMode string) []stri
 		"--socket-path=" + sockPath,
 		"-o", opts,
 	}
-	if strings.Contains(helpText, "--readonly") {
+	if virtiofsdSupportsReadonly(helpText) {
 		args = append(args, "--readonly")
 	}
 	return args

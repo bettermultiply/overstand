@@ -283,11 +283,15 @@ func checkVirtiofsd(bin string) CheckResult {
 		bin,
 		"Install with `./scripts/install-deps.sh` (or set OVERSTAND_VIRTIOFSD_BIN=/path/to/virtiofsd).",
 	)
-	if base.Status != "pass" || os.Geteuid() == 0 {
+	if base.Status != "pass" {
+		return base
+	}
+	info, err := os.Stat(base.Detail)
+	if err != nil || info.Mode()&0o111 == 0 {
 		return base
 	}
 	// Legacy QEMU C virtiofsd calls setgroups() unconditionally and fails with EPERM for non-root users.
-	if info, err := os.Stat(base.Detail); err == nil && info.Mode()&0o111 != 0 {
+	if os.Geteuid() != 0 {
 		out, _ := exec.Command(base.Detail, "--version").CombinedOutput()
 		if strings.Contains(string(out), "setgroups() failed") {
 			return CheckResult{
@@ -297,6 +301,21 @@ func checkVirtiofsd(bin string) CheckResult {
 				Detail:      fmt.Sprintf("legacy QEMU C virtiofsd (%s) cannot run as non-root (setgroups EPERM)", base.Detail),
 				Remediation: "Install modern Rust virtiofsd (`sudo apt-get install -y virtiofsd` on Ubuntu 24.04+/Debian 13+, or `cargo install virtiofsd` and set OVERSTAND_VIRTIOFSD_BIN).",
 			}
+		}
+	}
+	helpOut, _ := exec.Command(base.Detail, "--help").CombinedOutput()
+	helpText := strings.TrimSpace(string(helpOut))
+	if virtiofsdSupportsReadonly(helpText) {
+		base.Detail = fmt.Sprintf("%s (host --readonly supported)", base.Detail)
+		return base
+	}
+	if helpText != "" {
+		return CheckResult{
+			ID:          "virtiofsd",
+			Name:        "virtiofsd (read-only host mount)",
+			Status:      "warn",
+			Detail:      fmt.Sprintf("%s does not support host-side --readonly; currently relying on guest OverlayFS read-only mount only", base.Detail),
+			Remediation: "Upgrade to virtiofsd >= 1.13 for host-side hard read-only isolation (e.g. from upstream releases or `cargo install virtiofsd` and set OVERSTAND_VIRTIOFSD_BIN).",
 		}
 	}
 	return base

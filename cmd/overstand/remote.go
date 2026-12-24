@@ -32,10 +32,10 @@ func runRemote(ctx context.Context, args []string) error {
 
 	switch sub {
 	case "add":
-		return runRemoteAddOrSet(cfgPath, rest, true)
+		return runRemoteAddOrSet(ctx, cfgPath, rest, true)
 
 	case "set":
-		return runRemoteAddOrSet(cfgPath, rest, false)
+		return runRemoteAddOrSet(ctx, cfgPath, rest, false)
 
 	case "use":
 		return runRemoteUse(cfgPath, rest)
@@ -111,28 +111,82 @@ func runRemote(ctx context.Context, args []string) error {
 	case "purge", "clean":
 		return runRemotePurge(ctx, cfgPath, rest)
 
+	case "upgrade", "update":
+		return runRemoteUpgrade(ctx, cfgPath, rest)
+
 	default:
 		printRemoteUsage(os.Stderr)
 		return fmt.Errorf("unknown remote subcommand %q", sub)
 	}
 }
 
-func runRemoteAddOrSet(cfgPath string, args []string, requireAlias bool) error {
+func isInteractiveStdin() bool {
+	fi, err := os.Stdin.Stat()
+	if err != nil {
+		return false
+	}
+	return (fi.Mode() & os.ModeCharDevice) != 0
+}
+
+func runRemoteAddOrSet(ctx context.Context, cfgPath string, args []string, requireAlias bool) error {
 	fs := flag.NewFlagSet("remote set", flag.ContinueOnError)
 	fs.SetOutput(os.Stdout)
 	remoteBin := fs.String("bin", "", "Optional custom path to overstand on the remote host (auto-detects PATH, ~/.local/bin, /usr/local/bin)")
+	identityShort := fs.String("i", "", "One-time private key path used ONLY during this add/set to bootstrap overstand's passwordless key (never stored)")
+	identityLong := fs.String("identity", "", "Alias for -i (never stored in config.json)")
+	portShort := fs.Int("p", 0, "Remote SSH port (1..65535)")
+	portLong := fs.Int("port", 0, "Alias for -p")
+	noBootstrap := fs.Bool("no-bootstrap", false, "Skip connecting to the remote host to install overstand's managed public key")
 	makeDefault := fs.Bool("default", false, "Make this remote host the default target for bare `overstand up` (useful on macOS / non-KVM laptops)")
 	fs.Usage = func() { printRemoteUsage(fs.Output()) }
-	boolFlags := map[string]bool{"--default": true, "-default": true, "-h": true, "--help": true}
+	boolFlags := map[string]bool{
+		"--default": true, "-default": true,
+		"--no-bootstrap": true, "-no-bootstrap": true,
+		"-h": true, "--help": true,
+	}
 	if err := fs.Parse(reorderFlagsFirst(args, boolFlags)); err != nil {
 		return err
+	}
+
+	bootstrapKey := strings.TrimSpace(*identityShort)
+	if idL := strings.TrimSpace(*identityLong); idL != "" {
+		if bootstrapKey != "" && bootstrapKey != idL {
+			return fmt.Errorf("cannot specify conflicting -i %q and --identity %q", bootstrapKey, idL)
+		}
+		bootstrapKey = idL
+	}
+	port := *portShort
+	if *portLong != 0 {
+		if port != 0 && port != *portLong {
+			return fmt.Errorf("cannot specify conflicting -p %d and --port %d", port, *portLong)
+		}
+		port = *portLong
+	}
+	portExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "p" || f.Name == "port" {
+			portExplicit = true
+		}
+	})
+	if portExplicit {
+		if port < 1 || port > 65535 {
+			return fmt.Errorf("invalid SSH port %d (must be between 1 and 65535)", port)
+		}
+	}
+
+	if bootstrapKey != "" {
+		expanded := remote.ExpandTildePath(bootstrapKey)
+		if info, err := os.Stat(expanded); err != nil || info.IsDir() {
+			return fmt.Errorf("bootstrap identity file %q not found or not a regular file", bootstrapKey)
+		}
+		bootstrapKey = expanded
 	}
 
 	var alias, host string
 	switch fs.NArg() {
 	case 1:
 		if requireAlias {
-			return fmt.Errorf("usage: overstand remote add <alias> <user@host> [--bin <path>] [--default]")
+			return fmt.Errorf("usage: overstand remote add <alias> <user@host> [-i <key>] [-p <port>] [--bin <path>] [--default] [--no-bootstrap]")
 		}
 		alias = "default"
 		host = fs.Arg(0)
@@ -141,16 +195,22 @@ func runRemoteAddOrSet(cfgPath string, args []string, requireAlias bool) error {
 		host = fs.Arg(1)
 	default:
 		if requireAlias {
-			return fmt.Errorf("usage: overstand remote add <alias> <user@host> [--bin <path>] [--default]")
+			return fmt.Errorf("usage: overstand remote add <alias> <user@host> [-i <key>] [-p <port>] [--bin <path>] [--default] [--no-bootstrap]")
 		}
-		return fmt.Errorf("usage: overstand remote set [<alias>] <user@host> [--bin <path>] [--default]")
+		return fmt.Errorf("usage: overstand remote set [<alias>] <user@host> [-i <key>] [-p <port>] [--bin <path>] [--default] [--no-bootstrap]")
 	}
 
 	cfg, err := remote.LoadConfig(cfgPath)
 	if err != nil {
 		return err
 	}
-	if err := cfg.AddOrUpdateHost(alias, host, *remoteBin, *makeDefault); err != nil {
+	// Preserve existing port if caller runs `remote set` without specifying -p.
+	if !portExplicit {
+		if existing, ok := cfg.Hosts[alias]; ok && existing.Port > 0 {
+			port = existing.Port
+		}
+	}
+	if err := cfg.AddOrUpdateHostWithPort(alias, host, *remoteBin, port, *makeDefault); err != nil {
 		return err
 	}
 	if strings.TrimSpace(cfg.ClientID) == "" {
@@ -162,18 +222,61 @@ func runRemoteAddOrSet(cfgPath string, args []string, requireAlias bool) error {
 		return err
 	}
 	if strings.TrimSpace(cfg.ClientID) == "" {
-		_, _ = remote.EnsureClientID(cfgPath)
+		if id, idErr := remote.EnsureClientID(cfgPath); idErr == nil && id != "" {
+			cfg.ClientID = id
+		}
 	}
 	if mgr, err := sandbox.NewDefaultManager(); err == nil {
 		_, _ = remote.EnsureLocalClientSSH(mgr, "")
 	}
 
 	hc := cfg.Hosts[alias]
+	tgt := remote.Target{
+		Alias:     alias,
+		Host:      hc.Host,
+		Port:      hc.Port,
+		RemoteBin: remote.ResolveHostBin(hc.Bin),
+		ClientID:  cfg.ClientID,
+	}
+
+	bootstrapped := false
+	if !*noBootstrap {
+		if bootstrapKey != "" {
+			_, pubLine, keyErr := remote.EnsureManagedKeypair(cfgPath, cfg.ClientID)
+			if keyErr != nil {
+				return fmt.Errorf("prepare managed remote SSH keypair: %w", keyErr)
+			}
+			fmt.Printf("Bootstrapping overstand's dedicated passwordless SSH key on %s...\n", hc.Host)
+			if err := remote.BootstrapManagedKey(ctx, tgt, bootstrapKey, pubLine); err != nil {
+				return err
+			}
+			bootstrapped = true
+		} else if isInteractiveStdin() {
+			_, pubLine, keyErr := remote.EnsureManagedKeypair(cfgPath, cfg.ClientID)
+			if keyErr == nil {
+				if ok, probeErr := remote.ProbeSSHAuth(ctx, tgt); !ok && strings.Contains(strings.ToLower(probeErr), "permission denied") {
+					fmt.Printf("Passwordless SSH probe failed for %s; bootstrapping overstand's dedicated SSH key...\n", hc.Host)
+					if err := remote.BootstrapManagedKey(ctx, tgt, "", pubLine); err != nil {
+						return err
+					}
+					bootstrapped = true
+				}
+			}
+		}
+	}
+
 	modeNote := "top-level commands remain local by default; use `overstand up --remote` or `overstand remote ...`"
 	if cfg.DefaultHost == alias {
 		modeNote = "marked as default host for `overstand up/list/doctor/template` (use `--local` or `overstand remote use local` for local execution)"
 	}
-	fmt.Printf("Configured remote host [%s]: %s (bin: %s)\n", alias, hc.Host, remote.ResolveHostBin(hc.Bin))
+	portNote := ""
+	if hc.Port > 0 {
+		portNote = fmt.Sprintf(", port: %d", hc.Port)
+	}
+	fmt.Printf("Configured remote host [%s]: %s (bin: %s%s)\n", alias, hc.Host, remote.ResolveHostBin(hc.Bin), portNote)
+	if bootstrapped {
+		fmt.Printf("  Auth : dedicated passwordless key installed on %s (managed at %s)\n", hc.Host, remote.ManagedPrivateKeyPath(cfgPath))
+	}
 	fmt.Printf("  Mode : %s\n", modeNote)
 	fmt.Printf("  Check: overstand remote doctor -H %s\n", alias)
 	return nil
@@ -280,7 +383,11 @@ func runRemoteShow(cfgPath string, args []string) error {
 		if h.IsDefault {
 			roleStr = "default-up"
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", h.Alias, h.Host, h.RemoteBin, roleStr)
+		hostDisplay := h.Host
+		if h.Port > 0 {
+			hostDisplay = fmt.Sprintf("%s:%d", h.Host, h.Port)
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", h.Alias, hostDisplay, h.RemoteBin, roleStr)
 	}
 	if err := tw.Flush(); err != nil {
 		return err
@@ -376,6 +483,7 @@ func runRemoteRemoveHost(ctx context.Context, cfgPath string, args []string) err
 			tgt := remote.Target{
 				Alias:     a,
 				Host:      hc.Host,
+				Port:      hc.Port,
 				RemoteBin: remote.ResolveHostBin(hc.Bin),
 				ClientID:  clientID,
 			}
@@ -384,6 +492,13 @@ func runRemoteRemoveHost(ctx context.Context, cfgPath string, args []string) err
 				return err
 			}
 			printRemoteCleanSummary(os.Stdout, tgt.Host, rep)
+			if !*dryRun {
+				if keyErr := remote.RemoveManagedKeyFromRemote(ctx, cfgPath, tgt); keyErr != nil {
+					fmt.Fprintf(os.Stderr, "warning: %v\n", keyErr)
+				} else {
+					fmt.Printf("Removed managed overstand public key (client %s) from %s:~/.ssh/authorized_keys (if present).\n", clientID, tgt.Host)
+				}
+			}
 		}
 		if *dryRun {
 			fmt.Printf("[dry-run] Would remove remote host [%s] (%s) from local configuration.\n", a, hc.Host)
@@ -685,6 +800,46 @@ func runRemotePurge(ctx context.Context, cfgPath string, args []string) error {
 	return nil
 }
 
+func runRemoteUpgrade(ctx context.Context, cfgPath string, args []string) error {
+	hostSel, rest, err := extractRemoteHostFlag(args)
+	if err != nil {
+		return err
+	}
+	fs := flag.NewFlagSet("remote upgrade", flag.ContinueOnError)
+	fs.SetOutput(os.Stdout)
+	asJSON := fs.Bool("json", false, "Output structured JSON report")
+	fs.Usage = func() { printRemoteUsage(fs.Output()) }
+	boolFlags := map[string]bool{"--json": true, "-json": true, "-h": true, "--help": true}
+	if err := fs.Parse(reorderFlagsFirst(rest, boolFlags)); err != nil {
+		return err
+	}
+	target, err := remote.ResolveExplicitTarget(cfgPath, hostSel)
+	if err != nil {
+		return err
+	}
+	rep, err := remote.UpgradeRemote(ctx, *target, "", "", "")
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(rep)
+	}
+	before := rep.BeforeVersion
+	if before == "" {
+		before = "(not installed / unknown)"
+	}
+	after := rep.AfterVersion
+	if after == "" {
+		after = "(unknown)"
+	}
+	fmt.Printf("Upgraded remote overstand on %s (%s) [%s/%s]:\n", rep.Host, rep.RemotePath, rep.OS, rep.Arch)
+	fmt.Printf("  Before: %s\n", before)
+	fmt.Printf("  After : %s\n", after)
+	return nil
+}
+
 // extractRemoteHostFlag strips `-H <host>` / `--host <host>` anywhere in args so subcommands
 // accept `-H` either before or after subcommand arguments.
 func extractRemoteHostFlag(args []string) (host string, rest []string, err error) {
@@ -735,12 +890,13 @@ func printRemoteCleanSummary(w io.Writer, host string, report *sandbox.ClientCle
 func printRemoteUsage(w io.Writer) {
 	fmt.Fprintf(w, `Usage:
   # 1. Manage remote Linux KVM host connections (supports multiple named hosts)
-  overstand remote add <alias> <user@host> [--bin <path>] [--default]
-  overstand remote set [<alias>] <user@host> [--bin <path>] [--default]
+  overstand remote add <alias> <user@host> [-i <key>] [-p <port>] [--bin <path>] [--default] [--no-bootstrap]
+  overstand remote set [<alias>] <user@host> [-i <key>] [-p <port>] [--bin <path>] [--default] [--no-bootstrap]
   overstand remote use <alias | local>
   overstand remote show [--json]
   overstand remote rm [<alias>] [--purge] [--dry-run]
   overstand remote doctor [-H <alias>] [--json] [--template <name>]
+  overstand remote upgrade [-H <alias>] [--json]
 
   # 2. Manage remote sandboxes (pass -H <alias> when multiple hosts are configured)
   overstand up --remote [<alias>] [flags]
@@ -757,9 +913,15 @@ func printRemoteUsage(w io.Writer) {
   # 4. One-shot purge of this client's remote sandboxes & workspace snapshots
   overstand remote purge [-H <alias>] [--dry-run] [--json]
 
+Notes:
+  - Passing '-i <private-key>' to 'remote add/set' uses that key ONCE in your terminal
+    to install overstand's dedicated passwordless Ed25519 key (~/.config/overstand/ssh/id_ed25519).
+    Your personal key path and passphrase are never stored or exposed to AI agents.
+  - 'overstand remote upgrade' atomically replaces the remote overstand binary (no ETXTBSY).
+
 Local vs. Remote Separation:
   - Top-level 'overstand template', 'overstand list', 'overstand doctor', and 'overstand uninstall'
-    ALWAYS operate on your local machine.
+    ALWAYS operate on your local machine unless a '--default' remote host is configured.
   - 'overstand up' runs locally by default unless '--remote [alias]' ('-R') is passed (or a host
     was explicitly marked '--default' for non-KVM clients like macOS).
   - Once a terminal/agent session starts a remote sandbox with 'overstand up --remote', subsequent
@@ -1080,7 +1242,13 @@ func runRemoteDoctor(ctx context.Context, target remote.Target, args []string) e
 		enc.SetIndent("", "  ")
 		_ = enc.Encode(report)
 	} else {
-		fmt.Print(sandbox.FormatDoctorReport(report))
+		isDefault := false
+		if cfgPath, cfgErr := remote.DefaultConfigPath(); cfgErr == nil {
+			if cfg, loadErr := remote.LoadConfig(cfgPath); loadErr == nil && target.Alias != "" && cfg.DefaultHost == target.Alias {
+				isDefault = true
+			}
+		}
+		fmt.Print(remote.FormatRemoteDoctorReport(report, target, isDefault))
 	}
 	if !report.OK {
 		os.Exit(1)
@@ -1194,6 +1362,7 @@ func runRemoteUp(ctx context.Context, mgr *sandbox.Manager, target remote.Target
 	_ = remote.UpsertSessionRoute(mgr.StateRoot, remote.SessionRoute{
 		HostAlias:      target.Alias,
 		Host:           target.Host,
+		Port:           target.Port,
 		RemoteBin:      target.RemoteBin,
 		ClientID:       target.ClientID,
 		RemoteInstance: remoteInst,

@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/bettermultiply/overstand/internal/sandbox"
@@ -38,6 +39,21 @@ func SSHBinary() string {
 	return "ssh"
 }
 
+// SSHTargetArgs returns per-target SSH flags: optional `-p <port>` and, when the
+// managed passwordless remote key exists locally, `-o IdentityFile=<path>`.
+// IdentitiesOnly is intentionally NOT set so hosts not yet bootstrapped can still
+// fall back smoothly to the user's default keys or ssh-agent.
+func SSHTargetArgs(target Target) []string {
+	var args []string
+	if target.Port > 0 {
+		args = append(args, "-p", strconv.Itoa(target.Port))
+	}
+	if keyPath := ManagedSSHKeyPath(); keyPath != "" {
+		args = append(args, "-o", "IdentityFile="+keyPath)
+	}
+	return args
+}
+
 // sshMuxEnabled reports whether outer SSH ControlMaster multiplexing is enabled
 // for client -> remote KVM host connections (enabled by default; disable with OVERSTAND_SSH_MUX=0).
 // Inner `Host overstand *.overstand` connections remain ControlMaster=no to prevent
@@ -54,7 +70,7 @@ func sshMuxEnabled() bool {
 
 // sshMuxSocketPath returns a short Unix socket path (< 90 bytes) for outer SSH
 // connection multiplexing to a specific remote KVM host.
-func sshMuxSocketPath(host string) (string, error) {
+func sshMuxSocketPath(hostKey string) (string, error) {
 	baseDir := filepath.Join("/tmp", fmt.Sprintf("overstand-%d", os.Getuid()), "mux")
 	if rt := strings.TrimSpace(os.Getenv("OVERSTAND_RUNTIME_DIR")); rt != "" {
 		cand := filepath.Join(rt, "mux")
@@ -65,7 +81,7 @@ func sshMuxSocketPath(host string) (string, error) {
 	if err := os.MkdirAll(baseDir, 0o700); err != nil {
 		return "", err
 	}
-	sum := sha256.Sum256([]byte(strings.TrimSpace(host)))
+	sum := sha256.Sum256([]byte(strings.TrimSpace(hostKey)))
 	return filepath.Join(baseDir, hex.EncodeToString(sum[:])[:12]+".sock"), nil
 }
 
@@ -86,11 +102,32 @@ func SSHMuxArgs(host string) []string {
 	}
 }
 
+// SSHMuxArgsForTarget returns ControlMaster flags keyed by host and optional port.
+func SSHMuxArgsForTarget(target Target) []string {
+	key := strings.TrimSpace(target.Host)
+	if key == "" {
+		return nil
+	}
+	if target.Port > 0 {
+		key = fmt.Sprintf("%s:%d", key, target.Port)
+	}
+	return SSHMuxArgs(key)
+}
+
 // SSHRsyncCommand formats the `-e` remote shell command passed to rsync, reusing
 // outer SSH multiplexing when enabled.
 func SSHRsyncCommand(host string) string {
+	return SSHRsyncCommandForTarget(Target{Host: host})
+}
+
+// SSHRsyncCommandForTarget formats the `-e` remote shell command passed to rsync
+// including optional `-p <port>`, managed IdentityFile, and outer SSH multiplexing.
+func SSHRsyncCommandForTarget(target Target) string {
 	parts := []string{ShellQuote(SSHBinary())}
-	for _, a := range SSHMuxArgs(host) {
+	for _, a := range SSHTargetArgs(target) {
+		parts = append(parts, ShellQuote(a))
+	}
+	for _, a := range SSHMuxArgsForTarget(target) {
 		parts = append(parts, ShellQuote(a))
 	}
 	if len(parts) == 1 {
@@ -258,7 +295,8 @@ func RunCommand(ctx context.Context, opts ExecOptions) error {
 	if opts.Stdin == nil {
 		sshArgs = append(sshArgs, "-n")
 	}
-	sshArgs = append(sshArgs, SSHMuxArgs(opts.Target.Host)...)
+	sshArgs = append(sshArgs, SSHTargetArgs(opts.Target)...)
+	sshArgs = append(sshArgs, SSHMuxArgsForTarget(opts.Target)...)
 	if opts.Batch {
 		sshArgs = append(sshArgs, "-o", "BatchMode=yes", "-o", "ConnectTimeout=8")
 	}
@@ -420,7 +458,7 @@ func DoctorRemote(ctx context.Context, mgr *sandbox.Manager, target Target, temp
 			Name:        fmt.Sprintf("Remote host (%s)", target.Host),
 			Status:      "fail",
 			Detail:      detail,
-			Remediation: fmt.Sprintf("Verify passwordless SSH and that overstand is installed on %s (`/usr/local/bin` or `~/.local/bin`), or clear with `overstand remote clear`.", target.Host),
+			Remediation: DiagnoseRemoteDoctorError(ctx, target, string(stderr), err),
 		})
 		return report
 	}
@@ -438,4 +476,41 @@ func DoctorRemote(ctx context.Context, mgr *sandbox.Manager, target Target, temp
 	}
 	report.Templates = remoteReport.Templates
 	return report
+}
+
+// FormatRemoteDoctorReport renders a remote DoctorReport with accurate remote
+// next-step and re-run commands based on whether target is the default host.
+func FormatRemoteDoctorReport(r *sandbox.DoctorReport, target Target, isDefaultHost bool) string {
+	var b strings.Builder
+	for _, c := range r.Checks {
+		tag := "PASS"
+		switch c.Status {
+		case "warn":
+			tag = "WARN"
+		case "fail":
+			tag = "FAIL"
+		}
+		fmt.Fprintf(&b, "[%s] %-32s %s\n", tag, c.Name, c.Detail)
+		if c.Remediation != "" {
+			fmt.Fprintf(&b, "       Fix: %s\n", c.Remediation)
+		}
+	}
+	sel := strings.TrimSpace(target.Alias)
+	if sel == "" {
+		sel = strings.TrimSpace(target.Host)
+	}
+	if r.OK {
+		if isDefaultHost {
+			b.WriteString("\nAll prerequisites satisfied. Run `overstand up` to start a sandbox, then `ssh overstand`.\n")
+		} else {
+			fmt.Fprintf(&b, "\nAll prerequisites satisfied. Run `overstand up -R %s` (or `overstand remote use %s` then `overstand up`) to start a sandbox, then `ssh overstand`.\n", sel, sel)
+		}
+	} else {
+		if isDefaultHost {
+			b.WriteString("\nSome prerequisites are missing. Resolve the [FAIL] items above, then re-run `overstand doctor`.\n")
+		} else {
+			fmt.Fprintf(&b, "\nSome prerequisites are missing. Resolve the [FAIL] items above, then re-run `overstand remote doctor -H %s`.\n", sel)
+		}
+	}
+	return b.String()
 }
