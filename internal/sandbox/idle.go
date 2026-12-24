@@ -22,8 +22,9 @@ const (
 	// before its disk is compressed into sparse zstd storage.
 	DefaultIdleArchive = 2 * time.Hour
 
-	// DefaultWatchInterval is how often `overstand gc --watch` checks idle thresholds.
-	DefaultWatchInterval = 30 * time.Second
+	// DefaultWatchInterval is the maximum poll cap for `overstand gc --watch`; shorter
+	// per-instance idle-stop / idle-archive deadlines wake the timer earlier automatically.
+	DefaultWatchInterval = 2 * time.Second
 )
 
 // GCOptions configures an idle sandbox lifecycle sweep (`running -> stopped -> archived`).
@@ -361,11 +362,65 @@ func (m *Manager) hasPendingIdleWork(items []InstanceStatus) bool {
 	return false
 }
 
-// RunGCWatch runs a single-instance background idle reaper for m.StateRoot and
-// self-terminates automatically once all sandboxes are archived or destroyed.
-func (m *Manager) RunGCWatch(ctx context.Context, interval time.Duration) error {
-	if interval <= 0 {
-		interval = DefaultWatchInterval
+// nextGCDelay computes how long RunGCWatch should sleep until the earliest sandbox
+// becomes due for `running -> stopped` or `stopped -> archived`, bounded by maxInterval
+// so newly launched sandboxes with short thresholds are also picked up promptly.
+func (m *Manager) nextGCDelay(items []InstanceStatus, now time.Time, maxInterval time.Duration) time.Duration {
+	if maxInterval <= 0 {
+		maxInterval = DefaultWatchInterval
+	}
+	delay := maxInterval
+	const minDelay = 100 * time.Millisecond
+	if delay < minDelay {
+		return delay
+	}
+
+	for _, it := range items {
+		switch it.Status {
+		case "running":
+			stopAfter, err := resolveEffectiveThreshold("", it.IdleStop, "OVERSTAND_IDLE_STOP", DefaultIdleStop)
+			if err != nil || stopAfter <= 0 {
+				continue
+			}
+			var rem time.Duration
+			if it.ActiveSessions > 0 {
+				rem = stopAfter
+			} else {
+				rem = stopAfter - now.Sub(it.LastActiveAt)
+			}
+			if rem < minDelay {
+				rem = minDelay
+			}
+			if rem < delay {
+				delay = rem
+			}
+		case "stopped":
+			archAfter, err := resolveEffectiveThreshold("", it.IdleArchive, "OVERSTAND_IDLE_ARCHIVE", DefaultIdleArchive)
+			if err != nil || archAfter <= 0 {
+				continue
+			}
+			stoppedSince := it.LastActiveAt
+			if it.StoppedAt != nil && it.StoppedAt.After(stoppedSince) {
+				stoppedSince = *it.StoppedAt
+			}
+			rem := archAfter - now.Sub(stoppedSince)
+			if rem < minDelay {
+				rem = minDelay
+			}
+			if rem < delay {
+				delay = rem
+			}
+		}
+	}
+	return delay
+}
+
+// RunGCWatch runs a single-instance background idle reaper for m.StateRoot using
+// deadline-aware timers, and self-terminates automatically once all sandboxes are
+// archived or destroyed.
+func (m *Manager) RunGCWatch(ctx context.Context, maxInterval time.Duration) error {
+	if maxInterval <= 0 {
+		maxInterval = DefaultWatchInterval
 	}
 	lockFile, acquired, err := tryExclusiveLockFile(m.gcWatchLockFile())
 	if err != nil {
@@ -381,28 +436,38 @@ func (m *Manager) RunGCWatch(ctx context.Context, interval time.Duration) error 
 	_ = os.WriteFile(pidPath, []byte(strconv.Itoa(os.Getpid())+"\n"), 0o600)
 	defer func() { _ = os.Remove(pidPath) }()
 
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+	timer := time.NewTimer(0)
+	defer timer.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
-		case <-ticker.C:
+		case <-timer.C:
 			if _, err := os.Stat(m.StateRoot); os.IsNotExist(err) {
 				return nil
 			}
-			_, _ = m.GC(ctx, GCOptions{})
-			items, err := m.List(ctx)
+			actions, gcErr := m.GC(ctx, GCOptions{})
+			for _, a := range actions {
+				fmt.Fprintf(os.Stderr, "[gc-watch %s] %s: %s -> %s (idle %ds)\n",
+					time.Now().UTC().Format(time.RFC3339), a.Name, a.FromStatus, a.ToStatus, a.IdleSeconds)
+			}
+			if gcErr != nil {
+				fmt.Fprintf(os.Stderr, "[gc-watch %s] error: %v\n", time.Now().UTC().Format(time.RFC3339), gcErr)
+			}
+			now := time.Now().UTC()
+			items, err := m.ListAt(ctx, now)
 			if err != nil || !m.hasPendingIdleWork(items) {
 				return nil
 			}
+			timer.Reset(m.nextGCDelay(items, now, maxInterval))
 		}
 	}
 }
 
 // ensureIdleWatchdog spawns a detached `overstand gc --watch` process if needed
-// and none is currently holding gc-watch.lock.
+// and none is currently holding gc-watch.lock (restarting if the existing watchdog
+// binary was replaced on disk by an upgrade).
 func (m *Manager) ensureIdleWatchdog(st *InstanceState, disableBackground bool) {
 	if disableBackground || st == nil || os.Getenv("OVERSTAND_DISABLE_WATCHDOG") == "1" {
 		return
@@ -416,7 +481,10 @@ func (m *Manager) ensureIdleWatchdog(st *InstanceState, disableBackground bool) 
 		return
 	}
 	if isFileExclusivelyLocked(m.gcWatchLockFile()) {
-		return
+		if !m.watchdogBinaryReplaced() {
+			return
+		}
+		m.stopIdleWatchdog()
 	}
 	if err := os.MkdirAll(m.StateRoot, 0o700); err != nil {
 		return
@@ -441,6 +509,22 @@ func (m *Manager) ensureIdleWatchdog(st *InstanceState, disableBackground bool) 
 		_ = cmd.Process.Release()
 	}
 	_ = logFile.Close()
+}
+
+func (m *Manager) watchdogBinaryReplaced() bool {
+	raw, err := os.ReadFile(m.gcWatchPIDFile())
+	if err != nil {
+		return false
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil || pid <= 1 {
+		return false
+	}
+	exeLink, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
+	if err != nil {
+		return false
+	}
+	return strings.HasSuffix(exeLink, " (deleted)")
 }
 
 func (m *Manager) stopIdleWatchdog() {

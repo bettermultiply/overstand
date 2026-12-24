@@ -535,7 +535,7 @@ Flags:
       --idle-archive <dur|off>  Override stopped -> archived threshold (default: 2h or per-instance)
       --dry-run                 Preview actions without modifying sandboxes
       --watch                   Run continuous loop until no running/stopped sandboxes remain
-      --interval <dur>          Sweep interval for --watch (default: 30s)
+      --interval <dur>          Maximum poll cap for --watch (default: 2s)
       --level <n>               Zstd compression level (default: 3)
       --timeout <dur>           Graceful shutdown timeout (default: 10s)
       --json                    Output structured JSON

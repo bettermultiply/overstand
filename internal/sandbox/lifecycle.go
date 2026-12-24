@@ -327,11 +327,13 @@ func (m *Manager) EnsureRunning(ctx context.Context, nameOrHost string, opts Wak
 			cancel()
 			if probeErr == nil {
 				m.TouchActivity(name)
+				m.ensureIdleWatchdog(initial, opts.DisableNetDaemon)
 				initial.ReusedExisting = true
 				return initial, nil
 			}
 		} else {
 			m.TouchActivity(name)
+			m.ensureIdleWatchdog(initial, opts.DisableNetDaemon)
 			initial.ReusedExisting = true
 			return initial, nil
 		}
@@ -355,8 +357,8 @@ func (m *Manager) EnsureRunning(ctx context.Context, nameOrHost string, opts Wak
 		if processAlive(st.CHPID) {
 			if opts.IdleStop != "" || opts.IdleArchive != "" {
 				_ = m.saveState(st)
-				m.ensureIdleWatchdog(st, opts.DisableNetDaemon)
 			}
+			m.ensureIdleWatchdog(st, opts.DisableNetDaemon)
 			if opts.WaitSSH {
 				probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 				probeErr := vsock.ProbeSSHReady(probeCtx, st.VsockSocket, st.SSHVsockPort)
