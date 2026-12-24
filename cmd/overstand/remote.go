@@ -73,19 +73,31 @@ func runRemote(ctx context.Context, args []string) error {
 			printRemoteUsage(os.Stdout)
 			return nil
 		}
-		target, err := remote.ResolveExplicitTarget(cfgPath, hostSel)
+		mgr, _ := sandbox.NewDefaultManager()
+		var target *remote.Target
+		var explicitInst string
+		if sub == "gc" {
+			target, err = remote.ResolveExplicitTarget(cfgPath, hostSel)
+		} else {
+			target, explicitInst, err = resolveRemoteLifecycleTarget(ctx, cfgPath, mgr, sub, hostSel, subArgs)
+		}
 		if err != nil {
 			return err
 		}
-		env := remote.ForwardEnv(target.ClientID)
-		fwdArgs := append([]string{sub}, subArgs...)
-		return propagateExitErr(remote.RunCommand(ctx, remote.ExecOptions{
+		env := forwardLifecycleEnv(*target, explicitInst, hasAllFlag(subArgs))
+		fwdArgs := appendClientIDForAll(sub, subArgs, target.ClientID)
+		var stderrBuf bytes.Buffer
+		err = remote.RunCommand(ctx, remote.ExecOptions{
 			Target: *target,
 			Env:    env,
 			Args:   fwdArgs,
 			Stdout: os.Stdout,
-			Stderr: os.Stderr,
-		}))
+			Stderr: io.MultiWriter(os.Stderr, &stderrBuf),
+		})
+		if err != nil && sub != "gc" && !hasAllFlag(subArgs) {
+			evictStaleRouteIfNotFound(mgr, *target, explicitInst, err, stderrBuf.String())
+		}
+		return propagateExitErr(err)
 
 	case "down":
 		return runRemoteDown(ctx, cfgPath, rest)
@@ -189,7 +201,6 @@ func runRemoteUse(cfgPath string, args []string) error {
 		return fmt.Errorf("remote host alias %q not found (configured: %s)", choice, strings.Join(cfg.Aliases(), ", "))
 	}
 	cfg.DefaultHost = choice
-	cfg.PrimaryAlias = choice
 	if err := remote.SaveConfig(cfgPath, cfg); err != nil {
 		return err
 	}
@@ -215,6 +226,10 @@ func runRemoteShow(cfgPath string, args []string) error {
 	if clientID == "" && len(hosts) > 0 {
 		clientID, _ = remote.EnsureClientID(cfgPath)
 	}
+	var routes []remote.SessionRoute
+	if mgr, mgrErr := sandbox.NewDefaultManager(); mgrErr == nil {
+		routes, _ = remote.ListRoutes(mgr.StateRoot)
+	}
 
 	if *asJSON {
 		out := map[string]any{
@@ -224,10 +239,12 @@ func runRemoteShow(cfgPath string, args []string) error {
 				}
 				return "local"
 			}(),
-			"primary_alias": cfg.PrimaryAlias,
-			"default_host":  cfg.DefaultHost,
-			"client_id":     clientID,
-			"hosts":         hosts,
+			"default_host": cfg.DefaultHost,
+			"client_id":    clientID,
+			"hosts":        hosts,
+		}
+		if len(routes) > 0 {
+			out["routes"] = routes
 		}
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
@@ -240,6 +257,7 @@ func runRemoteShow(cfgPath string, args []string) error {
 			fmt.Printf("  OVERSTAND_HOST override: %s\n", env)
 		}
 		fmt.Println("  Add one with: overstand remote add <alias> <user@host>")
+		printActiveRoutesSummary(os.Stdout, routes)
 		return nil
 	}
 
@@ -258,20 +276,46 @@ func runRemoteShow(cfgPath string, args []string) error {
 	tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
 	fmt.Fprintln(tw, "ALIAS\tSSH HOST\tREMOTE BIN\tROLE")
 	for _, h := range hosts {
-		var roles []string
-		if h.IsDefault {
-			roles = append(roles, "default-up")
-		}
-		if h.IsPrimary {
-			roles = append(roles, "primary")
-		}
 		roleStr := "-"
-		if len(roles) > 0 {
-			roleStr = strings.Join(roles, ",")
+		if h.IsDefault {
+			roleStr = "default-up"
 		}
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", h.Alias, h.Host, h.RemoteBin, roleStr)
 	}
-	return tw.Flush()
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	printActiveRoutesSummary(os.Stdout, routes)
+	return nil
+}
+
+func printActiveRoutesSummary(w io.Writer, routes []remote.SessionRoute) {
+	if len(routes) == 0 {
+		return
+	}
+	fmt.Fprintf(w, "\nActive session routes (%d):\n", len(routes))
+	tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(tw, "HOST\tINSTANCE\tSESSION\tWORK DIR")
+	for _, r := range routes {
+		hostLabel := r.Host
+		if r.HostAlias != "" {
+			hostLabel = fmt.Sprintf("%s (%s)", r.HostAlias, r.Host)
+		}
+		inst := r.RemoteInstance
+		if inst == "" {
+			inst = "-"
+		}
+		sess := r.NormSessionKey
+		if sess == "" {
+			sess = "-"
+		}
+		wd := r.LocalWorkDir
+		if wd == "" {
+			wd = "-"
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", hostLabel, inst, sess, wd)
+	}
+	_ = tw.Flush()
 }
 
 func runRemoteRemoveHost(ctx context.Context, cfgPath string, args []string) error {
@@ -309,10 +353,8 @@ func runRemoteRemoveHost(ctx context.Context, cfgPath string, args []string) err
 	} else if fs.NArg() > 0 {
 		aliases = fs.Args()
 	} else {
-		// Default to primary or sole configured host.
-		if cfg.PrimaryAlias != "" {
-			aliases = []string{cfg.PrimaryAlias}
-		} else if len(cfg.Hosts) == 1 {
+		// Only auto-select when exactly one host is configured; otherwise fail closed.
+		if len(cfg.Hosts) == 1 {
 			aliases = cfg.Aliases()
 		} else {
 			return fmt.Errorf("multiple remote hosts configured (%s); specify `<alias>` or `--all`", strings.Join(cfg.Aliases(), ", "))
@@ -389,12 +431,17 @@ func runRemoteListForTarget(ctx context.Context, target remote.Target, rest []st
 		return err
 	}
 
+	filterCID := ""
 	fwdArgs := []string{"list"}
 	if !*allClients && target.ClientID != "" {
+		filterCID = target.ClientID
 		fwdArgs = append(fwdArgs, "--client-id", target.ClientID)
 	}
+	var capture bytes.Buffer
+	stdout := io.Writer(os.Stdout)
 	if *asJSON {
 		fwdArgs = append(fwdArgs, "--json")
+		stdout = io.MultiWriter(os.Stdout, &capture)
 	} else {
 		label := target.Host
 		if target.Alias != "" {
@@ -406,13 +453,45 @@ func runRemoteListForTarget(ctx context.Context, target remote.Target, rest []st
 		}
 		fmt.Printf("Remote host: %s [%s]\n", label, scope)
 	}
-	return propagateExitErr(remote.RunCommand(ctx, remote.ExecOptions{
+	err := remote.RunCommand(ctx, remote.ExecOptions{
 		Target: target,
 		Env:    remote.ForwardEnv(target.ClientID),
 		Args:   fwdArgs,
-		Stdout: os.Stdout,
+		Stdout: stdout,
 		Stderr: os.Stderr,
-	}))
+	})
+	if err != nil {
+		return propagateExitErr(err)
+	}
+	// Layer 1 self-healing: reconcile stale local routes after a successful remote list.
+	if mgr, mgrErr := sandbox.NewDefaultManager(); mgrErr == nil {
+		if *asJSON {
+			var items []sandbox.InstanceStatus
+			if jsonErr := json.Unmarshal(bytes.TrimSpace(capture.Bytes()), &items); jsonErr == nil {
+				names := make([]string, 0, len(items))
+				for _, it := range items {
+					names = append(names, it.Name)
+				}
+				_, _ = remote.ReconcileHostRoutes(mgr.StateRoot, target.Host, filterCID, names)
+			}
+		} else if existing, listErr := remote.ListRoutes(mgr.StateRoot); listErr == nil {
+			hasRouteForHost := false
+			for _, r := range existing {
+				if r.Host == target.Host && r.RemoteInstance != "" {
+					hasRouteForHost = true
+					break
+				}
+			}
+			if hasRouteForHost {
+				probeTarget := target
+				probeTarget.ClientID = filterCID
+				if names, ok := remote.ProbeRemoteInstances(ctx, probeTarget); ok {
+					_, _ = remote.ReconcileHostRoutes(mgr.StateRoot, target.Host, filterCID, names)
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func runRemoteDown(ctx context.Context, cfgPath string, args []string) error {
@@ -424,43 +503,33 @@ func runRemoteDown(ctx context.Context, cfgPath string, args []string) error {
 		printRemoteUsage(os.Stdout)
 		return nil
 	}
-	target, err := remote.ResolveExplicitTarget(cfgPath, hostSel)
+	mgr, _ := sandbox.NewDefaultManager()
+	hasAll := hasAllFlag(rest)
+	target, explicitName, err := resolveRemoteLifecycleTarget(ctx, cfgPath, mgr, "down", hostSel, rest)
 	if err != nil {
 		return err
-	}
-
-	hasAll := false
-	var explicitName string
-	for i := 0; i < len(rest); i++ {
-		a := rest[i]
-		if a == "--all" || a == "-all" {
-			hasAll = true
-		} else if (a == "--name" || a == "-name") && i+1 < len(rest) {
-			i++
-			explicitName = rest[i]
-		} else if strings.HasPrefix(a, "--name=") {
-			explicitName = strings.TrimPrefix(a, "--name=")
-		} else if !strings.HasPrefix(a, "-") && explicitName == "" {
-			explicitName = a
-		}
 	}
 
 	fwdArgs := append([]string{"down"}, rest...)
 	if hasAll && target.ClientID != "" {
 		fwdArgs = append(fwdArgs, "--client-id", target.ClientID)
 	}
+	var stderrBuf bytes.Buffer
 	err = remote.RunCommand(ctx, remote.ExecOptions{
 		Target: *target,
-		Env:    remote.ForwardEnv(target.ClientID),
+		Env:    forwardLifecycleEnv(*target, explicitName, hasAll),
 		Args:   fwdArgs,
 		Stdout: os.Stdout,
-		Stderr: os.Stderr,
+		Stderr: io.MultiWriter(os.Stderr, &stderrBuf),
 	})
 	if err != nil {
+		if !hasAll {
+			evictStaleRouteIfNotFound(mgr, *target, explicitName, err, stderrBuf.String())
+		}
 		return propagateExitErr(err)
 	}
 
-	if mgr, mgrErr := sandbox.NewDefaultManager(); mgrErr == nil {
+	if mgr != nil {
 		if hasAll {
 			_ = remote.RemoveRoutes(mgr.StateRoot, func(r remote.SessionRoute) bool {
 				return r.Host == target.Host
@@ -889,8 +958,13 @@ func maybeForwardRemote(ctx context.Context, cmd string, args []string) (bool, e
 
 	switch cmd {
 	case "dial":
-		env := remote.ForwardEnv(target.ClientID)
-		return true, propagateExitErr(remote.DialBridge(ctx, *target, env, sf.cleanedArgs, os.Stdin, os.Stdout, os.Stderr))
+		env := forwardLifecycleEnv(*target, explicitInst, false)
+		var stderrBuf bytes.Buffer
+		err = remote.DialBridge(ctx, *target, env, sf.cleanedArgs, os.Stdin, os.Stdout, io.MultiWriter(os.Stderr, &stderrBuf))
+		if err != nil && !sf.explicitRemote {
+			evictStaleRouteIfNotFound(mgr, *target, explicitInst, err, stderrBuf.String())
+		}
+		return true, propagateExitErr(err)
 
 	case "up":
 		return true, runRemoteUp(ctx, mgr, *target, sf.cleanedArgs)
@@ -899,15 +973,20 @@ func maybeForwardRemote(ctx context.Context, cmd string, args []string) (bool, e
 		return true, runSessionRemoteDown(ctx, mgr, *target, explicitInst, sf.cleanedArgs)
 
 	case "stop", "archive", "logs", "env":
-		env := remote.ForwardEnv(target.ClientID)
-		fwdArgs := append([]string{cmd}, sf.cleanedArgs...)
-		return true, propagateExitErr(remote.RunCommand(ctx, remote.ExecOptions{
+		env := forwardLifecycleEnv(*target, explicitInst, hasAllFlag(sf.cleanedArgs))
+		fwdArgs := appendClientIDForAll(cmd, sf.cleanedArgs, target.ClientID)
+		var stderrBuf bytes.Buffer
+		err = remote.RunCommand(ctx, remote.ExecOptions{
 			Target: *target,
 			Env:    env,
 			Args:   fwdArgs,
 			Stdout: os.Stdout,
-			Stderr: os.Stderr,
-		}))
+			Stderr: io.MultiWriter(os.Stderr, &stderrBuf),
+		})
+		if err != nil && cmd != "env" && !sf.explicitRemote && !hasAllFlag(sf.cleanedArgs) {
+			evictStaleRouteIfNotFound(mgr, *target, explicitInst, err, stderrBuf.String())
+		}
+		return true, propagateExitErr(err)
 	}
 	return false, nil
 }
@@ -922,6 +1001,26 @@ func hasAllFlag(args []string) bool {
 		}
 	}
 	return false
+}
+
+func hasClientIDFlag(args []string) bool {
+	for _, a := range args {
+		if a == "--" {
+			return false
+		}
+		if a == "--client-id" || a == "-client-id" || strings.HasPrefix(a, "--client-id=") || strings.HasPrefix(a, "-client-id=") {
+			return true
+		}
+	}
+	return false
+}
+
+func appendClientIDForAll(cmd string, args []string, clientID string) []string {
+	fwdArgs := append([]string{cmd}, args...)
+	if (cmd == "stop" || cmd == "archive" || cmd == "down") && hasAllFlag(args) && !hasClientIDFlag(args) && clientID != "" {
+		fwdArgs = append(fwdArgs, "--client-id", clientID)
+	}
+	return fwdArgs
 }
 
 func extractExplicitInstanceArg(cmd string, args []string) string {
@@ -1112,14 +1211,18 @@ func runSessionRemoteDown(ctx context.Context, mgr *sandbox.Manager, target remo
 		fwdArgs = append(fwdArgs, "--client-id", target.ClientID)
 	}
 	var capture bytes.Buffer
+	var stderrBuf bytes.Buffer
 	err := remote.RunCommand(ctx, remote.ExecOptions{
 		Target: target,
-		Env:    remote.ForwardEnv(target.ClientID),
+		Env:    forwardLifecycleEnv(target, explicitInst, hasAllFlag(cleanedArgs)),
 		Args:   fwdArgs,
 		Stdout: io.MultiWriter(os.Stdout, &capture),
-		Stderr: os.Stderr,
+		Stderr: io.MultiWriter(os.Stderr, &stderrBuf),
 	})
 	if err != nil {
+		if !hasAllFlag(cleanedArgs) {
+			evictStaleRouteIfNotFound(mgr, target, explicitInst, err, stderrBuf.String())
+		}
 		return propagateExitErr(err)
 	}
 
@@ -1196,4 +1299,59 @@ func parseRemoteTemplateBuildArgs(args []string) (recipePath string, passThrough
 		}
 	}
 	return recipePath, passThrough
+}
+
+func resolveRemoteLifecycleTarget(ctx context.Context, cfgPath string, mgr *sandbox.Manager, cmd, hostSel string, subArgs []string) (*remote.Target, string, error) {
+	explicitInst := extractExplicitInstanceArg(cmd, subArgs)
+	if strings.TrimSpace(hostSel) == "" && !hasAllFlag(subArgs) && strings.TrimSpace(os.Getenv("OVERSTAND_HOST")) == "" {
+		tgt, err := remote.ResolveRemoteHostFromRoutes(ctx, mgr, cfgPath, remote.RouteResolveOptions{
+			ExplicitInstance: explicitInst,
+			EnvInstance:      os.Getenv("OVERSTAND_INSTANCE"),
+		})
+		if err != nil {
+			return nil, explicitInst, err
+		}
+		if tgt != nil {
+			return tgt, explicitInst, nil
+		}
+	}
+	tgt, err := remote.ResolveExplicitTarget(cfgPath, hostSel)
+	return tgt, explicitInst, err
+}
+
+func evictStaleRouteIfNotFound(mgr *sandbox.Manager, target remote.Target, explicitInst string, cmdErr error, stderr string) {
+	if mgr == nil || !remote.IsRemoteInstanceNotFoundError(cmdErr, stderr) {
+		return
+	}
+	caller := sandbox.CurrentSessionContext()
+	normSess := remote.NormalizeClientSession(caller, target.ClientID)
+	cwd, _ := os.Getwd()
+	if cwd != "" {
+		if c, err := sandbox.CanonicalDir(cwd); err == nil {
+			cwd = c
+		}
+	}
+	removed, err := remote.EvictStaleRoute(mgr.StateRoot, target, explicitInst, normSess, cwd)
+	if err == nil && removed > 0 {
+		label := strings.TrimSpace(explicitInst)
+		if label == "" || label == sandbox.CanonicalSSHHost {
+			label = strings.TrimSpace(target.RemoteInstance)
+		}
+		if label == "" {
+			label = normSess
+		}
+		if label == "" {
+			label = "current session"
+		}
+		fmt.Fprintf(os.Stderr, "Removed stale local route for %s on %s.\n", label, target.Host)
+	}
+}
+
+func forwardLifecycleEnv(target remote.Target, explicitInst string, hasAll bool) map[string]string {
+	env := remote.ForwardEnv(target.ClientID)
+	cleanExplicit := strings.TrimSpace(explicitInst)
+	if !hasAll && (cleanExplicit == "" || cleanExplicit == sandbox.CanonicalSSHHost) && env["OVERSTAND_INSTANCE"] == "" && strings.TrimSpace(target.RemoteInstance) != "" {
+		env["OVERSTAND_INSTANCE"] = strings.TrimSpace(target.RemoteInstance)
+	}
+	return env
 }

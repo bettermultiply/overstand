@@ -24,7 +24,8 @@ const (
 // StopOptions configures gracefully stopping a running sandbox while preserving its disk.
 type StopOptions struct {
 	GraceTimeout time.Duration
-	SkipIfActive bool // re-verify zero active SSH sessions inside lock before stopping (used by GC)
+	SkipIfActive bool   // re-verify zero active SSH sessions inside lock before stopping (used by GC)
+	ClientID     string // restrict bulk stop (StopAll) to sandboxes owned by this client ID
 }
 
 // StopResult describes the outcome of stopping a sandbox instance.
@@ -37,8 +38,9 @@ type StopResult struct {
 // ArchiveOptions configures compressing a sandbox's disk into sparse zstd storage.
 type ArchiveOptions struct {
 	GraceTimeout  time.Duration
-	StopIfRunning bool // gracefully stop first if currently running
-	ZstdLevel     int  // zstd compression level (default: 3)
+	StopIfRunning bool   // gracefully stop first if currently running
+	ZstdLevel     int    // zstd compression level (default: 3)
+	ClientID      string // restrict bulk archive (ArchiveAll) to sandboxes owned by this client ID
 }
 
 // ArchiveResult describes the outcome of archiving a sandbox instance.
@@ -608,8 +610,17 @@ func (m *Manager) Stop(ctx context.Context, nameOrHost string, opts StopOptions)
 }
 
 // StopAll gracefully stops all currently running sandboxes while preserving their disks.
+// When opts.ClientID is non-empty, only sandboxes owned by that client ID are stopped.
 func (m *Manager) StopAll(ctx context.Context, opts StopOptions) (int, error) {
-	items, err := m.List(ctx)
+	var (
+		items []InstanceStatus
+		err   error
+	)
+	if cid := strings.TrimSpace(opts.ClientID); cid != "" {
+		items, err = m.ListClientSandboxes(ctx, cid)
+	} else {
+		items, err = m.List(ctx)
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -742,8 +753,17 @@ func (m *Manager) Archive(ctx context.Context, nameOrHost string, opts ArchiveOp
 }
 
 // ArchiveAll compresses all stopped sandboxes (and running sandboxes when opts.StopIfRunning is true).
+// When opts.ClientID is non-empty, only sandboxes owned by that client ID are archived.
 func (m *Manager) ArchiveAll(ctx context.Context, opts ArchiveOptions) ([]*ArchiveResult, error) {
-	items, err := m.List(ctx)
+	var (
+		items []InstanceStatus
+		err   error
+	)
+	if cid := strings.TrimSpace(opts.ClientID); cid != "" {
+		items, err = m.ListClientSandboxes(ctx, cid)
+	} else {
+		items, err = m.List(ctx)
+	}
 	if err != nil {
 		return nil, err
 	}

@@ -528,3 +528,108 @@ func TestUpRefreshesWorkspaceSnapshotSmoothly(t *testing.T) {
 		t.Fatalf("expected preserve_overlay=0 when refreshing workspace snapshot, got log:\n%s", string(chLog3))
 	}
 }
+
+func TestStopAllAndArchiveAllFilterByClientID(t *testing.T) {
+	tmp, kernel, rootfs, mockCH, mockVirtiofsd, mgr := setupMockHarness(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	defer func() { _, _ = mgr.DownAll(ctx) }()
+
+	makeDir := func(sub string) string {
+		d := filepath.Join(tmp, sub)
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+
+	boot := func(name, dir, clientID string) *InstanceState {
+		st, err := mgr.Up(ctx, UpOptions{
+			Name:             name,
+			WorkDir:          dir,
+			ClientID:         clientID,
+			NetMode:          "none",
+			NetModeExplicit:  true,
+			KernelPath:       kernel,
+			BaseRootfsPath:   rootfs,
+			CloudHypervisor:  mockCH,
+			Virtiofsd:        mockVirtiofsd,
+			OverstandBin:     "/usr/local/bin/overstand",
+			WaitSSH:          true,
+			WaitTimeout:      5 * time.Second,
+			DisableNetDaemon: true,
+		})
+		if err != nil {
+			t.Fatalf("Up %s: %v", name, err)
+		}
+		return st
+	}
+
+	stA := boot("sb-client-a", makeDir("dir-a"), "client-a")
+	stB := boot("sb-client-b", makeDir("dir-b"), "client-b")
+	stLocal := boot("sb-local", makeDir("dir-local"), "")
+
+	// Invalid client ID must be rejected.
+	if _, err := mgr.StopAll(ctx, StopOptions{ClientID: "../bad", GraceTimeout: 2 * time.Second}); err == nil {
+		t.Fatalf("expected StopAll with invalid client ID to fail")
+	}
+	if _, err := mgr.ArchiveAll(ctx, ArchiveOptions{ClientID: "../bad", GraceTimeout: 2 * time.Second}); err == nil {
+		t.Fatalf("expected ArchiveAll with invalid client ID to fail")
+	}
+
+	// StopAll scoped to client-a must only stop sb-client-a.
+	stopped, err := mgr.StopAll(ctx, StopOptions{ClientID: "client-a", GraceTimeout: 5 * time.Second})
+	if err != nil {
+		t.Fatalf("StopAll(client-a): %v", err)
+	}
+	if stopped != 1 {
+		t.Fatalf("expected 1 stopped sandbox for client-a, got %d", stopped)
+	}
+
+	statusByName := func() map[string]string {
+		items, err := mgr.List(ctx)
+		if err != nil {
+			t.Fatalf("List: %v", err)
+		}
+		m := make(map[string]string, len(items))
+		for _, it := range items {
+			m[it.Name] = it.Status
+		}
+		return m
+	}
+
+	stMap := statusByName()
+	if stMap[stA.Name] != "stopped" || stMap[stB.Name] != "running" || stMap[stLocal.Name] != "running" {
+		t.Fatalf("unexpected statuses after StopAll(client-a): %v", stMap)
+	}
+
+	// ArchiveAll scoped to client-a must only archive sb-client-a.
+	archived, err := mgr.ArchiveAll(ctx, ArchiveOptions{ClientID: "client-a", StopIfRunning: true, GraceTimeout: 5 * time.Second})
+	if err != nil {
+		t.Fatalf("ArchiveAll(client-a): %v", err)
+	}
+	if len(archived) != 1 || archived[0].Instance.Name != stA.Name {
+		t.Fatalf("expected only %s archived for client-a, got %+v", stA.Name, archived)
+	}
+
+	stMap = statusByName()
+	if stMap[stA.Name] != "archived" || stMap[stB.Name] != "running" || stMap[stLocal.Name] != "running" {
+		t.Fatalf("unexpected statuses after ArchiveAll(client-a): %v", stMap)
+	}
+
+	// ArchiveAll with StopIfRunning=true scoped to client-b must stop & archive only sb-client-b.
+	archivedB, err := mgr.ArchiveAll(ctx, ArchiveOptions{ClientID: "client-b", StopIfRunning: true, GraceTimeout: 5 * time.Second})
+	if err != nil {
+		t.Fatalf("ArchiveAll(client-b): %v", err)
+	}
+	if len(archivedB) != 1 || archivedB[0].Instance.Name != stB.Name {
+		t.Fatalf("expected only %s archived for client-b, got %+v", stB.Name, archivedB)
+	}
+
+	stMap = statusByName()
+	if stMap[stA.Name] != "archived" || stMap[stB.Name] != "archived" || stMap[stLocal.Name] != "running" {
+		t.Fatalf("unexpected statuses after ArchiveAll(client-b): %v", stMap)
+	}
+}
+

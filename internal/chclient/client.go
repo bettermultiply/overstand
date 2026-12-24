@@ -91,6 +91,7 @@ type Client struct {
 // New creates a Cloud Hypervisor API client bound to socketPath.
 func New(socketPath string) *Client {
 	transport := &http.Transport{
+		DisableKeepAlives: true,
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			var d net.Dialer
 			return d.DialContext(ctx, "unix", socketPath)

@@ -122,6 +122,7 @@ overstand remote list -H lab                        # 查看本客户端在远�
 overstand remote workspace list -H lab              # 查看远端工作区快照槽位、本地源目录、体积与挂载沙箱
 overstand remote workspace rm -H lab <slot>         # 单独删除某个项目的远端工作区快照槽位
 overstand remote workspace prune -H lab --dry-run   # 回收未引用的历史快照版本
+overstand remote stop -H lab --all                  # 停止本客户端在该远端的所有运行中沙箱（archive --all 同理）
 overstand remote down -H lab --all                  # 销毁本客户端在该远端的所有沙箱
 overstand remote purge -H lab --dry-run             # 一键预览/清空本客户端在该远端的所有沙箱 + 快照
 overstand remote rm lab --purge                     # 清空本客户端在该远端的数据并移除本地主机配置

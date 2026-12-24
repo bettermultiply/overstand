@@ -29,7 +29,7 @@ func TestMultiHostConfigAndLocalByDefault(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadConfig legacy: %v", err)
 	}
-	if cfg.DefaultHost != "" || cfg.PrimaryAlias != "default" || cfg.Hosts["default"].Host != "dev@kvm-box" {
+	if cfg.DefaultHost != "" || cfg.PrimaryAlias != "" || cfg.Hosts["default"].Host != "dev@kvm-box" {
 		t.Fatalf("unexpected migrated config: %+v", cfg)
 	}
 
@@ -42,7 +42,7 @@ func TestMultiHostConfigAndLocalByDefault(t *testing.T) {
 		t.Fatalf("expected nil default target (local-by-default), got %+v", defTgt)
 	}
 
-	// Explicit remote target without selector picks PrimaryAlias ("default").
+	// Explicit remote target without selector picks sole configured host ("default").
 	expTgt, err := ResolveExplicitTarget(cfgPath, "")
 	if err != nil {
 		t.Fatalf("ResolveExplicitTarget empty selector: %v", err)
@@ -86,6 +86,27 @@ func TestMultiHostConfigAndLocalByDefault(t *testing.T) {
 	}
 	if cfg2.DefaultHost != "" {
 		t.Fatalf("expected DefaultHost cleared after removing lab, got %q", cfg2.DefaultHost)
+	}
+	if err := SaveConfig(cfgPath, cfg2); err != nil {
+		t.Fatal(err)
+	}
+
+	// With multiple hosts and no DefaultHost, ResolveExplicitTarget and RemoveHost("") fail closed.
+	if _, err := ResolveExplicitTarget(cfgPath, ""); err == nil || !strings.Contains(err.Error(), "remote use") {
+		t.Fatalf("expected fail-closed error suggesting remote use, got %v", err)
+	}
+	if _, _, err := cfg2.RemoveHost(""); err == nil {
+		t.Fatal("expected fail-closed error from RemoveHost(\"\") with multiple hosts")
+	}
+
+	// Legacy primary_alias in JSON deserializes cleanly but does NOT act as implicit fallback.
+	legacyPrimaryJSON := `{"hosts":{"a":{"host":"u@a"},"b":{"host":"u@b"}},"primary_alias":"a"}`
+	legacyPrimaryPath := filepath.Join(tmp, "legacy_primary.json")
+	if err := os.WriteFile(legacyPrimaryPath, []byte(legacyPrimaryJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ResolveExplicitTarget(legacyPrimaryPath, ""); err == nil {
+		t.Fatal("expected fail-closed error even when legacy primary_alias is set in config.json")
 	}
 }
 
@@ -468,5 +489,216 @@ func TestSSHMuxArgsAndDisable(t *testing.T) {
 	}
 	if strings.Contains(SSHRsyncCommand("dev@kvm-server"), "ControlMaster") {
 		t.Fatalf("expected no mux args in SSHRsyncCommand when disabled, got %q", SSHRsyncCommand("dev@kvm-server"))
+	}
+}
+
+func TestResolveRemoteHostFromRoutes(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	cfgPath := filepath.Join(root, "config.json")
+	stateRoot := filepath.Join(root, "state")
+	repoA := filepath.Join(root, "repoA")
+	repoB := filepath.Join(root, "repoB")
+	for _, d := range []string{stateRoot, repoA, repoB} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	canonA, _ := sandbox.CanonicalDir(repoA)
+	canonB, _ := sandbox.CanonicalDir(repoB)
+
+	cfg := &Config{ClientID: "cid-1"}
+	_ = cfg.AddOrUpdateHost("mini", "user@mini", "", false)
+	_ = cfg.AddOrUpdateHost("lab", "dev@lab", "", false)
+	if err := SaveConfig(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	mgr := &sandbox.Manager{StateRoot: stateRoot}
+
+	if err := UpsertSessionRoute(stateRoot, SessionRoute{
+		HostAlias:      "mini",
+		Host:           "user@mini",
+		ClientID:       "cid-1",
+		RemoteInstance: "sb-mini",
+		LocalWorkDir:   canonA,
+		RawSessionKey:  "PI_SESSION_ID=s-mini",
+		NormSessionKey: "PI_SESSION_ID=s-mini",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := UpsertSessionRoute(stateRoot, SessionRoute{
+		HostAlias:      "lab",
+		Host:           "dev@lab",
+		ClientID:       "cid-1",
+		RemoteInstance: "sb-lab",
+		LocalWorkDir:   canonA,
+		RawSessionKey:  "PI_SESSION_ID=s-lab",
+		NormSessionKey: "PI_SESSION_ID=s-lab",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Unique match by explicit instance.
+	tgt, err := ResolveRemoteHostFromRoutes(ctx, mgr, cfgPath, RouteResolveOptions{
+		ExplicitInstance: "sb-mini",
+		Cwd:              canonB,
+		Session:          &sandbox.SessionContext{SessionKey: "PI_SESSION_ID=other"},
+	})
+	if err != nil || tgt == nil || tgt.Alias != "mini" {
+		t.Fatalf("expected mini by instance, got %+v, err=%v", tgt, err)
+	}
+
+	// Unique match by session when cwd overlaps two hosts.
+	tgt, err = ResolveRemoteHostFromRoutes(ctx, mgr, cfgPath, RouteResolveOptions{
+		Cwd:     canonA,
+		Session: &sandbox.SessionContext{SessionKey: "PI_SESSION_ID=s-lab"},
+	})
+	if err != nil || tgt == nil || tgt.Alias != "lab" {
+		t.Fatalf("expected lab by session, got %+v, err=%v", tgt, err)
+	}
+
+	// Ambiguous cwd with unrelated session fails closed.
+	_, err = ResolveRemoteHostFromRoutes(ctx, mgr, cfgPath, RouteResolveOptions{
+		Cwd:     canonA,
+		Session: &sandbox.SessionContext{SessionKey: "PI_SESSION_ID=unrelated"},
+		ProbeRemote: func(context.Context, Target) ([]string, bool) {
+			return nil, false // simulate unreachable probe
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), "-H <alias>") {
+		t.Fatalf("expected fail-closed ambiguity error, got %v", err)
+	}
+
+	// Unmatched cwd and session returns (nil, nil) so caller falls back to ResolveExplicitTarget.
+	tgt, err = ResolveRemoteHostFromRoutes(ctx, mgr, cfgPath, RouteResolveOptions{
+		Cwd:     canonB,
+		Session: &sandbox.SessionContext{SessionKey: "PI_SESSION_ID=unrelated"},
+	})
+	if err != nil || tgt != nil {
+		t.Fatalf("expected (nil, nil) when unmatched, got %+v, err=%v", tgt, err)
+	}
+}
+
+func TestThreeLayerStaleRouteHealing(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	cfgPath := filepath.Join(root, "config.json")
+	stateRoot := filepath.Join(root, "state")
+	repoDir := filepath.Join(root, "repo")
+	for _, d := range []string{stateRoot, repoDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	canonRepo, _ := sandbox.CanonicalDir(repoDir)
+
+	cfg := &Config{ClientID: "cid-me"}
+	_ = cfg.AddOrUpdateHost("mini", "user@mini", "", false)
+	_ = cfg.AddOrUpdateHost("lab", "dev@lab", "", false)
+	if err := SaveConfig(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	mgr := &sandbox.Manager{
+		StateRoot:     stateRoot,
+		SocketRoot:    filepath.Join(root, "run"),
+		SSHConfigPath: filepath.Join(root, "ssh_config"),
+	}
+
+	// Layer 1: ReconcileHostRoutes removes only dead routes for the matching client.
+	_ = UpsertSessionRoute(stateRoot, SessionRoute{
+		HostAlias:      "mini",
+		Host:           "user@mini",
+		ClientID:       "cid-me",
+		RemoteInstance: "dead-1",
+		LocalWorkDir:   canonRepo,
+		NormSessionKey: "PI_SESSION_ID=s1",
+	})
+	_ = UpsertSessionRoute(stateRoot, SessionRoute{
+		HostAlias:      "mini",
+		Host:           "user@mini",
+		ClientID:       "cid-other",
+		RemoteInstance: "other-1",
+		LocalWorkDir:   canonRepo,
+		NormSessionKey: "PI_SESSION_ID=s2",
+	})
+	removed, err := ReconcileHostRoutes(stateRoot, "user@mini", "cid-me", []string{"alive-1"})
+	if err != nil || removed != 1 {
+		t.Fatalf("expected 1 route reconciled, got removed=%d, err=%v", removed, err)
+	}
+	routes, _ := ListRoutes(stateRoot)
+	if len(routes) != 1 || routes[0].RemoteInstance != "other-1" {
+		t.Fatalf("expected other client's route preserved, got %+v", routes)
+	}
+
+	// Layer 2: IsRemoteInstanceNotFoundError distinguishes not-found vs SSH exit code 255.
+	shExit1 := exec.Command("sh", "-c", "exit 1").Run()
+	shExit255 := exec.Command("sh", "-c", "exit 255").Run()
+	if !IsRemoteInstanceNotFoundError(shExit1, `sandbox "sb-gone" not found (destroyed at 2026-12-24T00:00:00Z via down)`) {
+		t.Fatal("expected not-found stderr with exit 1 to be recognized")
+	}
+	if IsRemoteInstanceNotFoundError(shExit255, `ssh: sandbox not found`) {
+		t.Fatal("expected SSH exit code 255 NOT to trigger stale-route eviction")
+	}
+	if IsRemoteInstanceNotFoundError(shExit1, `ssh: connect to host example port 22: Connection refused`) {
+		t.Fatal("expected connection refused NOT to trigger stale-route eviction")
+	}
+	_ = UpsertSessionRoute(stateRoot, SessionRoute{
+		HostAlias:      "lab",
+		Host:           "dev@lab",
+		ClientID:       "cid-me",
+		RemoteInstance: "sb-gone",
+		LocalWorkDir:   canonRepo,
+		NormSessionKey: "PI_SESSION_ID=s-gone",
+	})
+	evicted, err := EvictStaleRoute(stateRoot, Target{Host: "dev@lab"}, "sb-gone", "", canonRepo)
+	if err != nil || evicted != 1 {
+		t.Fatalf("expected 1 stale route evicted, got evicted=%d, err=%v", evicted, err)
+	}
+
+	// Layer 3: ResolveExecutionTarget prunes dead remote route on conflict via ProbeRemote.
+	_ = UpsertSessionRoute(stateRoot, SessionRoute{
+		HostAlias:      "mini",
+		Host:           "user@mini",
+		ClientID:       "cid-me",
+		RemoteInstance: "dead-mini",
+		LocalWorkDir:   canonRepo,
+		NormSessionKey: "PI_SESSION_ID=s-dead-mini",
+	})
+	_ = UpsertSessionRoute(stateRoot, SessionRoute{
+		HostAlias:      "lab",
+		Host:           "dev@lab",
+		ClientID:       "cid-me",
+		RemoteInstance: "live-lab",
+		LocalWorkDir:   canonRepo,
+		NormSessionKey: "PI_SESSION_ID=s-live-lab",
+	})
+	// Network failure probe keeps routes conservatively and fails closed.
+	_, err = ResolveExecutionTarget(ctx, mgr, cfgPath, RouteResolveOptions{
+		Cwd:     canonRepo,
+		Session: &sandbox.SessionContext{SessionKey: "PI_SESSION_ID=unrelated"},
+		ProbeRemote: func(context.Context, Target) ([]string, bool) {
+			return nil, false
+		},
+	})
+	if err == nil {
+		t.Fatal("expected ambiguity error when remote probe fails")
+	}
+
+	// Successful probe confirms dead-mini is gone and resolves directly to live-lab.
+	tgt, err := ResolveExecutionTarget(ctx, mgr, cfgPath, RouteResolveOptions{
+		Cwd:     canonRepo,
+		Session: &sandbox.SessionContext{SessionKey: "PI_SESSION_ID=unrelated"},
+		ProbeRemote: func(_ context.Context, target Target) ([]string, bool) {
+			if target.Host == "user@mini" {
+				return []string{}, true
+			}
+			if target.Host == "dev@lab" {
+				return []string{"live-lab"}, true
+			}
+			return nil, false
+		},
+	})
+	if err != nil || tgt == nil || tgt.Host != "dev@lab" {
+		t.Fatalf("expected live-lab after pruning dead-mini, got %+v, err=%v", tgt, err)
 	}
 }

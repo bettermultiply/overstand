@@ -633,7 +633,7 @@ func (m *Manager) DownClientSandboxes(ctx context.Context, clientID string) ([]s
 	sort.Strings(names)
 	var destroyed []string
 	for _, name := range names {
-		if err := m.Down(ctx, name); err != nil {
+		if err := m.downWithSource(ctx, name, "clean-client", ""); err != nil {
 			return destroyed, fmt.Errorf("destroy sandbox %q: %w", name, err)
 		}
 		destroyed = append(destroyed, name)
@@ -711,7 +711,7 @@ func (m *Manager) CleanClientResources(ctx context.Context, clientID string, dry
 
 	var firstErr error
 	for _, name := range report.Sandboxes {
-		if err := m.Down(ctx, name); err != nil && firstErr == nil {
+		if err := m.downWithSource(ctx, name, "clean-client", ""); err != nil && firstErr == nil {
 			firstErr = fmt.Errorf("destroy sandbox %q: %w", name, err)
 		}
 	}

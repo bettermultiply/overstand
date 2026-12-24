@@ -393,3 +393,173 @@ func TestDefaultRemoteRoutesInspectionAndTemplateCommands(t *testing.T) {
 		}
 	}
 }
+
+func TestAppendClientIDForAll(t *testing.T) {
+	cases := []struct {
+		name     string
+		cmd      string
+		args     []string
+		clientID string
+		want     []string
+	}{
+		{
+			name:     "stop --all appends client-id",
+			cmd:      "stop",
+			args:     []string{"--all"},
+			clientID: "cid-1",
+			want:     []string{"stop", "--all", "--client-id", "cid-1"},
+		},
+		{
+			name:     "archive --all --stop appends client-id",
+			cmd:      "archive",
+			args:     []string{"--all", "--stop"},
+			clientID: "cid-1",
+			want:     []string{"archive", "--all", "--stop", "--client-id", "cid-1"},
+		},
+		{
+			name:     "stop --all with explicit --client-id does not duplicate",
+			cmd:      "stop",
+			args:     []string{"--all", "--client-id", "custom"},
+			clientID: "cid-1",
+			want:     []string{"stop", "--all", "--client-id", "custom"},
+		},
+		{
+			name:     "archive --all with explicit --client-id= does not duplicate",
+			cmd:      "archive",
+			args:     []string{"--all", "--client-id=custom"},
+			clientID: "cid-1",
+			want:     []string{"archive", "--all", "--client-id=custom"},
+		},
+		{
+			name:     "stop single instance does not append client-id",
+			cmd:      "stop",
+			args:     []string{"my-sb"},
+			clientID: "cid-1",
+			want:     []string{"stop", "my-sb"},
+		},
+		{
+			name:     "logs --all does not append client-id",
+			cmd:      "logs",
+			args:     []string{"--all"},
+			clientID: "cid-1",
+			want:     []string{"logs", "--all"},
+		},
+		{
+			name:     "empty clientID does not append flag",
+			cmd:      "stop",
+			args:     []string{"--all"},
+			clientID: "",
+			want:     []string{"stop", "--all"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := appendClientIDForAll(tc.cmd, tc.args, tc.clientID)
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRemoteStopArchiveAllForwardsClientID(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "config.json")
+	cfg := &remote.Config{
+		ClientID: "cid-laptop",
+	}
+	if err := cfg.AddOrUpdateHost("srv", "dev@kvm-srv", "overstand", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := remote.SaveConfig(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	logPath := filepath.Join(tmp, "ssh.log")
+	mockSSH := filepath.Join(tmp, "mock-ssh.py")
+	script := "#!/usr/bin/env python3\n" +
+		"import sys\n" +
+		"cmd = sys.argv[-1]\n" +
+		"with open(" + fmt.Sprintf("%q", logPath) + ", 'a') as f:\n" +
+		"    f.write(cmd + '\\n')\n"
+	if err := os.WriteFile(mockSSH, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("OVERSTAND_CONFIG", cfgPath)
+	t.Setenv("OVERSTAND_HOME", filepath.Join(tmp, "state"))
+	t.Setenv("OVERSTAND_SSH_CONFIG", filepath.Join(tmp, "ssh_config"))
+	t.Setenv("OVERSTAND_SSH_BIN", mockSSH)
+	t.Setenv("OVERSTAND_HOST", "")
+
+	// 1. `overstand remote stop --all` and `overstand remote archive --all --stop`
+	if err := runRemote(context.Background(), []string{"stop", "--all"}); err != nil {
+		t.Fatalf("runRemote stop --all: %v", err)
+	}
+	if err := runRemote(context.Background(), []string{"archive", "--all", "--stop"}); err != nil {
+		t.Fatalf("runRemote archive --all --stop: %v", err)
+	}
+	// 2. Explicit --client-id should not be duplicated
+	if err := runRemote(context.Background(), []string{"stop", "--all", "--client-id", "other-cid"}); err != nil {
+		t.Fatalf("runRemote stop --all --client-id other-cid: %v", err)
+	}
+	// 3. `maybeForwardRemote` for `stop --all` and `archive --all`
+	for _, tc := range []struct {
+		cmd  string
+		args []string
+	}{
+		{"stop", []string{"--all"}},
+		{"archive", []string{"--all"}},
+	} {
+		handled, err := maybeForwardRemote(context.Background(), tc.cmd, tc.args)
+		if !handled || err != nil {
+			t.Fatalf("expected maybeForwardRemote %s %v to forward (handled=%v, err=%v)", tc.cmd, tc.args, handled, err)
+		}
+	}
+
+	raw, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read ssh log: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 5 {
+		t.Fatalf("expected 5 ssh invocations, got %d:\n%s", len(lines), string(raw))
+	}
+	for _, idx := range []int{0, 1, 3, 4} {
+		if !strings.Contains(lines[idx], "--client-id") || !strings.Contains(lines[idx], "cid-laptop") {
+			t.Fatalf("line %d missing --client-id cid-laptop: %q", idx, lines[idx])
+		}
+	}
+	if strings.Count(lines[2], "--client-id") != 1 || !strings.Contains(lines[2], "other-cid") {
+		t.Fatalf("line 2 should preserve single explicit --client-id other-cid: %q", lines[2])
+	}
+}
+
+
+func TestForwardLifecycleEnvBindsMatchedRemoteInstance(t *testing.T) {
+	t.Setenv("OVERSTAND_INSTANCE", "")
+	tgt := remote.Target{
+		Alias:          "kvm1",
+		Host:           "root@kvm1",
+		RemoteBin:      "overstand",
+		ClientID:       "cid12345",
+		RemoteInstance: "proj-a-slot-1234",
+	}
+
+	// Implicit call (or `dial overstand`) binds OVERSTAND_INSTANCE from matched route.
+	for _, explicit := range []string{"", "overstand"} {
+		env := forwardLifecycleEnv(tgt, explicit, false)
+		if env["OVERSTAND_INSTANCE"] != "proj-a-slot-1234" {
+			t.Fatalf("explicit=%q: expected OVERSTAND_INSTANCE=proj-a-slot-1234, got %q", explicit, env["OVERSTAND_INSTANCE"])
+		}
+	}
+
+	// Explicit instance arg or --all does not inject route RemoteInstance.
+	if env := forwardLifecycleEnv(tgt, "custom-sb", false); env["OVERSTAND_INSTANCE"] != "" {
+		t.Fatalf("expected empty OVERSTAND_INSTANCE when explicit instance given, got %q", env["OVERSTAND_INSTANCE"])
+	}
+	if env := forwardLifecycleEnv(tgt, "", true); env["OVERSTAND_INSTANCE"] != "" {
+		t.Fatalf("expected empty OVERSTAND_INSTANCE when --all is set, got %q", env["OVERSTAND_INSTANCE"])
+	}
+}
