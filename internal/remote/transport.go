@@ -141,6 +141,9 @@ func ForwardEnv(clientID string) map[string]string {
 	if idleArch := strings.TrimSpace(os.Getenv("OVERSTAND_IDLE_ARCHIVE")); idleArch != "" {
 		env["OVERSTAND_IDLE_ARCHIVE"] = idleArch
 	}
+	if bootTO := strings.TrimSpace(os.Getenv("OVERSTAND_BOOT_TIMEOUT")); bootTO != "" {
+		env["OVERSTAND_BOOT_TIMEOUT"] = bootTO
+	}
 	return env
 }
 
@@ -164,6 +167,9 @@ func RunCommand(ctx context.Context, opts ExecOptions) error {
 	}
 	remoteCmd := BuildRemoteCommand(opts.Target.RemoteBin, opts.Env, opts.Args)
 	sshArgs := []string{"-T"}
+	if opts.Stdin == nil {
+		sshArgs = append(sshArgs, "-n")
+	}
 	if opts.Batch {
 		sshArgs = append(sshArgs, "-o", "BatchMode=yes", "-o", "ConnectTimeout=8")
 	}

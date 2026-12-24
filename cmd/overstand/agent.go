@@ -81,7 +81,9 @@ func runAgentExec(ctx context.Context, args []string) error {
 		cpus        = fs.Int("cpus", 0, "Virtual CPUs")
 		memoryMiB   = fs.Int64("memory", 0, "Guest RAM in MiB")
 		idleStop    = fs.String("idle-stop", "", "Idle stop duration or 'off'")
+		netMode     = fs.String("net", "", "Network mode override ('user' or 'none')")
 		idleArchive = fs.String("idle-archive", "", "Idle archive duration or 'off'")
+		timeout     = fs.Duration("timeout", 0, "Boot & SSH readiness timeout override (env: OVERSTAND_BOOT_TIMEOUT)")
 		recreate    = fs.Bool("recreate", false, "Destroy and recreate the task sandbox before running")
 		downAfter   = fs.Bool("down", false, "Destroy the task sandbox after pi exits")
 	)
@@ -159,7 +161,7 @@ func runAgentExec(ctx context.Context, args []string) error {
 	if wd := strings.TrimSpace(*workDir); wd != "" {
 		upArgs = append(upArgs, "--work-dir", wd)
 	}
-	if *noSync {
+	if *noSync || (doContinue && !*recreate && !*syncAll) {
 		upArgs = append(upArgs, "--no-sync")
 	}
 	if *syncAll {
@@ -176,6 +178,12 @@ func runAgentExec(ctx context.Context, args []string) error {
 	}
 	if v := strings.TrimSpace(*idleArchive); v != "" {
 		upArgs = append(upArgs, "--idle-archive", v)
+	}
+	if v := strings.TrimSpace(*netMode); v != "" {
+		upArgs = append(upArgs, "--net", v)
+	}
+	if *timeout > 0 {
+		upArgs = append(upArgs, "--timeout", timeout.String())
 	}
 	if *recreate {
 		upArgs = append(upArgs, "--recreate")

@@ -180,3 +180,39 @@ sys.exit(1)
 		t.Fatalf("expected remote templates forwarded, got %+v", rep.Templates)
 	}
 }
+
+func TestRunCommandPassesDashNWhenStdinNil(t *testing.T) {
+	dir := t.TempDir()
+	argsLog := filepath.Join(dir, "ssh_args.txt")
+	mockSSH := filepath.Join(dir, "mock-ssh")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > " + argsLog + "\n"
+	if err := os.WriteFile(mockSSH, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OVERSTAND_SSH_BIN", mockSSH)
+
+	// Stdin == nil must pass -n so ssh never consumes caller stdin in pipelines/heredocs.
+	if err := RunCommand(context.Background(), ExecOptions{
+		Target: Target{Host: "dev@kvm-box", RemoteBin: "overstand"},
+		Args:   []string{"list"},
+	}); err != nil {
+		t.Fatalf("RunCommand(Stdin=nil): %v", err)
+	}
+	raw, _ := os.ReadFile(argsLog)
+	if !strings.Contains(string(raw), "\n-n\n") && !strings.HasPrefix(string(raw), "-n\n") {
+		t.Fatalf("expected -n flag when Stdin is nil, got:\n%s", string(raw))
+	}
+
+	// Stdin != nil (e.g. DialBridge) must NOT pass -n.
+	if err := RunCommand(context.Background(), ExecOptions{
+		Target: Target{Host: "dev@kvm-box", RemoteBin: "overstand"},
+		Args:   []string{"dial", "overstand"},
+		Stdin:  strings.NewReader("CONNECT"),
+	}); err != nil {
+		t.Fatalf("RunCommand(Stdin!=nil): %v", err)
+	}
+	raw2, _ := os.ReadFile(argsLog)
+	if strings.Contains(string(raw2), "\n-n\n") || strings.HasPrefix(string(raw2), "-n\n") {
+		t.Fatalf("expected no -n flag when Stdin is provided, got:\n%s", string(raw2))
+	}
+}
