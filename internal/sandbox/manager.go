@@ -2,7 +2,6 @@ package sandbox
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -31,39 +30,44 @@ const (
 
 // InstanceState is persisted as state.json per sandbox instance (daemon-optional design).
 type InstanceState struct {
-	Name           string                 `json:"name"`
-	SSHAlias       string                 `json:"ssh_alias"`
-	WorkDir        string                 `json:"work_dir"`
-	Template       string                 `json:"template,omitempty"`
-	SessionKey     string                 `json:"session_key,omitempty"`
-	SessionSource  string                 `json:"session_source,omitempty"`
-	OwnerAncestors []ProcessAnchor        `json:"owner_ancestors,omitempty"`
-	OverstandBin   string                 `json:"overstand_bin,omitempty"`
-	CPUs           int                    `json:"cpus"`
-	MemoryMiB      int64                  `json:"memory_mib"`
-	CID            int64                  `json:"cid"`
-	SSHVsockPort   uint32                 `json:"ssh_vsock_port"`
-	NetVsockPort   uint32                 `json:"net_vsock_port,omitempty"`
-	FwdVsockPort   uint32                 `json:"fwd_vsock_port,omitempty"`
-	NetMode        string                 `json:"net_mode,omitempty"`
-	Ports          []netstack.PortMapping `json:"ports,omitempty"`
-	InstanceDir    string                 `json:"instance_dir"`
-	RuntimeDir     string                 `json:"runtime_dir"`
-	RootfsCopy     string                 `json:"rootfs_copy"`
-	KernelPath     string                 `json:"kernel_path"`
-	InitramfsPath  string                 `json:"initramfs_path,omitempty"`
-	APISocket      string                 `json:"api_socket"`
-	VsockSocket    string                 `json:"vsock_socket"`
-	VirtiofsSock   string                 `json:"virtiofs_socket"`
-	ConsoleLog     string                 `json:"console_log"`
-	VirtiofsdLog   string                 `json:"virtiofsd_log"`
-	CHLog          string                 `json:"ch_log"`
-	NetLog         string                 `json:"net_log,omitempty"`
-	VirtiofsdPID   int                    `json:"virtiofsd_pid"`
-	CHPID          int                    `json:"ch_pid"`
-	NetPID         int                    `json:"net_pid,omitempty"`
-	CreatedAt      time.Time              `json:"created_at"`
-	ReusedExisting bool                   `json:"-"`
+	Name               string                 `json:"name"`
+	SSHAlias           string                 `json:"ssh_alias"`
+	WorkDir            string                 `json:"work_dir"`
+	Template           string                 `json:"template,omitempty"`
+	SessionKey         string                 `json:"session_key,omitempty"`
+	SessionSource      string                 `json:"session_source,omitempty"`
+	OwnerAncestors     []ProcessAnchor        `json:"owner_ancestors,omitempty"`
+	OverstandBin       string                 `json:"overstand_bin,omitempty"`
+	CloudHypervisorBin string                 `json:"cloud_hypervisor_bin,omitempty"`
+	VirtiofsdBin       string                 `json:"virtiofsd_bin,omitempty"`
+	CPUs               int                    `json:"cpus"`
+	MemoryMiB          int64                  `json:"memory_mib"`
+	CID                int64                  `json:"cid"`
+	SSHVsockPort       uint32                 `json:"ssh_vsock_port"`
+	NetVsockPort       uint32                 `json:"net_vsock_port,omitempty"`
+	FwdVsockPort       uint32                 `json:"fwd_vsock_port,omitempty"`
+	CtrlVsockPort      uint32                 `json:"ctrl_vsock_port,omitempty"`
+	NetMode            string                 `json:"net_mode,omitempty"`
+	Ports              []netstack.PortMapping `json:"ports,omitempty"`
+	InstanceDir        string                 `json:"instance_dir"`
+	RuntimeDir         string                 `json:"runtime_dir"`
+	RootfsCopy         string                 `json:"rootfs_copy"`
+	KernelPath         string                 `json:"kernel_path"`
+	InitramfsPath      string                 `json:"initramfs_path,omitempty"`
+	APISocket          string                 `json:"api_socket"`
+	VsockSocket        string                 `json:"vsock_socket"`
+	VirtiofsSock       string                 `json:"virtiofs_socket"`
+	ConsoleLog         string                 `json:"console_log"`
+	VirtiofsdLog       string                 `json:"virtiofsd_log"`
+	CHLog              string                 `json:"ch_log"`
+	NetLog             string                 `json:"net_log,omitempty"`
+	VirtiofsdPID       int                    `json:"virtiofsd_pid"`
+	CHPID              int                    `json:"ch_pid"`
+	NetPID             int                    `json:"net_pid,omitempty"`
+	CreatedAt          time.Time              `json:"created_at"`
+	StoppedAt          *time.Time             `json:"stopped_at,omitempty"`
+	ReusedExisting     bool                   `json:"-"`
+	RestartedFrom      string                 `json:"-"`
 }
 
 // InstanceStatus enriches InstanceState with live runtime status.
@@ -73,7 +77,7 @@ type InstanceStatus struct {
 	VMState string `json:"vm_state,omitempty"`
 }
 
-// UpOptions configures launching a new sandbox instance.
+// UpOptions configures launching or waking a sandbox instance.
 type UpOptions struct {
 	Name             string
 	NewInstance      bool
@@ -85,6 +89,7 @@ type UpOptions struct {
 	CPUs             int
 	MemoryMiB        int64
 	NetMode          string // "user" (default) or "none"
+	NetModeExplicit  bool   // true when caller explicitly requested NetMode override
 	Ports            []netstack.PortMapping
 	KernelPath       string
 	InitramfsPath    string
@@ -285,9 +290,11 @@ func (m *Manager) LoadState(nameOrHost string) (*InstanceState, error) {
 
 // Up launches virtiofsd + Cloud Hypervisor (+ optional user-space net-daemon),
 // injects SSH access, and waits until ready.
-// If a healthy sandbox with the resolved name is already running for WorkDir and
-// opts.Recreate is false, Up is idempotent and returns the existing instance.
-// Pass opts.Name or opts.NewInstance=true to run multiple parallel sandboxes for the same WorkDir.
+//   - If a healthy sandbox with the resolved name is already running for WorkDir and
+//     opts.Recreate is false, Up is idempotent and returns the existing instance.
+//   - If a stopped sandbox exists for WorkDir and opts.Recreate is false, Up wakes it
+//     from its preserved disk (`st.RestartedFrom = "stopped"`).
+//   - Pass opts.Name or opts.NewInstance=true to run multiple parallel sandboxes for the same WorkDir.
 func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error) {
 	if opts.WorkDir == "" {
 		opts.WorkDir = "."
@@ -307,7 +314,9 @@ func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error
 		return nil, errors.New("refusing to mount host root '/' as work-dir")
 	}
 
-	netMode := strings.ToLower(strings.TrimSpace(opts.NetMode))
+	netModeRaw := strings.ToLower(strings.TrimSpace(opts.NetMode))
+	netModeExplicit := opts.NetModeExplicit || (netModeRaw != "" && netModeRaw != "user")
+	netMode := netModeRaw
 	if netMode == "" {
 		netMode = "user"
 	}
@@ -352,22 +361,25 @@ func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error
 		opts.WaitTimeout = 30 * time.Second
 	}
 
-	// Idempotent reuse when this named sandbox is already running for the same workspace.
+	// Reuse running sandbox or wake stopped sandbox when bound to the same WorkDir and --recreate is false.
 	if existing, err := m.LoadState(name); err == nil {
-		if processAlive(existing.CHPID) && !opts.Recreate && existing.WorkDir == absWorkDir {
+		if !opts.Recreate && existing.WorkDir == absWorkDir {
 			_ = m.EnsureSSHConfig(opts.OverstandBin)
-			if opts.WaitSSH {
-				probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-				err := vsock.ProbeSSHReady(probeCtx, existing.VsockSocket, existing.SSHVsockPort)
-				cancel()
-				if err == nil {
-					existing.ReusedExisting = true
-					return existing, nil
-				}
-			} else {
-				existing.ReusedExisting = true
-				return existing, nil
-			}
+			return m.EnsureRunning(ctx, name, WakeOptions{
+				Session:          &callerSession,
+				UpdateSession:    true,
+				CPUs:             opts.CPUs,
+				MemoryMiB:        opts.MemoryMiB,
+				NetMode:          netMode,
+				NetModeExplicit:  netModeExplicit,
+				Ports:            opts.Ports,
+				CloudHypervisor:  opts.CloudHypervisor,
+				Virtiofsd:        opts.Virtiofsd,
+				OverstandBin:     opts.OverstandBin,
+				WaitSSH:          opts.WaitSSH,
+				WaitTimeout:      opts.WaitTimeout,
+				DisableNetDaemon: opts.DisableNetDaemon,
+			})
 		}
 		_ = m.Down(ctx, name)
 	}
@@ -430,198 +442,66 @@ func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error
 		return nil, err
 	}
 
-	instDir := m.instanceDir(name)
-	runDir := m.runtimeDir(name)
-	if err := os.MkdirAll(instDir, 0o700); err != nil {
-		return nil, fmt.Errorf("create instance dir: %w", err)
-	}
-	if err := os.MkdirAll(runDir, 0o700); err != nil {
-		return nil, fmt.Errorf("create runtime dir: %w", err)
-	}
-
-	privKeyPath, pubKeyLine, err := sshconfig.EnsureKeypair(filepath.Join(m.StateRoot, "ssh"))
-	if err != nil {
-		return nil, fmt.Errorf("prepare ssh keypair: %w", err)
-	}
-
-	rootfsCopy := filepath.Join(instDir, "rootfs.raw")
-	if err := CloneDiskReflink(opts.BaseRootfsPath, rootfsCopy); err != nil {
-		return nil, fmt.Errorf("clone rootfs %s -> %s: %w", opts.BaseRootfsPath, rootfsCopy, err)
-	}
-	_ = os.Chmod(rootfsCopy, 0o600)
-
-	cid := deriveCID(name)
-	apiSock := filepath.Join(runDir, "ch.sock")
-	vsockSock := filepath.Join(runDir, "vsock.sock")
-	vfsSock := filepath.Join(runDir, "vfs.sock")
-	for _, s := range []string{apiSock, vsockSock, vfsSock} {
-		_ = os.Remove(s)
-	}
-
-	st := &InstanceState{
-		Name:           name,
-		SSHAlias:       CanonicalSSHHost,
-		WorkDir:        absWorkDir,
-		Template:       usedTemplate,
-		SessionKey:     callerSession.SessionKey,
-		SessionSource:  callerSession.SessionSource,
-		OwnerAncestors: callerSession.Ancestors,
-		OverstandBin:   opts.OverstandBin,
-		CPUs:           opts.CPUs,
-		MemoryMiB:      opts.MemoryMiB,
-		CID:            cid,
-		SSHVsockPort:   vsock.DefaultSSHVsockPort,
-		NetVsockPort:   vsock.DefaultNetVsockPort,
-		FwdVsockPort:   vsock.DefaultFwdVsockPort,
-		NetMode:        netMode,
-		Ports:          opts.Ports,
-		InstanceDir:    instDir,
-		RuntimeDir:     runDir,
-		RootfsCopy:     rootfsCopy,
-		KernelPath:     opts.KernelPath,
-		InitramfsPath:  opts.InitramfsPath,
-		APISocket:      apiSock,
-		VsockSocket:    vsockSock,
-		VirtiofsSock:   vfsSock,
-		ConsoleLog:     filepath.Join(instDir, "console.log"),
-		VirtiofsdLog:   filepath.Join(instDir, "virtiofsd.log"),
-		CHLog:          filepath.Join(instDir, "cloud-hypervisor.log"),
-		NetLog:         filepath.Join(instDir, "net-daemon.log"),
-		CreatedAt:      time.Now().UTC(),
-	}
-
-	cleanupOnErr := true
-	defer func() {
-		if cleanupOnErr {
-			_ = m.teardownState(context.Background(), st, false)
+	var created *InstanceState
+	err = withInstanceLock(m.lockFile(name), func() error {
+		instDir := m.instanceDir(name)
+		runDir := m.runtimeDir(name)
+		if err := os.MkdirAll(instDir, 0o700); err != nil {
+			return fmt.Errorf("create instance dir: %w", err)
 		}
-	}()
+		if err := os.MkdirAll(runDir, 0o700); err != nil {
+			return fmt.Errorf("create runtime dir: %w", err)
+		}
 
-	// 1. Launch virtiofsd strictly with --readonly so the guest can never mutate host files.
-	sandboxMode := detectVirtiofsdSandboxMode()
-	vfsArgs := buildVirtiofsdArgs(opts.Virtiofsd, vfsSock, absWorkDir, sandboxMode)
-	vfsPID, err := startDetachedProcess(opts.Virtiofsd, vfsArgs, st.VirtiofsdLog)
+		rootfsCopy := filepath.Join(instDir, "rootfs.raw")
+		if err := CloneDiskReflink(opts.BaseRootfsPath, rootfsCopy); err != nil {
+			return fmt.Errorf("clone rootfs %s -> %s: %w", opts.BaseRootfsPath, rootfsCopy, err)
+		}
+		_ = os.Chmod(rootfsCopy, 0o600)
+
+		st := &InstanceState{
+			Name:               name,
+			SSHAlias:           CanonicalSSHHost,
+			WorkDir:            absWorkDir,
+			Template:           usedTemplate,
+			SessionKey:         callerSession.SessionKey,
+			SessionSource:      callerSession.SessionSource,
+			OwnerAncestors:     callerSession.Ancestors,
+			OverstandBin:       opts.OverstandBin,
+			CloudHypervisorBin: opts.CloudHypervisor,
+			VirtiofsdBin:       opts.Virtiofsd,
+			CPUs:               opts.CPUs,
+			MemoryMiB:          opts.MemoryMiB,
+			CID:                deriveCID(name),
+			SSHVsockPort:       vsock.DefaultSSHVsockPort,
+			NetVsockPort:       vsock.DefaultNetVsockPort,
+			FwdVsockPort:       vsock.DefaultFwdVsockPort,
+			CtrlVsockPort:      vsock.DefaultCtrlVsockPort,
+			NetMode:            netMode,
+			Ports:              opts.Ports,
+			InstanceDir:        instDir,
+			RuntimeDir:         runDir,
+			RootfsCopy:         rootfsCopy,
+			KernelPath:         opts.KernelPath,
+			InitramfsPath:      opts.InitramfsPath,
+			ConsoleLog:         filepath.Join(instDir, "console.log"),
+			VirtiofsdLog:       filepath.Join(instDir, "virtiofsd.log"),
+			CHLog:              filepath.Join(instDir, "cloud-hypervisor.log"),
+			NetLog:             filepath.Join(instDir, "net-daemon.log"),
+			CreatedAt:          time.Now().UTC(),
+		}
+
+		if err := m.bootInstance(ctx, st, false, opts.WaitSSH, opts.WaitTimeout, opts.DisableNetDaemon); err != nil {
+			_ = m.teardownState(context.Background(), st, false)
+			return err
+		}
+		created = st
+		return nil
+	})
 	if err != nil {
-		return nil, fmt.Errorf("start virtiofsd (%s): %w", opts.Virtiofsd, err)
-	}
-	st.VirtiofsdPID = vfsPID
-
-	sockCtx, cancelSock := context.WithTimeout(ctx, 5*time.Second)
-	err = waitForFile(sockCtx, vfsSock)
-	cancelSock()
-	if err != nil {
-		return nil, fmt.Errorf("virtiofsd socket did not appear: %w%s", err, formatLogTail("virtiofsd.log", st.VirtiofsdLog, 15))
-	}
-
-	// 2. Launch Cloud Hypervisor listening on apiSock.
-	chPID, err := startDetachedProcess(opts.CloudHypervisor, []string{"--api-socket", apiSock}, st.CHLog)
-	if err != nil {
-		return nil, fmt.Errorf("start cloud-hypervisor (%s): %w", opts.CloudHypervisor, err)
-	}
-	st.CHPID = chPID
-
-	ch := chclient.New(apiSock)
-	apiCtx, cancelAPI := context.WithTimeout(ctx, 5*time.Second)
-	err = ch.WaitReady(apiCtx)
-	cancelAPI()
-	if err != nil {
-		return nil, fmt.Errorf("cloud-hypervisor API not ready: %w%s", err, formatLogTail("cloud-hypervisor.log", st.CHLog, 15))
-	}
-
-	// 3. Configure and boot VM with direct kernel boot, virtio-fs (ro), vsock, and network params.
-	pubB64 := base64.RawURLEncoding.EncodeToString([]byte(pubKeyLine))
-	cmdline := fmt.Sprintf(
-		"console=ttyS0 root=/dev/vda rw quiet overstand.workspace_tag=%s overstand.ssh_port=%d overstand.net=%s overstand.net_port=%d overstand.fwd_port=%d overstand.time=%d overstand.pubkey=%s",
-		DefaultWorkspaceTag, st.SSHVsockPort, st.NetMode, st.NetVsockPort, st.FwdVsockPort, time.Now().Unix(), pubB64,
-	)
-
-	vmCfg := chclient.VmConfig{
-		Cpus: &chclient.CpusConfig{
-			BootVcpus: st.CPUs,
-			MaxVcpus:  st.CPUs,
-		},
-		Memory: &chclient.MemoryConfig{
-			Size:   st.MemoryMiB * 1024 * 1024,
-			Shared: true, // required for vhost-user virtio-fs
-		},
-		Payload: chclient.PayloadConfig{
-			Kernel:    st.KernelPath,
-			Initramfs: st.InitramfsPath,
-			Cmdline:   cmdline,
-		},
-		Disks: []chclient.DiskConfig{
-			{Path: st.RootfsCopy, ImageType: "Raw"},
-		},
-		Fs: []chclient.FsConfig{
-			{
-				Tag:       DefaultWorkspaceTag,
-				Socket:    st.VirtiofsSock,
-				NumQueues: 1,
-				QueueSize: 1024,
-			},
-		},
-		Vsock: &chclient.VsockConfig{
-			CID:    st.CID,
-			Socket: st.VsockSocket,
-		},
-		Serial: &chclient.ConsoleConfig{
-			Mode: "File",
-			File: st.ConsoleLog,
-		},
-		Console: &chclient.ConsoleConfig{
-			Mode: "Off",
-		},
-		Rng: &chclient.RngConfig{
-			Src: "/dev/urandom",
-		},
-	}
-
-	if err := ch.CreateVM(ctx, vmCfg); err != nil {
-		return nil, fmt.Errorf("cloud-hypervisor vm.create: %w%s%s", err, formatLogTail("cloud-hypervisor.log", st.CHLog, 15), formatLogTail("virtiofsd.log", st.VirtiofsdLog, 15))
-	}
-	if err := ch.BootVM(ctx); err != nil {
-		return nil, fmt.Errorf("cloud-hypervisor vm.boot: %w%s%s", err, formatLogTail("cloud-hypervisor.log", st.CHLog, 15), formatLogTail("virtiofsd.log", st.VirtiofsdLog, 15))
-	}
-
-	// 4. Persist state.json and ensure canonical `Host overstand *.overstand` in ~/.ssh/config.
-	if err := m.saveState(st); err != nil {
 		return nil, err
 	}
-	if err := sshconfig.UpsertHost(m.SSHConfigPath, sshconfig.HostEntry{
-		Alias:        CanonicalSSHHost,
-		HostPattern:  "overstand *.overstand",
-		User:         "root",
-		IdentityFile: privKeyPath,
-		OverstandBin: opts.OverstandBin,
-		VsockPort:    st.SSHVsockPort,
-	}); err != nil {
-		return nil, fmt.Errorf("update ssh config %s: %w", m.SSHConfigPath, err)
-	}
-
-	// 5. Start detached user-space net-daemon when networking or port forwarding is enabled.
-	if !opts.DisableNetDaemon && (st.NetMode == "user" || len(st.Ports) > 0) && canSpawnNetDaemon(opts.OverstandBin) {
-		netPID, err := startDetachedProcess(opts.OverstandBin, []string{"net-daemon", st.Name}, st.NetLog)
-		if err != nil {
-			return nil, fmt.Errorf("start user-space net-daemon: %w", err)
-		}
-		st.NetPID = netPID
-		if err := m.saveState(st); err != nil {
-			return nil, err
-		}
-	}
-
-	// 6. Wait until guest standd + sshd answer over AF_VSOCK.
-	if opts.WaitSSH {
-		waitCtx, cancelWait := context.WithTimeout(ctx, opts.WaitTimeout)
-		err = waitForSSHReady(waitCtx, st.VsockSocket, st.SSHVsockPort)
-		cancelWait()
-		if err != nil {
-			return nil, fmt.Errorf("sandbox booted but SSH over vsock did not become ready: %w%s", err, formatLogTail("console.log", st.ConsoleLog, 25))
-		}
-	}
-
-	cleanupOnErr = false
-	return st, nil
+	return created, nil
 }
 
 func canSpawnNetDaemon(binPath string) bool {
@@ -738,9 +618,14 @@ func (m *Manager) Down(ctx context.Context, nameOrHost string) error {
 		name := InstanceNameFromTarget(nameOrHost)
 		_ = os.RemoveAll(m.runtimeDir(name))
 		_ = os.RemoveAll(m.instanceDir(name))
+		_ = os.Remove(m.lockFile(name))
 		return err
 	}
-	return m.teardownState(ctx, st, false)
+	err = withInstanceLock(m.lockFile(st.Name), func() error {
+		return m.teardownState(ctx, st, false)
+	})
+	_ = os.Remove(m.lockFile(st.Name))
+	return err
 }
 
 // DownAll destroys every recorded sandbox instance.
@@ -751,7 +636,11 @@ func (m *Manager) DownAll(ctx context.Context) (int, error) {
 	}
 	count := 0
 	for _, it := range items {
-		if err := m.teardownState(ctx, &it.InstanceState, false); err != nil {
+		err := withInstanceLock(m.lockFile(it.Name), func() error {
+			return m.teardownState(ctx, &it.InstanceState, false)
+		})
+		_ = os.Remove(m.lockFile(it.Name))
+		if err != nil {
 			return count, err
 		}
 		count++
@@ -759,7 +648,7 @@ func (m *Manager) DownAll(ctx context.Context) (int, error) {
 	return count, nil
 }
 
-func (m *Manager) stopProcesses(ctx context.Context, st *InstanceState) {
+func (m *Manager) stopProcessesHard(ctx context.Context, st *InstanceState) {
 	if st == nil {
 		return
 	}
@@ -772,8 +661,8 @@ func (m *Manager) stopProcesses(ctx context.Context, st *InstanceState) {
 		_ = ch.ShutdownVMM(shutdownCtx)
 	}
 
-	terminatePID(st.NetPID, 1*time.Second)
 	terminatePID(st.CHPID, 2*time.Second)
+	terminatePID(st.NetPID, 1*time.Second)
 	terminatePID(st.VirtiofsdPID, 1*time.Second)
 }
 
@@ -781,7 +670,7 @@ func (m *Manager) teardownState(ctx context.Context, st *InstanceState, cleanSSH
 	if st == nil {
 		return nil
 	}
-	m.stopProcesses(ctx, st)
+	m.stopProcessesHard(ctx, st)
 
 	if st.RuntimeDir != "" {
 		_ = os.RemoveAll(st.RuntimeDir)
@@ -1100,16 +989,15 @@ func looksLikeImagePath(s string) bool {
 }
 
 // resolveUpInstanceName picks the sandbox name for an unnamed `overstand up`:
-//  1. If a running sandbox for absWorkDir already belongs to callerSession, reuse its name.
-//  2. If the default directory name is idle or owned by the same session, use it.
-//  3. If the default directory name is actively owned by another live session,
-//     allocate a fresh non-colliding name so parallel agent sessions stay isolated automatically.
+//  1. If a running or stopped sandbox for absWorkDir belongs to callerSession, reuse/wake its name.
+//  2. If the default directory name is free, owned by the same session, or stopped with no live owner
+//     and no conflicting explicit SessionKey, use it.
+//  3. If the default directory name is owned by another session (running or stopped),
+//     allocate a fresh non-colliding name so parallel agent sessions never clobber each other's disk.
 func (m *Manager) resolveUpInstanceName(ctx context.Context, absWorkDir string, callerSession SessionContext) string {
 	if items, err := m.List(ctx); err == nil {
+		var stoppedMatch string
 		for _, it := range items {
-			if it.Status != "running" {
-				continue
-			}
 			wd := it.WorkDir
 			if canonWD, err := CanonicalDir(wd); err == nil {
 				wd = canonWD
@@ -1117,15 +1005,24 @@ func (m *Manager) resolveUpInstanceName(ctx context.Context, absWorkDir string, 
 			if wd != absWorkDir {
 				continue
 			}
-			if isSameLiveSession(callerSession, &it.InstanceState) {
+			if !isSameLiveSession(callerSession, &it.InstanceState) {
+				continue
+			}
+			if it.Status == "running" {
 				return it.Name
 			}
+			if stoppedMatch == "" {
+				stoppedMatch = it.Name
+			}
+		}
+		if stoppedMatch != "" {
+			return stoppedMatch
 		}
 	}
 
 	defName := DeriveInstanceName(absWorkDir)
-	if existing, err := m.LoadState(defName); err == nil && processAlive(existing.CHPID) && existing.WorkDir == absWorkDir {
-		if !isSameLiveSession(callerSession, existing) {
+	if existing, err := m.LoadState(defName); err == nil && existing.WorkDir == absWorkDir {
+		if !canClaimExistingDefault(callerSession, existing) {
 			return GenerateUniqueInstanceName(absWorkDir, func(cand string) bool {
 				_, err := os.Stat(m.stateFile(cand))
 				return err == nil
@@ -1133,4 +1030,22 @@ func (m *Manager) resolveUpInstanceName(ctx context.Context, absWorkDir string, 
 		}
 	}
 	return defName
+}
+
+func canClaimExistingDefault(caller SessionContext, existing *InstanceState) bool {
+	if isSameLiveSession(caller, existing) {
+		return true
+	}
+	if processAlive(existing.CHPID) {
+		return false
+	}
+	// Existing sandbox is stopped: never hijack a stopped disk bound to an explicit session key
+	// (such as another `pi` / `codex` / `claude` session) or to a still-alive terminal/agent process.
+	if existing.SessionKey != "" && existing.SessionKey != caller.SessionKey {
+		return false
+	}
+	if primary, ok := primaryOwnerAnchor(existing.OwnerAncestors); ok && processAnchorAlive(primary) {
+		return false
+	}
+	return true
 }

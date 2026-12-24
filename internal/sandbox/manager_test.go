@@ -93,22 +93,44 @@ import socketserver
 args = sys.argv[1:]
 api_sock = args[args.index("--api-socket") + 1]
 vm_cfg = {}
+vm_state = "Created"
+srv_ref = None
 
 def run_vsock_mux(vsock_path):
+    global vm_state
     if os.path.exists(vsock_path):
         os.unlink(vsock_path)
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.bind(vsock_path)
     s.listen(8)
     while True:
-        conn, _ = s.accept()
+        try:
+            conn, _ = s.accept()
+        except Exception:
+            break
         line = b""
         while not line.endswith(b"\n"):
             ch = conn.recv(1)
             if not ch:
                 break
             line += ch
-        if line.startswith(b"CONNECT "):
+        if line.startswith(b"CONNECT 2225"):
+            conn.sendall(b"OK 1025\n")
+            cmd = b""
+            while not cmd.endswith(b"\n"):
+                ch = conn.recv(1)
+                if not ch:
+                    break
+                cmd += ch
+            if cmd.strip() == b"poweroff":
+                print("SHUTDOWN_VIA=ctrl_vsock", flush=True)
+                vm_state = "Shutdown"
+                conn.sendall(b"OK\n")
+                conn.close()
+                if srv_ref is not None:
+                    threading.Thread(target=srv_ref.shutdown, daemon=True).start()
+                break
+        elif line.startswith(b"CONNECT "):
             conn.sendall(b"OK 1024\nSSH-2.0-OpenSSH_Mock\r\n")
         conn.close()
 
@@ -126,25 +148,37 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == "/api/v1/vm.info":
             self.send_response(200)
             self.end_headers()
-            self.wfile.write(json.dumps({"config": vm_cfg, "state": "Running", "memory_actual_size": 1024}).encode())
+            self.wfile.write(json.dumps({"config": vm_cfg, "state": vm_state, "memory_actual_size": 1024}).encode())
     def do_PUT(self):
-        global vm_cfg
+        global vm_cfg, vm_state
         length = int(self.headers.get("Content-Length", "0"))
         body = self.rfile.read(length) if length > 0 else b""
         if self.path == "/api/v1/vm.create":
             vm_cfg = json.loads(body.decode())
+            print("CMDLINE=" + vm_cfg.get("payload", {}).get("cmdline", ""), flush=True)
             vsock_path = vm_cfg["vsock"]["socket"]
             t = threading.Thread(target=run_vsock_mux, args=(vsock_path,), daemon=True)
             t.start()
             self.send_response(204)
             self.end_headers()
-        elif self.path in ("/api/v1/vm.boot", "/api/v1/vm.shutdown", "/api/v1/vmm.shutdown"):
+        elif self.path == "/api/v1/vm.boot":
+            vm_state = "Running"
+            self.send_response(204)
+            self.end_headers()
+        elif self.path == "/api/v1/vm.power-button":
+            print("SHUTDOWN_VIA=power_button", flush=True)
+            vm_state = "Shutdown"
+            self.send_response(204)
+            self.end_headers()
+        elif self.path in ("/api/v1/vm.shutdown", "/api/v1/vmm.shutdown"):
+            vm_state = "Shutdown"
             self.send_response(204)
             self.end_headers()
             if self.path == "/api/v1/vmm.shutdown":
                 threading.Thread(target=self.server.shutdown, daemon=True).start()
 
 srv = UnixHTTPServer(api_sock, Handler)
+srv_ref = srv
 srv.serve_forever()
 `
 	if err := os.WriteFile(mockCH, []byte(chScript), 0o755); err != nil {
@@ -502,7 +536,6 @@ func TestFormatLogTail(t *testing.T) {
 		t.Fatalf("expected empty string for missing log, got %q", empty)
 	}
 }
-
 
 func TestOverstandPrefixedInstanceName(t *testing.T) {
 	tmp := t.TempDir()

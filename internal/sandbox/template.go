@@ -11,8 +11,6 @@ import (
 	"sort"
 	"strings"
 	"time"
-
-	"github.com/bettermultiply/overstand/internal/chclient"
 )
 
 // TemplateMeta describes a reusable, read-only local rootfs template saved from
@@ -218,6 +216,7 @@ func (m *Manager) SaveTemplate(ctx context.Context, opts SaveTemplateOptions) (*
 
 	// Clean up the now-stopped source sandbox so no stale instance lingers.
 	_ = m.teardownState(ctx, st, false)
+	_ = os.Remove(m.lockFile(st.Name))
 
 	return meta, nil
 }
@@ -238,8 +237,8 @@ func (m *Manager) gracefulFlushAndStop(ctx context.Context, st *InstanceState) {
 	exeInfo, exeErr := os.Stat(exe)
 	if keyErr == nil && exeErr == nil && !exeInfo.IsDir() && !strings.HasSuffix(exe, ".test") && processAlive(st.CHPID) {
 		flushCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		proxyCmd := fmt.Sprintf("%q dial %s --port %d", exe, st.Name, st.SSHVsockPort)
-		remoteCmd := "umount -l /workspace 2>/dev/null || true; rm -rf /var/lib/overstand/overlay/upper /var/lib/overstand/overlay/work 2>/dev/null || true; sync; sync; (sleep 0.05; poweroff -f) >/dev/null 2>&1 &"
+		proxyCmd := fmt.Sprintf("%q dial %s --port %d --no-wake", exe, st.Name, st.SSHVsockPort)
+		remoteCmd := "umount -l /workspace 2>/dev/null || true; rm -rf /var/lib/overstand/overlay/upper /var/lib/overstand/overlay/work 2>/dev/null || true; sync; sync"
 		_ = exec.CommandContext(
 			flushCtx,
 			"ssh",
@@ -256,38 +255,5 @@ func (m *Manager) gracefulFlushAndStop(ctx context.Context, st *InstanceState) {
 		cancel()
 	}
 
-	// Ask Cloud Hypervisor for graceful ACPI shutdown if still running, and wait up to 4s
-	// for the guest to transition to Shutdown / exit before killing the VMM process.
-	if st.APISocket != "" && processAlive(st.CHPID) {
-		ch := chclient.New(st.APISocket)
-		shutCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		_ = ch.ShutdownVM(shutCtx)
-		cancel()
-
-		deadline := time.Now().Add(4 * time.Second)
-		for time.Now().Before(deadline) {
-			if !processAlive(st.CHPID) {
-				break
-			}
-			infoCtx, icancel := context.WithTimeout(ctx, 300*time.Millisecond)
-			info, err := ch.Info(infoCtx)
-			icancel()
-			if err == nil && (info.State == "Shutdown" || info.State == "Created") {
-				break
-			}
-			// Mock servers in unit tests report "Running" unconditionally after ShutdownVM;
-			// don't stall for the full 4s if VsockSocket has no real SSH guest behind it.
-			if info != nil && info.State == "Running" && st.CHLog != "" {
-				// Short poll interval
-				time.Sleep(80 * time.Millisecond)
-				if time.Until(deadline) < 3500*time.Millisecond {
-					break
-				}
-				continue
-			}
-			time.Sleep(80 * time.Millisecond)
-		}
-	}
-
-	m.stopProcesses(ctx, st)
+	m.gracefulShutdownProcesses(ctx, st, 4*time.Second)
 }

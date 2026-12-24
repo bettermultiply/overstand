@@ -24,6 +24,7 @@ func main() {
 		portFlag   = flag.Uint("port", uint(cfg.SSHVsockPort), "AF_VSOCK port to listen on for SSH")
 		netPort    = flag.Uint("net-port", uint(cfg.NetVsockPort), "AF_VSOCK port for user-space IPv4 networking")
 		fwdPort    = flag.Uint("fwd-port", uint(cfg.FwdVsockPort), "AF_VSOCK port for host-to-guest port forwarding")
+		ctrlPort   = flag.Uint("ctrl-port", uint(cfg.CtrlVsockPort), "AF_VSOCK port for lifecycle control (graceful poweroff)")
 		netMode    = flag.String("net", cfg.NetMode, "Guest network mode (user | none)")
 		sshdFlag   = flag.String("sshd-addr", cfg.SSHDAddr, "Local sshd TCP address to forward to")
 		tagFlag    = flag.String("workspace-tag", cfg.WorkspaceTag, "virtio-fs tag for read-only host workspace")
@@ -34,6 +35,7 @@ func main() {
 	cfg.SSHVsockPort = uint32(*portFlag)
 	cfg.NetVsockPort = uint32(*netPort)
 	cfg.FwdVsockPort = uint32(*fwdPort)
+	cfg.CtrlVsockPort = uint32(*ctrlPort)
 	cfg.NetMode = *netMode
 	cfg.SSHDAddr = *sshdFlag
 	cfg.WorkspaceTag = *tagFlag
@@ -50,7 +52,7 @@ func main() {
 		if err := guest.SetupWorkspaceOverlay(cfg); err != nil {
 			log.Printf("warning: workspace overlay mount issue: %v", err)
 		} else {
-			log.Printf("mounted virtio-fs tag=%q (ro) + OverlayFS at %s", cfg.WorkspaceTag, cfg.WorkspaceDir)
+			log.Printf("mounted virtio-fs tag=%q (ro) + OverlayFS at %s (preserve_overlay=%v)", cfg.WorkspaceTag, cfg.WorkspaceDir, cfg.PreserveOverlay)
 		}
 
 		if err := guest.ConfigureWorkspaceLoginShell("/etc/passwd", "/usr/local/bin/overstand-shell", cfg.WorkspaceDir); err != nil {
@@ -75,6 +77,15 @@ func main() {
 			if err := guest.ServePortForward(cfg.FwdVsockPort); err != nil {
 				log.Printf("warning: failed to start port forwarder: %v", err)
 			}
+		}
+	}
+
+	if cfg.CtrlVsockPort > 0 {
+		ctrlCloser, err := guest.ServeLifecycleControl(cfg.CtrlVsockPort, guest.TriggerGracefulPoweroff)
+		if err != nil {
+			log.Printf("warning: failed to start lifecycle control vsock on port %d: %v", cfg.CtrlVsockPort, err)
+		} else {
+			defer ctrlCloser.Close()
 		}
 	}
 

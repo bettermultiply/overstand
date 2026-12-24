@@ -48,6 +48,8 @@ func main() {
 	switch cmd {
 	case "up":
 		err = runUp(ctx, args)
+	case "stop":
+		err = runStop(ctx, args)
 	case "down":
 		err = runDown(ctx, args)
 	case "list", "ls":
@@ -95,10 +97,11 @@ Usage:
 
 Commands:
   doctor    Verify KVM, cloud-hypervisor, virtiofsd, SSH routing, and guest images
-  up        Start or reuse a sandbox (auto-bound to current directory & agent session)
-  list      List active sandboxes, images, ports, and SSH hosts
+  up        Start, wake, or reuse a sandbox (auto-bound to current directory & agent session)
+  stop      Gracefully power off a sandbox while preserving its disk & /workspace changes
+  list      List sandboxes (running / stopped), images, ports, and SSH hosts
   logs      Show guest serial console log for the current session's sandbox
-  down      Destroy the current session's sandbox (or --all)
+  down      Destroy the current session's sandbox and its disk (or --all)
   env       Print 'export OVERSTAND_INSTANCE=<name>' for manual shell binding
   template  Build (Overstandfile) or snapshot reusable local images (build|save|list|rm)
   skill     Install, list, or uninstall the overstand agent skill (pi|claude|codex|opencode|gemini|agents)
@@ -107,13 +110,14 @@ Commands:
 
 Common Examples:
   overstand doctor                              Check prerequisites and image paths
-  overstand up                                  Start/reuse sandbox for current dir & session
+  overstand up                                  Start/wake/reuse sandbox for current dir & session
   overstand up --image go                       Start using saved template "go"
   overstand up --image ./custom-rootfs.raw      Start using a local raw ext4 image file
   overstand up --kernel ./vmlinux --rootfs ./rootfs.raw -p 8080:8080
   overstand up --net none                       Start an offline-isolated sandbox
-  ssh overstand "make test"                     Run commands inside your session's sandbox
-  overstand down                                Destroy your session's sandbox
+  ssh overstand "make test"                     Run commands inside your session's sandbox (auto-wakes if stopped)
+  overstand stop                                Gracefully stop VM and free RAM while preserving disk
+  overstand down                                Destroy your session's sandbox and delete its disk
 
 Session Auto-Routing (no sandbox names to remember):
   overstand automatically binds each sandbox to your active session using:
@@ -152,7 +156,7 @@ func runUp(ctx context.Context, args []string) error {
 		workDir   = fs.String("work-dir", "", "Host directory to mount read-only under OverlayFS /workspace (default: '.')")
 		name      = fs.String("name", "", "Optional explicit sandbox name (usually unnecessary; session routing is automatic)")
 		newInst   = fs.Bool("new", false, "Force creating a fresh parallel sandbox with an auto-generated name")
-		recreate  = fs.Bool("recreate", false, "Destroy and recreate the sandbox if already running")
+		recreate  = fs.Bool("recreate", false, "Destroy and recreate the sandbox if already running or stopped")
 		noWait    = fs.Bool("no-wait", false, "Return immediately after vm.boot without waiting for SSH readiness")
 		timeout   = fs.Duration("timeout", 25*time.Second, "Boot & SSH readiness timeout")
 		pubFlags  multiStringFlag
@@ -164,7 +168,7 @@ func runUp(ctx context.Context, args []string) error {
 		fmt.Fprintf(fs.Output(), `Usage:
   overstand up [work-dir] [flags]
 
-Start or reuse an isolated microVM sandbox bound to [work-dir] (default: current directory)
+Start, wake, or reuse an isolated microVM sandbox bound to [work-dir] (default: current directory)
 and automatically associated with the calling agent/terminal session.
 
 Image & Kernel Flags:
@@ -182,7 +186,7 @@ Resources & Networking Flags:
 
 Lifecycle & Naming Flags:
       --work-dir <dir>      Host directory to mount read-only under /workspace
-      --recreate            Destroy and recreate the current session's sandbox
+      --recreate            Destroy and recreate the current session's sandbox from a clean image
       --name <name>         Optional explicit sandbox name (connect via: ssh <name>.overstand)
       --new                 Force a brand-new parallel sandbox with an auto-generated name
       --no-wait             Return immediately after vm.boot without waiting for SSH
@@ -205,6 +209,13 @@ Examples:
 	if err := fs.Parse(reorderFlagsFirst(args, boolFlags)); err != nil {
 		return err
 	}
+
+	netExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "net" {
+			netExplicit = true
+		}
+	})
 
 	selectedImage := strings.TrimSpace(*image)
 	if s := strings.TrimSpace(*imageS); s != "" {
@@ -237,21 +248,22 @@ Examples:
 	}
 
 	st, err := mgr.Up(ctx, sandbox.UpOptions{
-		Name:           *name,
-		NewInstance:    *newInst,
-		WorkDir:        targetDir,
-		Image:          selectedImage,
-		Template:       *template,
-		Recreate:       *recreate,
-		CPUs:           *cpus,
-		MemoryMiB:      *memoryMiB,
-		NetMode:        *netMode,
-		Ports:          ports,
-		KernelPath:     *kernel,
-		InitramfsPath:  *initramfs,
-		BaseRootfsPath: *rootfs,
-		WaitSSH:        !*noWait,
-		WaitTimeout:    *timeout,
+		Name:            *name,
+		NewInstance:     *newInst,
+		WorkDir:         targetDir,
+		Image:           selectedImage,
+		Template:        *template,
+		Recreate:        *recreate,
+		CPUs:            *cpus,
+		MemoryMiB:       *memoryMiB,
+		NetMode:         *netMode,
+		NetModeExplicit: netExplicit,
+		Ports:           ports,
+		KernelPath:      *kernel,
+		InitramfsPath:   *initramfs,
+		BaseRootfsPath:  *rootfs,
+		WaitSSH:         !*noWait,
+		WaitTimeout:     *timeout,
 	})
 	if err != nil {
 		return err
@@ -271,7 +283,12 @@ Examples:
 		sourceLabel = fmt.Sprintf("image %q", selectedImage)
 	}
 
-	fmt.Printf("Sandbox %q is ready!\n", st.Name)
+	if st.RestartedFrom != "" {
+		fmt.Printf("Sandbox %q restarted from %s state!\n", st.Name, st.RestartedFrom)
+		fmt.Printf("  Notice   : Disk and /workspace changes were preserved, but previous running processes and /tmp state are gone.\n")
+	} else {
+		fmt.Printf("Sandbox %q is ready!\n", st.Name)
+	}
 	fmt.Printf("  Connect  : ssh %s   (direct: ssh %s)\n", st.SSHAlias, directAlias)
 	if st.SessionSource != "" {
 		fmt.Printf("  Session  : auto-bound via %s\n", st.SessionSource)
@@ -288,9 +305,88 @@ Examples:
 		fmt.Printf("  Ports    : %s\n", strings.Join(ps, ", "))
 	}
 
-	if templates, _ := mgr.ListTemplates(); len(templates) == 0 {
-		fmt.Printf("  Tip      : Build reusable images with `overstand template build -f templates/go.Overstandfile --as go`, then run `overstand up --image go`.\n")
+	if st.RestartedFrom == "" {
+		if templates, _ := mgr.ListTemplates(); len(templates) == 0 {
+			fmt.Printf("  Tip      : Build reusable images with `overstand template build -f templates/go.Overstandfile --as go`, then run `overstand up --image go`.\n")
+		}
 	}
+	return nil
+}
+
+func runStop(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("stop", flag.ContinueOnError)
+	fs.SetOutput(os.Stdout)
+	var (
+		name    = fs.String("name", "", "Optional explicit sandbox name (defaults to current session/directory)")
+		all     = fs.Bool("all", false, "Gracefully stop all running sandboxes")
+		timeout = fs.Duration("timeout", sandbox.DefaultStopTimeout, "Graceful guest shutdown timeout before forceful termination")
+	)
+	fs.Usage = func() {
+		fmt.Fprintf(fs.Output(), `Usage:
+  overstand stop [name] [flags]
+
+Gracefully power off the sandbox bound to the current session/directory (or --all),
+freeing guest RAM while preserving its disk and /workspace OverlayFS edits.
+The next 'ssh overstand' or 'overstand up' will automatically restart it.
+
+Flags:
+      --name <name>     Explicit sandbox name to stop
+      --all             Gracefully stop all running sandboxes
+      --timeout <dur>   Graceful guest shutdown timeout (default: 10s)
+
+Examples:
+  overstand stop
+  overstand stop --all
+  overstand stop issue-101
+`)
+	}
+	boolFlags := map[string]bool{
+		"--all": true, "-all": true,
+		"-h": true, "--help": true,
+	}
+	if err := fs.Parse(reorderFlagsFirst(args, boolFlags)); err != nil {
+		return err
+	}
+
+	mgr, err := sandbox.NewDefaultManager()
+	if err != nil {
+		return err
+	}
+
+	if *all {
+		n, err := mgr.StopAll(ctx, sandbox.StopOptions{GraceTimeout: *timeout})
+		if err != nil {
+			return err
+		}
+		fmt.Printf("Stopped %d running sandbox(es) (disks preserved).\n", n)
+		return nil
+	}
+
+	target := *name
+	if target == "" && fs.NArg() > 0 {
+		target = fs.Arg(0)
+	}
+
+	st, err := mgr.ResolveInstance(ctx, sandbox.ResolveOptions{
+		ExplicitTarget:        target,
+		EnvInstance:           os.Getenv("OVERSTAND_INSTANCE"),
+		RunningOnly:           false,
+		DisableSingleFallback: true,
+	})
+	if err != nil {
+		return err
+	}
+
+	res, err := mgr.Stop(ctx, st.Name, sandbox.StopOptions{GraceTimeout: *timeout})
+	if err != nil {
+		return err
+	}
+	if res.AlreadyStopped {
+		fmt.Printf("Sandbox %q (%s) is already stopped (disk preserved).\n", res.Instance.Name, res.Instance.WorkDir)
+		return nil
+	}
+	fmt.Printf("Sandbox %q (%s) stopped (disk preserved; next `ssh overstand` or `overstand up` will restart it).\n",
+		res.Instance.Name, res.Instance.WorkDir)
 	return nil
 }
 
@@ -473,7 +569,7 @@ Flags:
 	st, err := mgr.ResolveInstance(ctx, sandbox.ResolveOptions{
 		ExplicitTarget: target,
 		EnvInstance:    os.Getenv("OVERSTAND_INSTANCE"),
-		RunningOnly:    true,
+		RunningOnly:    false,
 	})
 	if err != nil {
 		return err
@@ -836,10 +932,17 @@ Flags:
 
 // runDial is a plumbing subcommand used by OpenSSH ProxyCommand (`overstand dial %h --port 2222`).
 // It supports both `ssh overstand` (session/cwd auto-routed) and `ssh <name>.overstand` (direct routing).
+// If the resolved sandbox is stopped (unless --no-wake is set), runDial automatically restarts it
+// from its preserved disk and emits an explicit notice to stderr without polluting SSH stdout.
 func runDial(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("dial", flag.ContinueOnError)
 	port := fs.Uint("port", uint(vsock.DefaultSSHVsockPort), "Target guest AF_VSOCK port")
-	if err := fs.Parse(reorderFlagsFirst(args, map[string]bool{"-h": true, "--help": true})); err != nil {
+	noWake := fs.Bool("no-wake", false, "Do not auto-wake a stopped sandbox")
+	boolFlags := map[string]bool{
+		"--no-wake": true, "-no-wake": true,
+		"-h": true, "--help": true,
+	}
+	if err := fs.Parse(reorderFlagsFirst(args, boolFlags)); err != nil {
 		return err
 	}
 
@@ -855,10 +958,23 @@ func runDial(ctx context.Context, args []string) error {
 	st, err := mgr.ResolveInstance(ctx, sandbox.ResolveOptions{
 		ExplicitTarget: target,
 		EnvInstance:    os.Getenv("OVERSTAND_INSTANCE"),
-		RunningOnly:    true,
+		RunningOnly:    *noWake,
 	})
 	if err != nil {
 		return err
+	}
+
+	if !*noWake {
+		st, err = mgr.EnsureRunning(ctx, st.Name, sandbox.WakeOptions{
+			WaitSSH:     true,
+			WaitTimeout: 25 * time.Second,
+		})
+		if err != nil {
+			return err
+		}
+		if st.RestartedFrom != "" {
+			fmt.Fprintf(os.Stderr, "[overstand] notice: %s\n", sandbox.RestartNoticeText(st.Name, st.RestartedFrom))
+		}
 	}
 
 	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)

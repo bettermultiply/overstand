@@ -1,0 +1,263 @@
+package sandbox
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestGracefulStopPreservesDiskAndAutoWakesWithNotice(t *testing.T) {
+	tmp, kernel, rootfs, mockCH, mockVirtiofsd, mgr := setupMockHarness(t)
+
+	repo := filepath.Join(tmp, "proj-stop-wake")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	// 1. Fresh boot with --net none: cmdline must pass overstand.preserve_overlay=0.
+	st1, err := mgr.Up(ctx, UpOptions{
+		WorkDir:          repo,
+		NetMode:          "none",
+		NetModeExplicit:  true,
+		KernelPath:       kernel,
+		BaseRootfsPath:   rootfs,
+		CloudHypervisor:  mockCH,
+		Virtiofsd:        mockVirtiofsd,
+		OverstandBin:     "/usr/local/bin/overstand",
+		WaitSSH:          true,
+		WaitTimeout:      5 * time.Second,
+		DisableNetDaemon: true,
+	})
+	if err != nil {
+		t.Fatalf("initial Up: %v", err)
+	}
+	defer func() { _ = mgr.Down(ctx, st1.Name) }()
+
+	if st1.RestartedFrom != "" || st1.ReusedExisting {
+		t.Fatalf("fresh boot should not report RestartedFrom/ReusedExisting: %+v", st1)
+	}
+	chLog1, err := os.ReadFile(st1.CHLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(chLog1), "overstand.preserve_overlay=0") {
+		t.Fatalf("expected preserve_overlay=0 on fresh boot, got log:\n%s", string(chLog1))
+	}
+
+	// Simulate mutations written inside the guest's ext4 disk (/workspace upperdir & packages).
+	mutatedPayload := "disk-with-workspace-upper-and-installed-packages"
+	if err := os.WriteFile(st1.RootfsCopy, []byte(mutatedPayload), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	origCHPID := st1.CHPID
+	origVfsPID := st1.VirtiofsdPID
+
+	// 2. Gracefully stop the sandbox.
+	stopRes, err := mgr.Stop(ctx, st1.Name, StopOptions{GraceTimeout: 5 * time.Second})
+	if err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if stopRes.AlreadyStopped {
+		t.Fatalf("expected AlreadyStopped=false on running sandbox")
+	}
+	if stopRes.Instance.StoppedAt == nil {
+		t.Fatalf("expected StoppedAt timestamp to be recorded")
+	}
+	if processAlive(origCHPID) || processAlive(origVfsPID) {
+		t.Fatalf("expected CH (%d) and virtiofsd (%d) stopped", origCHPID, origVfsPID)
+	}
+
+	// Verify graceful shutdown went through standd's control vsock channel before VMM kill.
+	chLogAfterStop, _ := os.ReadFile(st1.CHLog)
+	if !strings.Contains(string(chLogAfterStop), "SHUTDOWN_VIA=ctrl_vsock") {
+		t.Fatalf("expected graceful shutdown via standd control vsock, got log:\n%s", string(chLogAfterStop))
+	}
+
+	// Stopping an already stopped sandbox is idempotent.
+	stopRes2, err := mgr.Stop(ctx, st1.Name, StopOptions{GraceTimeout: 2 * time.Second})
+	if err != nil {
+		t.Fatalf("idempotent Stop: %v", err)
+	}
+	if !stopRes2.AlreadyStopped {
+		t.Fatalf("expected AlreadyStopped=true on second Stop")
+	}
+
+	// List must report status="stopped" while preserving RootfsCopy on disk.
+	items, err := mgr.List(ctx)
+	if err != nil || len(items) != 1 || items[0].Status != "stopped" {
+		t.Fatalf("expected single stopped instance in List, got %+v (err=%v)", items, err)
+	}
+	diskWhileStopped, err := os.ReadFile(st1.RootfsCopy)
+	if err != nil || string(diskWhileStopped) != mutatedPayload {
+		t.Fatalf("expected disk preserved while stopped, got %q (err=%v)", string(diskWhileStopped), err)
+	}
+
+	// 3. Auto-wake via EnsureRunning (used by `ssh overstand` / `overstand dial`).
+	woken, err := mgr.EnsureRunning(ctx, st1.Name, WakeOptions{
+		WaitSSH:          true,
+		WaitTimeout:      5 * time.Second,
+		DisableNetDaemon: true,
+	})
+	if err != nil {
+		t.Fatalf("EnsureRunning: %v", err)
+	}
+	if woken.RestartedFrom != "stopped" {
+		t.Fatalf("expected RestartedFrom=\"stopped\", got %q", woken.RestartedFrom)
+	}
+	if woken.NetMode != "none" {
+		t.Fatalf("expected previous NetMode=\"none\" preserved across wake, got %q", woken.NetMode)
+	}
+	notice := RestartNoticeText(woken.Name, woken.RestartedFrom)
+	if !strings.Contains(notice, "restarted from stopped state") || !strings.Contains(notice, "processes and /tmp state are gone") {
+		t.Fatalf("unexpected restart notice: %q", notice)
+	}
+
+	// Disk contents must still match mutatedPayload (not re-cloned from base rootfs),
+	// and kernel cmdline must pass overstand.preserve_overlay=1.
+	diskAfterWake, err := os.ReadFile(woken.RootfsCopy)
+	if err != nil || string(diskAfterWake) != mutatedPayload {
+		t.Fatalf("expected disk preserved after wake, got %q (err=%v)", string(diskAfterWake), err)
+	}
+	chLogAfterWake, _ := os.ReadFile(woken.CHLog)
+	if !strings.Contains(string(chLogAfterWake), "overstand.preserve_overlay=1") {
+		t.Fatalf("expected preserve_overlay=1 on wake boot, got log:\n%s", string(chLogAfterWake))
+	}
+
+	// 4. Stop again, then run `Up` without --recreate -> wakes preserved disk;
+	// then run `Up --recreate` -> resets disk back to clean base image.
+	if _, err := mgr.Stop(ctx, woken.Name, StopOptions{GraceTimeout: 5 * time.Second}); err != nil {
+		t.Fatalf("second Stop: %v", err)
+	}
+	wokenViaUp, err := mgr.Up(ctx, UpOptions{
+		WorkDir:          repo,
+		CloudHypervisor:  mockCH,
+		Virtiofsd:        mockVirtiofsd,
+		OverstandBin:     "/usr/local/bin/overstand",
+		WaitSSH:          true,
+		WaitTimeout:      5 * time.Second,
+		DisableNetDaemon: true,
+	})
+	if err != nil {
+		t.Fatalf("Up on stopped sandbox: %v", err)
+	}
+	if wokenViaUp.RestartedFrom != "stopped" || wokenViaUp.NetMode != "none" {
+		t.Fatalf("expected Up to wake stopped sandbox preserving net=none, got %+v", wokenViaUp)
+	}
+
+	recreated, err := mgr.Up(ctx, UpOptions{
+		WorkDir:          repo,
+		Recreate:         true,
+		KernelPath:       kernel,
+		BaseRootfsPath:   rootfs,
+		CloudHypervisor:  mockCH,
+		Virtiofsd:        mockVirtiofsd,
+		OverstandBin:     "/usr/local/bin/overstand",
+		WaitSSH:          true,
+		WaitTimeout:      5 * time.Second,
+		DisableNetDaemon: true,
+	})
+	if err != nil {
+		t.Fatalf("Up --recreate: %v", err)
+	}
+	if recreated.RestartedFrom != "" {
+		t.Fatalf("expected fresh boot on --recreate, got RestartedFrom=%q", recreated.RestartedFrom)
+	}
+	diskAfterRecreate, _ := os.ReadFile(recreated.RootfsCopy)
+	if string(diskAfterRecreate) != "fake-rootfs-base" {
+		t.Fatalf("expected clean base image after --recreate, got %q", string(diskAfterRecreate))
+	}
+}
+
+func TestStoppedSandboxMultiSessionIsolation(t *testing.T) {
+	tmp, kernel, rootfs, mockCH, mockVirtiofsd, mgr := setupMockHarness(t)
+
+	repo := filepath.Join(tmp, "shared-multi-agent")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	sess1 := &SessionContext{SessionKey: "PI_SESSION_ID=agent-1", SessionSource: "PI_SESSION_ID"}
+	sess2 := &SessionContext{SessionKey: "PI_SESSION_ID=agent-2", SessionSource: "PI_SESSION_ID"}
+
+	// Agent 1 boots and customizes its sandbox, then stops it.
+	st1, err := mgr.Up(ctx, UpOptions{
+		WorkDir:          repo,
+		Session:          sess1,
+		KernelPath:       kernel,
+		BaseRootfsPath:   rootfs,
+		CloudHypervisor:  mockCH,
+		Virtiofsd:        mockVirtiofsd,
+		OverstandBin:     "/usr/local/bin/overstand",
+		WaitSSH:          true,
+		WaitTimeout:      5 * time.Second,
+		DisableNetDaemon: true,
+	})
+	if err != nil {
+		t.Fatalf("agent-1 Up: %v", err)
+	}
+	defer func() { _, _ = mgr.DownAll(ctx) }()
+
+	if err := os.WriteFile(st1.RootfsCopy, []byte("agent-1-private-work"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.Stop(ctx, st1.Name, StopOptions{GraceTimeout: 5 * time.Second}); err != nil {
+		t.Fatalf("agent-1 Stop: %v", err)
+	}
+
+	// Agent 2 in the same directory runs `overstand up`: must NOT hijack Agent 1's stopped sandbox!
+	st2, err := mgr.Up(ctx, UpOptions{
+		WorkDir:          repo,
+		Session:          sess2,
+		KernelPath:       kernel,
+		BaseRootfsPath:   rootfs,
+		CloudHypervisor:  mockCH,
+		Virtiofsd:        mockVirtiofsd,
+		OverstandBin:     "/usr/local/bin/overstand",
+		WaitSSH:          true,
+		WaitTimeout:      5 * time.Second,
+		DisableNetDaemon: true,
+	})
+	if err != nil {
+		t.Fatalf("agent-2 Up: %v", err)
+	}
+	if st2.Name == st1.Name {
+		t.Fatalf("agent-2 hijacked agent-1's stopped sandbox %q", st1.Name)
+	}
+	if st2.RestartedFrom != "" {
+		t.Fatalf("expected fresh sandbox for agent-2, got RestartedFrom=%q", st2.RestartedFrom)
+	}
+
+	// Agent 1 resumes and runs `overstand up`: must wake Agent 1's own stopped sandbox with its disk intact.
+	st1Woken, err := mgr.Up(ctx, UpOptions{
+		WorkDir:          repo,
+		Session:          sess1,
+		KernelPath:       kernel,
+		BaseRootfsPath:   rootfs,
+		CloudHypervisor:  mockCH,
+		Virtiofsd:        mockVirtiofsd,
+		OverstandBin:     "/usr/local/bin/overstand",
+		WaitSSH:          true,
+		WaitTimeout:      5 * time.Second,
+		DisableNetDaemon: true,
+	})
+	if err != nil {
+		t.Fatalf("agent-1 wake Up: %v", err)
+	}
+	if st1Woken.Name != st1.Name || st1Woken.RestartedFrom != "stopped" {
+		t.Fatalf("expected agent-1 to wake %q from stopped, got %+v", st1.Name, st1Woken)
+	}
+	gotDisk1, _ := os.ReadFile(st1Woken.RootfsCopy)
+	if string(gotDisk1) != "agent-1-private-work" {
+		t.Fatalf("agent-1 disk corrupted: %q", string(gotDisk1))
+	}
+}

@@ -20,6 +20,7 @@ func TestClientLifecycleOverUnixSocket(t *testing.T) {
 
 	var captured VmConfig
 	state := "Created"
+	powerButtonPressed := false
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v1/vmm.ping", func(w http.ResponseWriter, r *http.Request) {
@@ -46,6 +47,14 @@ func TestClientLifecycleOverUnixSocket(t *testing.T) {
 			State:            state,
 			MemoryActualSize: 2147483648,
 		})
+	})
+	mux.HandleFunc("/api/v1/vm.power-button", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPut {
+			t.Errorf("expected PUT, got %s", r.Method)
+		}
+		powerButtonPressed = true
+		state = "Shutdown"
+		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("/api/v1/vm.shutdown", func(w http.ResponseWriter, r *http.Request) {
 		state = "Shutdown"
@@ -96,6 +105,12 @@ func TestClientLifecycleOverUnixSocket(t *testing.T) {
 	}
 	if info.State != "Running" {
 		t.Fatalf("expected Running state, got %q", info.State)
+	}
+	if err := client.PowerButton(ctx); err != nil {
+		t.Fatalf("PowerButton: %v", err)
+	}
+	if !powerButtonPressed {
+		t.Fatalf("expected PowerButton handler to be invoked")
 	}
 	if err := client.ShutdownVM(ctx); err != nil {
 		t.Fatalf("ShutdownVM: %v", err)

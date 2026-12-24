@@ -1,8 +1,10 @@
 package guest
 
 import (
+	"bufio"
 	"encoding/base64"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -17,31 +19,34 @@ import (
 
 // Config holds guest bootstrap parameters parsed from /proc/cmdline and CLI flags.
 type Config struct {
-	WorkspaceTag  string
-	SSHVsockPort  uint32
-	NetVsockPort  uint32
-	FwdVsockPort  uint32
-	NetMode       string // "user" (default) or "none"
-	SSHDAddr      string
-	AuthorizedKey string
-	HostROMount   string
-	OverlayRoot   string
-	WorkspaceDir  string
-	HostTime      int64 // Unix seconds passed via overstand.time= to seed RTC-less microVMs
+	WorkspaceTag    string
+	SSHVsockPort    uint32
+	NetVsockPort    uint32
+	FwdVsockPort    uint32
+	CtrlVsockPort   uint32
+	NetMode         string // "user" (default) or "none"
+	SSHDAddr        string
+	AuthorizedKey   string
+	HostROMount     string
+	OverlayRoot     string
+	WorkspaceDir    string
+	HostTime        int64 // Unix seconds passed via overstand.time= to seed RTC-less microVMs
+	PreserveOverlay bool  // preserve /workspace OverlayFS upperdir across stop/restart boots
 }
 
 // DefaultConfig returns standard guest defaults matching `overstand up`.
 func DefaultConfig() Config {
 	return Config{
-		WorkspaceTag: "hostworkspace",
-		SSHVsockPort: vsock.DefaultSSHVsockPort,
-		NetVsockPort: vsock.DefaultNetVsockPort,
-		FwdVsockPort: vsock.DefaultFwdVsockPort,
-		NetMode:      "user",
-		SSHDAddr:     "127.0.0.1:22",
-		HostROMount:  "/mnt/host-ro",
-		OverlayRoot:  "/var/lib/overstand/overlay",
-		WorkspaceDir: "/workspace",
+		WorkspaceTag:  "hostworkspace",
+		SSHVsockPort:  vsock.DefaultSSHVsockPort,
+		NetVsockPort:  vsock.DefaultNetVsockPort,
+		FwdVsockPort:  vsock.DefaultFwdVsockPort,
+		CtrlVsockPort: vsock.DefaultCtrlVsockPort,
+		NetMode:       "user",
+		SSHDAddr:      "127.0.0.1:22",
+		HostROMount:   "/mnt/host-ro",
+		OverlayRoot:   "/var/lib/overstand/overlay",
+		WorkspaceDir:  "/workspace",
 	}
 }
 
@@ -70,6 +75,11 @@ func ParseKernelCmdline(cmdline string) Config {
 			if p, err := strconv.ParseUint(v, 10, 32); err == nil && p > 0 {
 				cfg.FwdVsockPort = uint32(p)
 			}
+		case strings.HasPrefix(token, "overstand.ctrl_port="):
+			v := strings.TrimPrefix(token, "overstand.ctrl_port=")
+			if p, err := strconv.ParseUint(v, 10, 32); err == nil && p > 0 {
+				cfg.CtrlVsockPort = uint32(p)
+			}
 		case strings.HasPrefix(token, "overstand.net="):
 			v := strings.TrimPrefix(token, "overstand.net=")
 			if v != "" {
@@ -90,6 +100,9 @@ func ParseKernelCmdline(cmdline string) Config {
 			if ts, err := strconv.ParseInt(v, 10, 64); err == nil && ts > 0 {
 				cfg.HostTime = ts
 			}
+		case strings.HasPrefix(token, "overstand.preserve_overlay="):
+			v := strings.ToLower(strings.TrimPrefix(token, "overstand.preserve_overlay="))
+			cfg.PreserveOverlay = (v == "1" || v == "true" || v == "yes")
 		}
 	}
 	return cfg
@@ -141,17 +154,34 @@ func SetupBPFFileSystems() {
 	}
 }
 
+// prepareOverlayDirs initializes the OverlayFS upperdir and workdir before mounting.
+// On fresh sandbox boots (`preserveUpper == false`), both upperdir and workdir are reset so
+// saved templates never leak stale /workspace files into new sandboxes.
+// On restarted sandbox boots (`preserveUpper == true`), upperdir is kept intact while workdir
+// is recreated empty as required by Linux OverlayFS.
+func prepareOverlayDirs(upperDir, workDir string, preserveUpper bool) error {
+	if !preserveUpper {
+		_ = os.RemoveAll(upperDir)
+	}
+	_ = os.RemoveAll(workDir)
+	for _, dir := range []string{upperDir, workDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return fmt.Errorf("mkdir %s: %w", dir, err)
+		}
+	}
+	return nil
+}
+
 // SetupWorkspaceOverlay mounts the virtio-fs export read-only at cfg.HostROMount and layers
 // a writable Linux OverlayFS on top at cfg.WorkspaceDir so guest mutations never touch the host.
-// It always resets upperdir and workdir before mounting so saved templates never leak stale
-// /workspace files into new sandboxes.
 func SetupWorkspaceOverlay(cfg Config) error {
 	upperDir := filepath.Join(cfg.OverlayRoot, "upper")
 	workDir := filepath.Join(cfg.OverlayRoot, "work")
 
 	if !isMountPoint(cfg.WorkspaceDir) {
-		_ = os.RemoveAll(upperDir)
-		_ = os.RemoveAll(workDir)
+		if err := prepareOverlayDirs(upperDir, workDir, cfg.PreserveOverlay); err != nil {
+			return err
+		}
 	}
 
 	for _, dir := range []string{cfg.HostROMount, upperDir, workDir, cfg.WorkspaceDir} {
@@ -178,6 +208,68 @@ func SetupWorkspaceOverlay(cfg Config) error {
 	}
 
 	return nil
+}
+
+// HandleControlConn processes a single lifecycle control command from the host over AF_VSOCK.
+func HandleControlConn(conn io.ReadWriteCloser, triggerPoweroff func()) {
+	defer conn.Close()
+	if dc, ok := conn.(interface{ SetDeadline(time.Time) error }); ok {
+		_ = dc.SetDeadline(time.Now().Add(5 * time.Second))
+	}
+
+	line, err := bufio.NewReader(io.LimitReader(conn, 256)).ReadString('\n')
+	if err != nil && err != io.EOF {
+		return
+	}
+	switch strings.TrimSpace(line) {
+	case "ping":
+		_, _ = io.WriteString(conn, "PONG\n")
+	case "poweroff":
+		_, _ = io.WriteString(conn, "OK\n")
+		if triggerPoweroff != nil {
+			triggerPoweroff()
+		}
+	default:
+		_, _ = io.WriteString(conn, "ERR unknown command\n")
+	}
+}
+
+// ServeLifecycleControl listens on AF_VSOCK ctrlPort for graceful guest shutdown requests.
+func ServeLifecycleControl(ctrlPort uint32, triggerPoweroff func()) (io.Closer, error) {
+	if ctrlPort == 0 {
+		ctrlPort = vsock.DefaultCtrlVsockPort
+	}
+	ln, err := vsock.ListenAFVsock(ctrlPort)
+	if err != nil {
+		return nil, err
+	}
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go HandleControlConn(conn, triggerPoweroff)
+		}
+	}()
+	return ln, nil
+}
+
+// TriggerGracefulPoweroff flushes filesystem buffers and initiates a clean OS shutdown
+// asynchronously so the control vsock reply reaches the host before teardown completes.
+func TriggerGracefulPoweroff() {
+	_ = exec.Command("sync").Run()
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		_ = exec.Command("sync").Run()
+		if err := exec.Command("systemctl", "poweroff", "--no-wall").Run(); err == nil {
+			return
+		}
+		if err := exec.Command("poweroff").Run(); err == nil {
+			return
+		}
+		_ = exec.Command("shutdown", "-h", "now").Run()
+	}()
 }
 
 // ConfigureWorkspaceLoginShell installs a lightweight login shell wrapper for root so both
