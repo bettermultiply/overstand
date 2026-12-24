@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"errors"
 	"flag"
 	"os"
@@ -311,6 +312,84 @@ func TestExtractScopeAndRemoteHostFlags(t *testing.T) {
 		handled, remErr := maybeForwardRemote(context.Background(), localCmd, []string{"list"})
 		if handled || remErr != nil {
 			t.Fatalf("expected top-level %q to stay strictly local (handled=%v, err=%v)", localCmd, handled, remErr)
+		}
+	}
+}
+
+func TestDefaultRemoteRoutesInspectionAndTemplateCommands(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "config.json")
+	cfg := &remote.Config{
+		ClientID: "cid-laptop",
+	}
+	if err := cfg.AddOrUpdateHost("srv", "dev@kvm-srv", "overstand", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := remote.SaveConfig(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	logPath := filepath.Join(tmp, "ssh.log")
+	mockSSH := filepath.Join(tmp, "mock-ssh.py")
+	script := "#!/usr/bin/env python3\n" +
+		"import json, sys\n" +
+		"cmd = sys.argv[-1]\n" +
+		"with open(" + fmt.Sprintf("%q", logPath) + ", 'a') as f:\n" +
+		"    f.write(cmd + '\\n')\n" +
+		"if 'doctor' in cmd:\n" +
+		"    print(json.dumps({'ok': True, 'checks': []}))\n" +
+		"    sys.exit(0)\n" +
+		"print('[]')\n"
+	if err := os.WriteFile(mockSSH, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("OVERSTAND_CONFIG", cfgPath)
+	t.Setenv("OVERSTAND_HOME", filepath.Join(tmp, "state"))
+	t.Setenv("OVERSTAND_SSH_CONFIG", filepath.Join(tmp, "ssh_config"))
+	t.Setenv("OVERSTAND_SSH_BIN", mockSSH)
+	t.Setenv("OVERSTAND_HOST", "")
+
+	// 1. With --default configured, doctor/list/template route to the default remote host.
+	for _, tc := range []struct {
+		cmd  string
+		args []string
+	}{
+		{"doctor", []string{"--json"}},
+		{"list", []string{"--json"}},
+		{"template", []string{"list", "--json"}},
+	} {
+		handled, err := maybeForwardRemote(context.Background(), tc.cmd, tc.args)
+		if !handled || err != nil {
+			t.Fatalf("expected default-remote %s to forward (handled=%v, err=%v)", tc.cmd, handled, err)
+		}
+	}
+
+	// 2. Passing --local forces local execution even when DefaultHost is set.
+	origArgs := os.Args
+	defer func() { os.Args = origArgs }()
+	for _, cmd := range []string{"doctor", "list", "template"} {
+		handled, err := maybeForwardRemote(context.Background(), cmd, []string{"--local", "--json"})
+		if handled || err != nil {
+			t.Fatalf("expected %s --local to stay local (handled=%v, err=%v)", cmd, handled, err)
+		}
+	}
+
+	// 3. uninstall and workspace always remain local even with DefaultHost set.
+	for _, cmd := range []string{"uninstall", "workspace"} {
+		handled, err := maybeForwardRemote(context.Background(), cmd, []string{"--dry-run"})
+		if handled || err != nil {
+			t.Fatalf("expected %s to remain strictly local (handled=%v, err=%v)", cmd, handled, err)
+		}
+	}
+
+	logged, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read ssh log: %v", err)
+	}
+	for _, want := range []string{"doctor", "list", "template"} {
+		if !strings.Contains(string(logged), want) {
+			t.Fatalf("expected %q forwarded over ssh, got log:\n%s", want, string(logged))
 		}
 	}
 }

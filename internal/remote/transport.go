@@ -3,6 +3,8 @@ package remote
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -34,6 +36,67 @@ func SSHBinary() string {
 		return v
 	}
 	return "ssh"
+}
+
+// sshMuxEnabled reports whether outer SSH ControlMaster multiplexing is enabled
+// for client -> remote KVM host connections (enabled by default; disable with OVERSTAND_SSH_MUX=0).
+// Inner `Host overstand *.overstand` connections remain ControlMaster=no to prevent
+// cross-sandbox session bleeding.
+func sshMuxEnabled() bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv("OVERSTAND_SSH_MUX")))
+	switch v {
+	case "0", "false", "off", "no":
+		return false
+	default:
+		return true
+	}
+}
+
+// sshMuxSocketPath returns a short Unix socket path (< 90 bytes) for outer SSH
+// connection multiplexing to a specific remote KVM host.
+func sshMuxSocketPath(host string) (string, error) {
+	baseDir := filepath.Join("/tmp", fmt.Sprintf("overstand-%d", os.Getuid()), "mux")
+	if rt := strings.TrimSpace(os.Getenv("OVERSTAND_RUNTIME_DIR")); rt != "" {
+		cand := filepath.Join(rt, "mux")
+		if len(cand)+24 < 96 {
+			baseDir = cand
+		}
+	}
+	if err := os.MkdirAll(baseDir, 0o700); err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256([]byte(strings.TrimSpace(host)))
+	return filepath.Join(baseDir, hex.EncodeToString(sum[:])[:12]+".sock"), nil
+}
+
+// SSHMuxArgs returns OpenSSH ControlMaster flags for reusing outer connections to
+// the remote KVM host so frequent agent `ssh overstand` calls avoid repeated handshakes.
+func SSHMuxArgs(host string) []string {
+	if !sshMuxEnabled() || strings.TrimSpace(host) == "" {
+		return nil
+	}
+	sockPath, err := sshMuxSocketPath(host)
+	if err != nil {
+		return nil
+	}
+	return []string{
+		"-o", "ControlMaster=auto",
+		"-o", "ControlPersist=60s",
+		"-o", "ControlPath=" + sockPath,
+	}
+}
+
+// SSHRsyncCommand formats the `-e` remote shell command passed to rsync, reusing
+// outer SSH multiplexing when enabled.
+func SSHRsyncCommand(host string) string {
+	parts := []string{ShellQuote(SSHBinary())}
+	for _, a := range SSHMuxArgs(host) {
+		parts = append(parts, ShellQuote(a))
+	}
+	if len(parts) == 1 {
+		return SSHBinary()
+	}
+	return strings.Join(parts, " ")
 }
 
 // ShellQuote safely wraps a string in POSIX single quotes.
@@ -195,6 +258,7 @@ func RunCommand(ctx context.Context, opts ExecOptions) error {
 	if opts.Stdin == nil {
 		sshArgs = append(sshArgs, "-n")
 	}
+	sshArgs = append(sshArgs, SSHMuxArgs(opts.Target.Host)...)
 	if opts.Batch {
 		sshArgs = append(sshArgs, "-o", "BatchMode=yes", "-o", "ConnectTimeout=8")
 	}

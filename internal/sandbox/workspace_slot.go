@@ -834,3 +834,110 @@ func (m *Manager) PruneUnusedWorkspaceSnapshots(ctx context.Context, dryRun bool
 	}
 	return pruned, nil
 }
+
+// WorkspaceSnapshotsEqual reports whether two confined workspace snapshot directories
+// have identical directory trees, file modes, symlink targets, and file contents/hardlinks.
+// Because `rsync --link-dest` hardlinks unchanged files to the same (dev, ino), comparing
+// inode keys detects unchanged snapshots in pure metadata time with zero file reads, while
+// accurately catching file additions, deletions, content edits, and permission/symlink changes.
+func WorkspaceSnapshotsEqual(dirA, dirB string) bool {
+	a := strings.TrimSpace(dirA)
+	b := strings.TrimSpace(dirB)
+	if a == "" || b == "" {
+		return a == b
+	}
+	if ca, err := CanonicalDir(a); err == nil {
+		a = ca
+	}
+	if cb, err := CanonicalDir(b); err == nil {
+		b = cb
+	}
+	if a == b {
+		return true
+	}
+
+	type entryMeta struct {
+		mode       fs.FileMode
+		size       int64
+		dev        uint64
+		ino        uint64
+		hasIno     bool
+		linkTarget string
+	}
+
+	collect := func(root string) (map[string]entryMeta, error) {
+		entries := make(map[string]entryMeta)
+		err := filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			rel, err := filepath.Rel(root, p)
+			if err != nil {
+				return err
+			}
+			if rel == "." {
+				return nil
+			}
+			info, err := os.Lstat(p)
+			if err != nil {
+				return err
+			}
+			m := entryMeta{
+				mode: info.Mode(),
+				size: info.Size(),
+			}
+			if info.Mode()&os.ModeSymlink != 0 {
+				target, err := os.Readlink(p)
+				if err != nil {
+					return err
+				}
+				m.linkTarget = target
+			} else if info.Mode().IsRegular() {
+				m.dev, m.ino, m.hasIno = fileInodeKey(info)
+			}
+			entries[rel] = m
+			return nil
+		})
+		return entries, err
+	}
+
+	mapA, err := collect(a)
+	if err != nil {
+		return false
+	}
+	mapB, err := collect(b)
+	if err != nil {
+		return false
+	}
+	if len(mapA) != len(mapB) {
+		return false
+	}
+	for rel, ea := range mapA {
+		eb, ok := mapB[rel]
+		if !ok {
+			return false
+		}
+		if ea.mode != eb.mode {
+			return false
+		}
+		if ea.mode&os.ModeSymlink != 0 {
+			if ea.linkTarget != eb.linkTarget {
+				return false
+			}
+			continue
+		}
+		if ea.mode.IsRegular() {
+			if ea.size != eb.size {
+				return false
+			}
+			if ea.hasIno && eb.hasIno {
+				if ea.dev != eb.dev || ea.ino != eb.ino {
+					return false
+				}
+			} else {
+				return false
+			}
+		}
+	}
+	return true
+}

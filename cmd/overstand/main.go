@@ -346,9 +346,17 @@ Examples:
 		sourceLabel = fmt.Sprintf("image %q", selectedImage)
 	}
 
-	if st.RestartedFrom != "" {
-		fmt.Printf("Sandbox %q restarted from %s state!\n", st.Name, st.RestartedFrom)
-		fmt.Printf("  Notice   : Disk and /workspace changes were preserved, but previous running processes and /tmp state are gone.\n")
+	if st.RestartedFrom == "workspace-refresh" {
+		fmt.Printf("Sandbox %q refreshed workspace snapshot and restarted!\n", st.Name)
+		fmt.Printf("  Notice   : Guest disk and caches were preserved; /workspace now reflects the latest snapshot (previous running processes and /tmp state are gone).\n")
+	} else if st.RestartedFrom != "" {
+		if st.WorkspaceRefreshed {
+			fmt.Printf("Sandbox %q restarted from %s state with refreshed workspace snapshot!\n", st.Name, st.RestartedFrom)
+			fmt.Printf("  Notice   : Guest disk and caches were preserved; /workspace now reflects the latest snapshot (previous running processes and /tmp state are gone).\n")
+		} else {
+			fmt.Printf("Sandbox %q restarted from %s state!\n", st.Name, st.RestartedFrom)
+			fmt.Printf("  Notice   : Disk and /workspace changes were preserved, but previous running processes and /tmp state are gone.\n")
+		}
 	} else {
 		fmt.Printf("Sandbox %q is ready!\n", st.Name)
 	}
