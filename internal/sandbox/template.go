@@ -16,14 +16,26 @@ import (
 // TemplateMeta describes a reusable, read-only local rootfs template saved from
 // a configured sandbox instance.
 type TemplateMeta struct {
-	Name          string    `json:"name"`
-	RootfsPath    string    `json:"rootfs_path"`
-	KernelPath    string    `json:"kernel_path,omitempty"`
-	InitramfsPath string    `json:"initramfs_path,omitempty"`
-	DefaultCPUs   int       `json:"default_cpus,omitempty"`
-	DefaultMemMiB int64     `json:"default_memory_mib,omitempty"`
-	Description   string    `json:"description,omitempty"`
-	CreatedAt     time.Time `json:"created_at"`
+	Name           string    `json:"name"`
+	RootfsPath     string    `json:"rootfs_path"`
+	KernelPath     string    `json:"kernel_path,omitempty"`
+	InitramfsPath  string    `json:"initramfs_path,omitempty"`
+	DefaultCPUs    int       `json:"default_cpus,omitempty"`
+	DefaultMemMiB  int64     `json:"default_memory_mib,omitempty"`
+	LogicalBytes   int64     `json:"logical_bytes,omitempty"`
+	AllocatedBytes int64     `json:"allocated_bytes,omitempty"`
+	Description    string    `json:"description,omitempty"`
+	CreatedAt      time.Time `json:"created_at"`
+}
+
+func populateTemplateDiskStats(meta *TemplateMeta) {
+	if meta == nil || strings.TrimSpace(meta.RootfsPath) == "" {
+		return
+	}
+	if info, err := os.Stat(meta.RootfsPath); err == nil {
+		meta.LogicalBytes = info.Size()
+		meta.AllocatedBytes = fileAllocatedBytes(info)
+	}
 }
 
 // SaveTemplateOptions configures saving a sandbox's disk into a reusable template.
@@ -82,6 +94,7 @@ func (m *Manager) GetTemplate(name string) (*TemplateMeta, error) {
 	if _, err := os.Stat(meta.RootfsPath); err != nil {
 		return nil, fmt.Errorf("template %q rootfs missing at %s: %w", name, meta.RootfsPath, err)
 	}
+	populateTemplateDiskStats(&meta)
 	return &meta, nil
 }
 
@@ -108,6 +121,7 @@ func (m *Manager) ListTemplates() ([]TemplateMeta, error) {
 		if err := json.Unmarshal(raw, &meta); err != nil {
 			continue
 		}
+		populateTemplateDiskStats(&meta)
 		out = append(out, meta)
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -209,6 +223,7 @@ func (m *Manager) SaveTemplate(ctx context.Context, opts SaveTemplateOptions) (*
 		Description:   strings.TrimSpace(opts.Description),
 		CreatedAt:     time.Now().UTC(),
 	}
+	populateTemplateDiskStats(meta)
 
 	raw, err := json.MarshalIndent(meta, "", "  ")
 	if err != nil {

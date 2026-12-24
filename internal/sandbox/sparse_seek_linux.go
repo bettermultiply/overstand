@@ -74,3 +74,13 @@ func fileAllocatedBytes(info os.FileInfo) int64 {
 	}
 	return info.Size()
 }
+
+func fileInodeKey(info os.FileInfo) (dev uint64, ino uint64, ok bool) {
+	if info == nil {
+		return 0, 0, false
+	}
+	if st, valid := info.Sys().(*syscall.Stat_t); valid && st != nil {
+		return uint64(st.Dev), uint64(st.Ino), true
+	}
+	return 0, 0, false
+}

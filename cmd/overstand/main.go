@@ -87,7 +87,7 @@ func main() {
 		err = runDoctor(args)
 	case "uninstall":
 		err = runUninstallCmd(ctx, args)
-	case "workspace":
+	case "workspace", "ws":
 		err = runWorkspace(ctx, args)
 	case "dial":
 		err = runDial(ctx, args)
@@ -675,6 +675,7 @@ func runDown(ctx context.Context, args []string) error {
 	var (
 		name     = fs.String("name", "", "Optional explicit sandbox name (defaults to current session/directory)")
 		all      = fs.Bool("all", false, "Destroy all sandboxes")
+		clientID = fs.String("client-id", "", "With --all, restrict destruction to sandboxes owned by this client ID")
 		cleanSSH = fs.Bool("clean-ssh", false, "Also remove the managed 'Host overstand *.overstand' block from ~/.ssh/config")
 	)
 	fs.Usage = func() {
@@ -709,6 +710,14 @@ Examples:
 	}
 
 	if *all {
+		if cid := strings.TrimSpace(*clientID); cid != "" {
+			destroyed, err := mgr.DownClientSandboxes(ctx, cid)
+			if err != nil {
+				return err
+			}
+			fmt.Printf("Destroyed %d sandbox(es) for client %s.\n", len(destroyed), cid)
+			return nil
+		}
 		n, err := mgr.DownAll(ctx)
 		if err != nil {
 			return err
@@ -758,11 +767,13 @@ func runList(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("list", flag.ContinueOnError)
 	fs.SetOutput(os.Stdout)
 	asJSON := fs.Bool("json", false, "Output JSON")
+	clientID := fs.String("client-id", "", "Filter sandboxes by remote client ID")
 	fs.Usage = func() {
 		fmt.Fprintf(fs.Output(), `Usage:
   overstand list [flags]
 
-List all running, stopped, and archived sandboxes along with their SSH hosts, idle time, network mode, ports, and images.
+List local running, stopped, and archived sandboxes along with their SSH hosts, idle time, network mode, ports, and images.
+(To list sandboxes on a remote KVM server, use 'overstand remote list'.)
 
 Flags:
       --json   Output structured JSON
@@ -776,7 +787,12 @@ Flags:
 	if err != nil {
 		return err
 	}
-	items, err := mgr.List(ctx)
+	var items []sandbox.InstanceStatus
+	if cid := strings.TrimSpace(*clientID); cid != "" {
+		items, err = mgr.ListClientSandboxes(ctx, cid)
+	} else {
+		items, err = mgr.List(ctx)
+	}
 	if err != nil {
 		return err
 	}
@@ -819,10 +835,7 @@ Flags:
 			}
 			portsStr = strings.Join(ps, ",")
 		}
-		wd := it.WorkDir
-		if strings.TrimSpace(wd) == "" {
-			wd = "(none)"
-		}
+		wd := mgr.DescribeWorkDir(it.WorkDir)
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
 			it.Name, sandbox.DirectSSHAlias(it.Name), it.Status, idleStr, netMode, portsStr, tpl, wd, age)
 	}
@@ -1140,14 +1153,20 @@ Flags:
 	}
 
 	tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "NAME\tCPUS\tMEM(MiB)\tCREATED\tDESCRIPTION")
+	fmt.Fprintln(tw, "NAME\tSIZE\tCPUS\tMEM(MiB)\tCREATED\tDESCRIPTION")
 	for _, t := range templates {
 		desc := t.Description
 		if desc == "" {
 			desc = "-"
 		}
-		fmt.Fprintf(tw, "%s\t%d\t%d\t%s\t%s\n",
-			t.Name, t.DefaultCPUs, t.DefaultMemMiB, t.CreatedAt.Format("2006-01-02 15:04"), desc)
+		sizeStr := "-"
+		if t.AllocatedBytes > 0 {
+			sizeStr = formatBytes(t.AllocatedBytes)
+		} else if t.LogicalBytes > 0 {
+			sizeStr = formatBytes(t.LogicalBytes)
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%d\t%d\t%s\t%s\n",
+			t.Name, sizeStr, t.DefaultCPUs, t.DefaultMemMiB, t.CreatedAt.Format("2006-01-02 15:04"), desc)
 	}
 	return tw.Flush()
 }

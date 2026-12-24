@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -26,6 +28,32 @@ type WorkspaceStaging struct {
 	RevID       string `json:"rev_id"`
 	StagingPath string `json:"staging_path"`
 	CurrentPath string `json:"current_path,omitempty"`
+}
+
+// WorkspaceSlotMeta persists origin metadata for a confined workspace snapshot slot.
+type WorkspaceSlotMeta struct {
+	Slot      string    `json:"slot"`
+	ClientID  string    `json:"client_id,omitempty"`
+	SourceDir string    `json:"source_dir,omitempty"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// WorkspaceSlotInfo summarizes a confined workspace snapshot slot for `workspace list`.
+type WorkspaceSlotInfo struct {
+	Slot           string    `json:"slot"`
+	ClientID       string    `json:"client_id,omitempty"`
+	SourceDir      string    `json:"source_dir,omitempty"`
+	CurrentRev     string    `json:"current_rev,omitempty"`
+	RevisionCount  int       `json:"revision_count"`
+	AllocatedBytes int64     `json:"allocated_bytes"`
+	Sandboxes      []string  `json:"sandboxes"`
+	UpdatedAt      time.Time `json:"updated_at,omitempty"`
+}
+
+// WorkspaceSlotRemoveResult reports the outcome of removing a single workspace snapshot slot.
+type WorkspaceSlotRemoveResult struct {
+	Slot               string   `json:"slot"`
+	DestroyedSandboxes []string `json:"destroyed_sandboxes,omitempty"`
 }
 
 // ClientCleanReport summarizes client-owned sandboxes and workspace slots cleaned on a host.
@@ -114,6 +142,51 @@ func LogicalWorkspaceKey(workDir string) string {
 	return clean
 }
 
+// ParseWorkspaceSnapshotPath extracts (slot, rev, true) if workDir points to
+// `<root>/workspaces/<slot>/revs/<rev>`.
+func ParseWorkspaceSnapshotPath(workDir string) (slot string, rev string, ok bool) {
+	wd := strings.TrimSpace(workDir)
+	if wd == "" || IsWorkDirNone(wd) {
+		return "", "", false
+	}
+	clean := filepath.Clean(wd)
+	revName := filepath.Base(clean)
+	revsDir := filepath.Dir(clean)
+	if !workspaceRevRe.MatchString(revName) || filepath.Base(revsDir) != "revs" {
+		return "", "", false
+	}
+	slotDir := filepath.Dir(revsDir)
+	if filepath.Base(filepath.Dir(slotDir)) != "workspaces" {
+		return "", "", false
+	}
+	slotName := filepath.Base(slotDir)
+	if ValidateWorkspaceSlot(slotName) != nil {
+		return "", "", false
+	}
+	return slotName, revName, true
+}
+
+// DescribeWorkDir formats a sandbox's WorkDir for human-friendly CLI output.
+// Confined remote snapshot paths (`<root>/workspaces/<slot>/revs/<rev>`) display
+// `<source_dir> [slot:<slot>]` when source_dir metadata is available, or `slot:<slot>`.
+func (m *Manager) DescribeWorkDir(workDir string) string {
+	wd := strings.TrimSpace(workDir)
+	if wd == "" || IsWorkDirNone(wd) {
+		return "(none)"
+	}
+	slot, _, ok := ParseWorkspaceSnapshotPath(wd)
+	if !ok {
+		return wd
+	}
+	if slotDir, err := m.workspaceSlotDir(slot); err == nil {
+		meta := readSlotMeta(slotDir, slot)
+		if meta.SourceDir != "" {
+			return fmt.Sprintf("%s [slot:%s]", meta.SourceDir, slot)
+		}
+	}
+	return fmt.Sprintf("slot:%s", slot)
+}
+
 // SameLogicalWorkspace reports whether two WorkDir strings refer to the same workspace
 // (either identical canonical directories, both mountless, or two revisions of the same confined slot).
 func SameLogicalWorkspace(a, b string) bool {
@@ -148,26 +221,100 @@ func (m *Manager) workspaceSlotDir(slot string) (string, error) {
 	return dir, nil
 }
 
-func recordSlotClientID(slotDir, clientID string) {
+func recordSlotMetadata(slotDir, slot, clientID, sourceDir string) {
 	cid := strings.TrimSpace(clientID)
-	if cid == "" || ValidateClientID(cid) != nil {
-		return
+	if cid != "" && ValidateClientID(cid) != nil {
+		cid = ""
 	}
-	marker := filepath.Join(slotDir, "client_id")
-	tmp := fmt.Sprintf("%s.tmp.%d.%d", marker, os.Getpid(), time.Now().UnixNano())
-	if err := os.WriteFile(tmp, []byte(cid+"\n"), 0o600); err == nil {
-		if renameErr := os.Rename(tmp, marker); renameErr != nil {
-			_ = os.Remove(tmp)
+	src := strings.TrimSpace(sourceDir)
+
+	existing := readSlotMeta(slotDir, slot)
+	if cid == "" {
+		cid = existing.ClientID
+	}
+	if src == "" {
+		src = existing.SourceDir
+	}
+
+	if cid != "" {
+		marker := filepath.Join(slotDir, "client_id")
+		tmp := fmt.Sprintf("%s.tmp.%d.%d", marker, os.Getpid(), time.Now().UnixNano())
+		if err := os.WriteFile(tmp, []byte(cid+"\n"), 0o600); err == nil {
+			if renameErr := os.Rename(tmp, marker); renameErr != nil {
+				_ = os.Remove(tmp)
+			}
+		}
+	}
+
+	meta := WorkspaceSlotMeta{
+		Slot:      slot,
+		ClientID:  cid,
+		SourceDir: src,
+		UpdatedAt: time.Now().UTC(),
+	}
+	if raw, err := json.MarshalIndent(meta, "", "  "); err == nil {
+		metaPath := filepath.Join(slotDir, "slot.json")
+		tmp := fmt.Sprintf("%s.tmp.%d.%d", metaPath, os.Getpid(), time.Now().UnixNano())
+		if err := os.WriteFile(tmp, append(raw, '\n'), 0o600); err == nil {
+			if renameErr := os.Rename(tmp, metaPath); renameErr != nil {
+				_ = os.Remove(tmp)
+			}
 		}
 	}
 }
 
-func readSlotClientID(slotDir string) string {
-	raw, err := os.ReadFile(filepath.Join(slotDir, "client_id"))
-	if err != nil {
-		return ""
+func readSlotMeta(slotDir, slot string) WorkspaceSlotMeta {
+	meta := WorkspaceSlotMeta{Slot: slot}
+	if raw, err := os.ReadFile(filepath.Join(slotDir, "slot.json")); err == nil {
+		_ = json.Unmarshal(raw, &meta)
 	}
-	return strings.TrimSpace(string(raw))
+	if meta.Slot == "" {
+		meta.Slot = slot
+	}
+	if strings.TrimSpace(meta.ClientID) == "" {
+		if raw, err := os.ReadFile(filepath.Join(slotDir, "client_id")); err == nil {
+			meta.ClientID = strings.TrimSpace(string(raw))
+		}
+	}
+	return meta
+}
+
+func readSlotClientID(slotDir string) string {
+	return strings.TrimSpace(readSlotMeta(slotDir, "").ClientID)
+}
+
+func slotAllocatedBytes(revsDir string) int64 {
+	type inodeID struct {
+		dev uint64
+		ino uint64
+	}
+	seen := make(map[inodeID]bool)
+	var total int64
+	_ = filepath.WalkDir(revsDir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if strings.HasPrefix(d.Name(), ".staging-") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		info, infoErr := d.Info()
+		if infoErr != nil || !info.Mode().IsRegular() {
+			return nil
+		}
+		if dev, ino, ok := fileInodeKey(info); ok {
+			key := inodeID{dev: dev, ino: ino}
+			if seen[key] {
+				return nil
+			}
+			seen[key] = true
+		}
+		total += fileAllocatedBytes(info)
+		return nil
+	})
+	return total
 }
 
 // PrepareWorkspaceStaging allocates a fresh staging directory under `$OVERSTAND_HOME/workspaces/<slot>/revs/`
@@ -181,7 +328,7 @@ func (m *Manager) PrepareWorkspaceStaging(slot string) (*WorkspaceStaging, error
 	if err := os.MkdirAll(revsDir, 0o755); err != nil {
 		return nil, fmt.Errorf("create revs dir: %w", err)
 	}
-	recordSlotClientID(slotDir, os.Getenv("OVERSTAND_CLIENT_ID"))
+	recordSlotMetadata(slotDir, slot, os.Getenv("OVERSTAND_CLIENT_ID"), os.Getenv("OVERSTAND_SOURCE_DIR"))
 
 	revID := fmt.Sprintf("rev-%d-%d", time.Now().UTC().UnixNano(), os.Getpid())
 	stagingPath := filepath.Join(revsDir, ".staging-"+revID)
@@ -208,7 +355,6 @@ func (m *Manager) CommitWorkspaceStaging(slot, revID string) (string, error) {
 	if err := ValidateWorkspaceRev(revID); err != nil {
 		return "", err
 	}
-	recordSlotClientID(slotDir, os.Getenv("OVERSTAND_CLIENT_ID"))
 
 	revsDir := filepath.Join(slotDir, "revs")
 	stagingPath := filepath.Join(revsDir, ".staging-"+revID)
@@ -234,6 +380,7 @@ func (m *Manager) CommitWorkspaceStaging(slot, revID string) (string, error) {
 		_ = os.Remove(tmpLink)
 		return "", fmt.Errorf("update current symlink: %w", err)
 	}
+	recordSlotMetadata(slotDir, slot, os.Getenv("OVERSTAND_CLIENT_ID"), os.Getenv("OVERSTAND_SOURCE_DIR"))
 
 	canon, err := CanonicalDir(finalPath)
 	if err != nil {
@@ -301,6 +448,226 @@ func (m *Manager) ResolveWorkspaceSlotPath(slot, revID string) (string, error) {
 	return canon, nil
 }
 
+// ListWorkspaceSlots inspects all confined workspace snapshot slots under `$OVERSTAND_HOME/workspaces/`
+// (optionally filtered to clientIDFilter when non-empty).
+func (m *Manager) ListWorkspaceSlots(ctx context.Context, clientIDFilter string) ([]WorkspaceSlotInfo, error) {
+	filterCID := strings.TrimSpace(clientIDFilter)
+	if filterCID != "" {
+		if err := ValidateClientID(filterCID); err != nil {
+			return nil, err
+		}
+	}
+
+	wsRoot := m.WorkspacesRoot()
+	entries, err := os.ReadDir(wsRoot)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return []WorkspaceSlotInfo{}, nil
+		}
+		return nil, err
+	}
+
+	// Map slot -> referencing sandbox names.
+	slotSandboxes := make(map[string][]string)
+	if items, err := m.List(ctx); err == nil {
+		for _, it := range items {
+			if s, _, ok := ParseWorkspaceSnapshotPath(it.WorkDir); ok {
+				slotSandboxes[s] = append(slotSandboxes[s], it.Name)
+			}
+		}
+	}
+
+	var out []WorkspaceSlotInfo
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		slot := entry.Name()
+		slotDir, slotErr := m.workspaceSlotDir(slot)
+		if slotErr != nil {
+			continue
+		}
+		meta := readSlotMeta(slotDir, slot)
+		if filterCID != "" && meta.ClientID != filterCID {
+			continue
+		}
+
+		curRev := ""
+		if curPath, err := m.CurrentWorkspaceSnapshot(slot); err == nil {
+			curRev = filepath.Base(curPath)
+		}
+
+		revsDir := filepath.Join(slotDir, "revs")
+		revCount := 0
+		var latestMod time.Time
+		if revEntries, err := os.ReadDir(revsDir); err == nil {
+			for _, re := range revEntries {
+				if re.IsDir() && workspaceRevRe.MatchString(re.Name()) {
+					revCount++
+					if fi, err := re.Info(); err == nil && fi.ModTime().After(latestMod) {
+						latestMod = fi.ModTime().UTC()
+					}
+				}
+			}
+		}
+		updatedAt := meta.UpdatedAt
+		if updatedAt.IsZero() && !latestMod.IsZero() {
+			updatedAt = latestMod
+		}
+
+		sbs := slotSandboxes[slot]
+		if sbs == nil {
+			sbs = []string{}
+		} else {
+			sort.Strings(sbs)
+		}
+
+		out = append(out, WorkspaceSlotInfo{
+			Slot:           slot,
+			ClientID:       meta.ClientID,
+			SourceDir:      meta.SourceDir,
+			CurrentRev:     curRev,
+			RevisionCount:  revCount,
+			AllocatedBytes: slotAllocatedBytes(revsDir),
+			Sandboxes:      sbs,
+			UpdatedAt:      updatedAt,
+		})
+	}
+
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Slot < out[j].Slot
+	})
+	return out, nil
+}
+
+// RemoveWorkspaceSlot deletes a single confined workspace snapshot slot.
+//   - If clientIDFilter is non-empty and the slot records a different non-empty ClientID, removal is refused.
+//   - If any sandbox (running, stopped, or archived) mounts a revision in slot and force is false,
+//     removal is refused with an actionable error; if force is true, referencing sandboxes are destroyed first.
+func (m *Manager) RemoveWorkspaceSlot(ctx context.Context, slot, clientIDFilter string, force bool) (*WorkspaceSlotRemoveResult, error) {
+	slot = strings.TrimSpace(slot)
+	slotDir, err := m.workspaceSlotDir(slot)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := os.Stat(slotDir); err != nil {
+		if os.IsNotExist(err) {
+			return nil, fmt.Errorf("workspace slot %q does not exist", slot)
+		}
+		return nil, err
+	}
+
+	filterCID := strings.TrimSpace(clientIDFilter)
+	if filterCID != "" {
+		if err := ValidateClientID(filterCID); err != nil {
+			return nil, err
+		}
+		meta := readSlotMeta(slotDir, slot)
+		if meta.ClientID != "" && meta.ClientID != filterCID {
+			return nil, fmt.Errorf("workspace slot %q belongs to another client (%s)", slot, meta.ClientID)
+		}
+	}
+
+	var refs []string
+	if items, err := m.List(ctx); err == nil {
+		for _, it := range items {
+			if s, _, ok := ParseWorkspaceSnapshotPath(it.WorkDir); ok && s == slot {
+				refs = append(refs, it.Name)
+			}
+		}
+	}
+	sort.Strings(refs)
+
+	if len(refs) > 0 && !force {
+		return nil, fmt.Errorf("workspace slot %q is currently mounted by sandbox(es) %s (destroy them first or pass --force)", slot, strings.Join(refs, ", "))
+	}
+
+	var destroyed []string
+	for _, sb := range refs {
+		if err := m.Down(ctx, sb); err != nil {
+			return nil, fmt.Errorf("destroy referencing sandbox %q for slot %q: %w", sb, slot, err)
+		}
+		destroyed = append(destroyed, sb)
+	}
+
+	if err := os.RemoveAll(slotDir); err != nil {
+		return nil, fmt.Errorf("remove workspace slot %q: %w", slot, err)
+	}
+	return &WorkspaceSlotRemoveResult{
+		Slot:               slot,
+		DestroyedSandboxes: destroyed,
+	}, nil
+}
+
+// ListClientSandboxes returns all sandbox statuses owned by clientID on this host.
+func (m *Manager) ListClientSandboxes(ctx context.Context, clientID string) ([]InstanceStatus, error) {
+	cid := strings.TrimSpace(clientID)
+	if err := ValidateClientID(cid); err != nil {
+		return nil, err
+	}
+	ownedSlots := m.ownedSlotPathsForClient(cid)
+	items, err := m.List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]InstanceStatus, 0, len(items))
+	for _, it := range items {
+		if instanceOwnedByClient(&it.InstanceState, cid, ownedSlots) {
+			out = append(out, it)
+		}
+	}
+	return out, nil
+}
+
+// DownClientSandboxes destroys only the sandboxes owned by clientID on this host,
+// leaving other clients' sandboxes, local sandboxes, and workspace slots intact.
+func (m *Manager) DownClientSandboxes(ctx context.Context, clientID string) ([]string, error) {
+	matched, err := m.ListClientSandboxes(ctx, clientID)
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(matched))
+	for _, it := range matched {
+		names = append(names, it.Name)
+	}
+	sort.Strings(names)
+	var destroyed []string
+	for _, name := range names {
+		if err := m.Down(ctx, name); err != nil {
+			return destroyed, fmt.Errorf("destroy sandbox %q: %w", name, err)
+		}
+		destroyed = append(destroyed, name)
+	}
+	return destroyed, nil
+}
+
+func (m *Manager) ownedSlotPathsForClient(clientID string) map[string]string {
+	ownedSlotPaths := make(map[string]string)
+	wsRoot := m.WorkspacesRoot()
+	entries, err := os.ReadDir(wsRoot)
+	if err != nil {
+		return ownedSlotPaths
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		slot := entry.Name()
+		slotDir, slotErr := m.workspaceSlotDir(slot)
+		if slotErr != nil {
+			continue
+		}
+		if readSlotClientID(slotDir) != clientID {
+			continue
+		}
+		ownedSlotPaths[filepath.Clean(slotDir)] = slot
+		if canon, err := CanonicalDir(slotDir); err == nil {
+			ownedSlotPaths[canon] = slot
+		}
+	}
+	return ownedSlotPaths
+}
+
 // CleanClientResources destroys all sandboxes (running, stopped, or archived) and
 // confined workspace snapshot slots owned by clientID on this host, while leaving
 // host binaries, base images, templates, and other clients' resources untouched.
@@ -317,26 +684,12 @@ func (m *Manager) CleanClientResources(ctx context.Context, clientID string, dry
 		WorkspaceSlots: []string{},
 	}
 
-	ownedSlotPaths := make(map[string]string) // slotDir -> slot
-	wsRoot := m.WorkspacesRoot()
-	if entries, err := os.ReadDir(wsRoot); err == nil {
-		for _, entry := range entries {
-			if !entry.IsDir() {
-				continue
-			}
-			slot := entry.Name()
-			slotDir, slotErr := m.workspaceSlotDir(slot)
-			if slotErr != nil {
-				continue
-			}
-			if readSlotClientID(slotDir) != cid {
-				continue
-			}
+	ownedSlotPaths := m.ownedSlotPathsForClient(cid)
+	seenSlots := make(map[string]bool)
+	for _, slot := range ownedSlotPaths {
+		if !seenSlots[slot] {
+			seenSlots[slot] = true
 			report.WorkspaceSlots = append(report.WorkspaceSlots, slot)
-			ownedSlotPaths[filepath.Clean(slotDir)] = slot
-			if canon, err := CanonicalDir(slotDir); err == nil {
-				ownedSlotPaths[canon] = slot
-			}
 		}
 	}
 	sort.Strings(report.WorkspaceSlots)
