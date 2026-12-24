@@ -2,11 +2,13 @@
 
 > A lightweight, full-featured Cloud Hypervisor microVM sandbox manager for AI agents and developers.
 
-`overstand` 为 AI Agent 与开发者提供拥有**独立 Linux 内核、完整 `root` 权限、开箱即用联网能力与单向防误删隔离**的极速沙箱（MicroVM）。你可以把它当作一台随时可起、闲置自动分级休眠/稀疏归档、也可随时销毁的全功能隔离 Linux 机器：支持单项目多沙箱并行、免记沙箱名的自动会话反查路由、统一的 `--image` 镜像参数，以及类似 Dockerfile 的 `Overstandfile` 声明式模板。
+`overstand` 为 AI Agent 与开发者提供拥有**独立 Linux 内核、完整 `root` 权限、开箱即用联网能力与单向防误删隔离**的极速沙箱（MicroVM）。你可以把它当作一台随时可起、闲置自动分级休眠/稀疏归档、也可随时销毁的全功能隔离 Linux 机器：支持本地 Linux KVM 与**无守护进程远端 Linux KVM 宿主机（支持 macOS / 无 KVM 本机直连）**、单项目多沙箱并行、并行沙箱内 `pi` 子 Agent 委派、免记沙箱名的自动会话反查路由、统一的 `--image` 镜像参数，以及类似 Dockerfile 的 `Overstandfile` 声明式模板。
 
 ## 核心特性
 
 - **通用极简底座 + `--image` 镜像参数 + `Overstandfile` 模板**：基础镜像只包含最小 Linux、`openssh-server` 和 `standd`。支持通过 `overstand up --image <模板名或本地 .raw 路径>`（或 `--template` / `--rootfs` / `--kernel` / `--initramfs`）按需指定镜像；也可通过 `overstand template build -f templates/ebpf.Overstandfile --as ebpf` 分层构建只读模板，后续经 `cp --reflink=auto` 秒级克隆。
+- **远端 Linux KVM 宿主机直连与受管单向快照（`overstand remote`）**：主 Agent 可运行在个人电脑（macOS 或无 KVM Linux），通过 `overstand remote set <user@host>`（或 `OVERSTAND_HOST`）经标准 OpenSSH 无守护进程驱动远端 KVM 服务器。远端工作区采用 `rsync --link-dest` 单向增量同步到受管不可变代际目录（`$OVERSTAND_HOME/workspaces/<slot>/revs/<rev>`）供 `virtiofsd --readonly` 只读挂载，拒绝暴露远端宿主机任意路径，并支持 `--work-dir none`（纯独立磁盘无挂载）、`--no-sync` 与 `--sync-all`。
+- **并行沙箱内 `pi` 子 Agent 与独立凭证 `tmpfs` 注入（`overstand agent` / `overstand auth`）**：主 `pi` Agent 可通过 `overstand agent run --task <name> "<prompt>"` 并发拉起多个隔离沙箱子 Agent（按 `<parent>:task:<task-id>` 自动路由，支持 `--continue` 唤醒续跑），仅经 `stdout` 返回验证结论、不回写宿主机 diff。子 Agent 模型凭证独立存放在本机 `~/.config/overstand/credentials/pi`（与 `~/.pi/agent` 隔离），每次执行经端到端加密内层 SSH 流式注入 Guest `/run`（`tmpfs`，非 `tmpfs` 时 Fail-Closed），退出即由 `trap` 立即清除且绝不落盘。
 - **零记名自动会话路由（Agent 无需记沙箱名）**：`~/.ssh/config` 仅维护唯一一条受管规则 `Host overstand *.overstand`（内置 `ControlMaster no` 防止连接复用串会话）。多个 Agent 在同一仓库并行时，全员只需用 `overstand up`、`ssh overstand "..."`、`overstand stop`、`overstand archive` 和 `overstand down`——`overstand` 会按以下顺序自动反查归属沙箱：
   1. **原生会话环境变量**：`OVERSTAND_SESSION`、`PI_SESSION_ID`（pi）、`CODEX_THREAD_ID` / `CODEX_SESSION_ID`（Codex）、`CLAUDE_CODE_SESSION_ID`（Claude Code）、`OPENCODE_SESSION_ID`、`GEMINI_SESSION_ID`、`TMUX_PANE` / `TERM_SESSION_ID` / `WT_SESSION`。
   2. **Linux 进程祖先链最近公共祖先（`(PID, starttime)`）**：无感覆盖 Gemini CLI、OpenCode 等未默认导出会话变量的 CLI Agent。
@@ -17,13 +19,13 @@
   - **状态可观测与透明唤醒**：`overstand list`（及 `--json`）实时展示 `running` / `stopped` / `archived`、活跃连接数与空闲时长；再次执行 `ssh overstand` 或 `overstand up` 自动解压唤醒原盘，并向 Agent 明确提示沙箱已重启、先前内存中的进程与 `/tmp` 状态已消失（`ssh` 下走 `stderr`，不污染 `stdout`）。
 - **开箱即用的免 root 全功能网络**：内置纯 Go 用户态网络栈（基于 gVisor netstack，经 `virtio-vsock` + Guest `eth0` TUN 透传），无需宿主机 `sudo`、`TAP` 或 `iptables`，沙箱内直接 `apt`、`go get`、`npm`、`pip`、`git clone`、`curl`；支持 `-p 8080:80` 宿主机端口转发，也支持 `--net none` 一键物理断网。
 - **单向物理“防手滑”隔离**：宿主机目录通过 `virtiofsd --readonly` 只读暴露，沙箱内由 `standd` 自动叠加 Linux `OverlayFS` 挂载到 `/workspace`。沙箱内即使执行 `rm -rf /workspace` 或触发内核 Panic，宿主机源码也绝不被修改。
-- **UX 与 AX 友好的前置体检（`overstand doctor`）**：一次排查 `/dev/kvm`、VMM 二进制、SSH 路由与基础镜像状态并给出精确修复命令（支持 `--json` 供 Agent 单轮定位）。
+- **UX 与 AX 友好的前置体检（`overstand doctor`）**：一次排查 `/dev/kvm`、VMM 二进制、SSH 路由与基础镜像状态并给出精确修复命令（支持 `--json` 供 Agent 单轮定位，远端模式下合并本机与远端体检结果）。
 
 ## 快速开始（3 步上手）
 
 ### 1. 编译安装 `overstand` 并先跑体检
 
-环境要求：Linux 宿主机（支持 `/dev/kvm`），已安装 Go 1.22+ 与 OpenSSH 客户端。
+环境要求：Linux 宿主机（支持 `/dev/kvm`），已安装 Go 1.22+ 与 OpenSSH 客户端（本机仅作远端客户端时支持 macOS / 任意 Linux）。
 
 ```bash
 git clone https://github.com/bettermultiply/overstand.git
@@ -56,7 +58,8 @@ make deps
 cd /path/to/your-project
 overstand up -p 8080:8080
 
-# 可选：自定义空闲阈值，或关闭自动停机（适合无人值守长跑后台任务）
+# 可选：无挂载独立磁盘、自定义空闲阈值，或关闭自动停机
+overstand up --work-dir none
 overstand up --idle-stop 15m --idle-archive 1h
 overstand up --idle-stop off
 
@@ -67,7 +70,7 @@ overstand up --image ./custom-rootfs.raw --kernel ./vmlinux
 # 3. 直接通过标准 SSH 进入 /workspace 工作（若沙箱处于 stopped / archived 会自动解压唤醒并提示进程重置）
 ssh overstand "uname -a && curl -I https://example.com"
 
-# 4. 像 Dockerfile 一样按需构建工具链模板（如 eBPF / Go / Python / Node）
+# 4. 像 Dockerfile 一样按需构建工具链模板（如 eBPF / Go / Python / Node / Pi）
 overstand template build -f templates/ebpf.Overstandfile --as ebpf
 overstand up --image ebpf
 
@@ -80,13 +83,38 @@ overstand logs
 overstand down
 ```
 
+## 远端 KVM 宿主机 & 并行 `pi` 子 Agent
+
+适合“主 `pi` Agent 跑在个人电脑，实验沙箱与多个并行 `pi` 子 Agent 跑在远端 Linux KVM 服务器”的场景：
+
+```bash
+# 1. 绑定远端 Linux KVM 服务器并体检（一次性配置）
+overstand remote set dev@kvm-server
+overstand doctor
+
+# 2. 在远端构建干净的 pi 子 Agent 模板（零凭证打包）
+overstand template build -f templates/pi.Overstandfile --as pi
+
+# 3. 在本机配置 overstand 专用的隔离模型凭证（与 ~/.pi/agent 隔离）
+echo "$ANTHROPIC_API_KEY" | overstand auth set anthropic --key-stdin
+# 或者交互式 OAuth 登录：overstand auth login
+overstand auth status
+
+# 4. 并发派发多个沙箱内 pi 子 Agent（各自独立沙箱，凭证仅驻留 Guest tmpfs，stdout 返回结论）
+overstand agent run --task tests "Run go test -race ./... and summarize any failures." &
+overstand agent run --task bench --work-dir none "Benchmark Redis vs Valkey in /tmp and summarize." &
+wait
+
+# 5. 唤醒并继续同一任务的上下文（支持 stopped / archived 自动唤醒）
+overstand agent run --task tests --continue "Re-run only the failing package with -v."
+```
+
 查看完整参数与环境变量说明：
 ```bash
 overstand --help
-overstand up --help
-overstand stop --help
-overstand archive --help
-overstand gc --help
+overstand remote --help
+overstand auth --help
+overstand agent --help
 ```
 
 ## `Overstandfile` 声明式模板语法
@@ -105,7 +133,7 @@ RUN apt-get update && \
     rm -rf /var/lib/apt/lists/*
 ```
 
-仓库内置了开箱即用的示例模板：`templates/ebpf.Overstandfile`、`templates/go.Overstandfile`、`templates/python.Overstandfile`、`templates/node.Overstandfile`。
+仓库内置了开箱即用的示例模板：`templates/ebpf.Overstandfile`、`templates/go.Overstandfile`、`templates/python.Overstandfile`、`templates/node.Overstandfile`、`templates/pi.Overstandfile`。
 
 ## 让 AI Agent 自动使用沙箱（零记名）
 
@@ -117,7 +145,7 @@ overstand skill install --all     # 自动探测本机已装的 Agent（pi/claud
 overstand skill list              # 查看安装状态
 ```
 
-安装后，Agent 全程只需要 `overstand up` → `ssh overstand "..."` → `overstand stop` / `overstand archive` / `overstand down`，无需发明或记忆任何沙箱名：
+安装后，Agent 全程只需要 `overstand up` → `ssh overstand "..."` / `overstand agent run --task ...` → `overstand stop` / `overstand archive` / `overstand down`，无需发明或记忆任何沙箱名：
 
 - **pi / Codex CLI / Claude Code**：零配置，自动读取原生 `PI_SESSION_ID` / `CODEX_THREAD_ID` / `CODEX_SESSION_ID` / `CLAUDE_CODE_SESSION_ID`。
 - **OpenCode**：不同进程自动按 Linux 进程祖先链区分；若需支持单 server 进程多会话并发，安装仓库内置的 10 行插件即可自动注入 `OVERSTAND_SESSION`：
@@ -136,18 +164,20 @@ overstand skill list              # 查看安装状态
 ```text
 overstand/
 ├── cmd/
-│   ├── overstand/          # 宿主机 CLI (doctor / up / stop / archive / gc / list / env / down / logs / template / dial / net-daemon)
-│   └── standd/             # 沙箱内静态守护进程 (OverlayFS + TUN 用户态网络 + 端口转发 + 生命周期控制 + AF_VSOCK SSH 桥接)
+│   ├── overstand/          # CLI (doctor / remote / auth / agent / up / stop / archive / gc / list / env / down / logs / template / workspace / dial / net-daemon)
+│   └── standd/             # 沙箱内静态守护进程 (OverlayFS/无挂载模式 + TUN 用户态网络 + 端口转发 + 生命周期控制 + AF_VSOCK SSH 桥接)
 ├── internal/
+│   ├── agentauth/          # overstand 专用 pi 凭证管理、内存 tar 打包、子任务会话键与 Guest tmpfs Fail-Closed 注入脚本
 │   ├── chclient/           # Cloud Hypervisor Unix Socket REST API 客户端
-│   ├── guest/              # Guest 内核参数解析、时钟同步、TUN 网卡配置、eBPF 文件系统与 OverlayFS 初始化
+│   ├── guest/              # Guest 内核参数解析、多公钥注入、时钟同步、TUN 网卡配置、eBPF 文件系统与 OverlayFS 初始化
 │   ├── netstack/           # 纯 Go 免 root 用户态 IPv4 网络栈 (gVisor netstack) 与宿主机端口转发
-│   ├── sandbox/            # 实例管理、优雅停机唤醒与稀疏归档 (lifecycle.go / sparse_zstd.go / idle.go)、会话路由、模板构建、体检
+│   ├── remote/             # 无守护进程 OpenSSH 远端传输、跨机 dial 桥接与 rsync --link-dest 单向快照同步
+│   ├── sandbox/            # 实例管理、受管工作区快照槽位、优雅停机唤醒与稀疏归档、会话路由、模板构建、体检
 │   ├── sshconfig/          # ~/.ssh/config `Host overstand *.overstand` 幂等管理与 Ed25519 免密密钥
 │   └── vsock/              # Cloud Hypervisor vsock 多路复用握手与原生 Linux AF_VSOCK 监听
 ├── plugins/
 │   └── opencode/           # OpenCode `shell.env` 会话自动注入插件
-├── templates/              # 可选 Overstandfile 模板配方 (ebpf / go / python / node)
+├── templates/              # 可选 Overstandfile 模板配方 (ebpf / go / python / node / pi)
 ├── scripts/
 │   ├── install-deps.sh     # 安装 cloud-hypervisor 与 virtiofsd
 │   ├── build-guest-image.sh# 构建极简通用 Debian 基础镜像
