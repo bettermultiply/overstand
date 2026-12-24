@@ -1069,8 +1069,7 @@ func runSkill(args []string) error {
 				return err
 			}
 			for _, p := range written {
-				fmt.Printf("Installed [%s]: %s
-", t.Name, p)
+				fmt.Printf("Installed [%s]: %s\n", t.Name, p)
 			}
 		}
 		return nil
@@ -1118,8 +1117,7 @@ func runSkill(args []string) error {
 				return err
 			}
 			for _, p := range removed {
-				fmt.Printf("Removed [%s]: %s
-", t.Name, p)
+				fmt.Printf("Removed [%s]: %s\n", t.Name, p)
 				removedCount++
 			}
 		}
@@ -1149,7 +1147,7 @@ func runSkill(args []string) error {
 
 		statuses := sandbox.ListSkillStatuses(homeDir, projectDir)
 		tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-		fmt.Fprintln(tw, "TARGET	STATUS	PATH")
+		fmt.Fprintln(tw, "TARGET\tSTATUS\tPATH")
 		for _, st := range statuses {
 			state := "not installed"
 			if st.SkillInstalled {
@@ -1160,8 +1158,7 @@ func runSkill(args []string) error {
 			} else if st.AgentDetected {
 				state = "not installed (detected)"
 			}
-			fmt.Fprintf(tw, "%s	%s	%s
-", st.Target.Name, state, st.Target.SkillPath)
+			fmt.Fprintf(tw, "%s\t%s\t%s\n", st.Target.Name, state, st.Target.SkillPath)
 		}
 		_ = tw.Flush()
 		return nil
