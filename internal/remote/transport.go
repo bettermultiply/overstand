@@ -252,6 +252,24 @@ func DoctorRemote(ctx context.Context, mgr *sandbox.Manager, target Target, temp
 		})
 	}
 
+	rsyncBin := RsyncBinary()
+	if resolved, err := exec.LookPath(rsyncBin); err == nil {
+		add(sandbox.CheckResult{
+			ID:     "rsync",
+			Name:   "rsync (local workspace sync)",
+			Status: "pass",
+			Detail: resolved,
+		})
+	} else {
+		add(sandbox.CheckResult{
+			ID:          "rsync",
+			Name:        "rsync (local workspace sync)",
+			Status:      "warn",
+			Detail:      fmt.Sprintf("%q not found in PATH (--work-dir none still works)", rsyncBin),
+			Remediation: "Install rsync locally to enable one-way workspace snapshot sync to the remote server.",
+		})
+	}
+
 	docArgs := []string{"doctor", "--json"}
 	if strings.TrimSpace(template) != "" {
 		docArgs = append(docArgs, "--template", strings.TrimSpace(template))

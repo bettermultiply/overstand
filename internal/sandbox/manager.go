@@ -119,6 +119,8 @@ type UpOptions struct {
 	Name             string
 	NewInstance      bool
 	WorkDir          string
+	WorkspaceSlot    string // confined remote workspace slot under $OVERSTAND_HOME/workspaces/<slot>
+	WorkspaceRev     string // optional immutable revision ID under the workspace slot
 	Image            string // unified selector: local rootfs file path or saved template name
 	Template         string
 	Session             *SessionContext // optional override (defaults to CurrentSessionContext())
@@ -336,9 +338,19 @@ func (m *Manager) LoadState(nameOrHost string) (*InstanceState, error) {
 //     Up wakes it from its preserved disk (`st.RestartedFrom = "stopped"` or `"archived"`).
 //   - Pass opts.Name or opts.NewInstance=true to run multiple parallel sandboxes for the same WorkDir.
 func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error) {
-	mountless := IsWorkDirNone(opts.WorkDir)
+	slot := strings.TrimSpace(opts.WorkspaceSlot)
+	mountless := slot == "" && IsWorkDirNone(opts.WorkDir)
 	absWorkDir := ""
-	if !mountless {
+	if slot != "" {
+		if strings.TrimSpace(opts.WorkDir) != "" && opts.WorkDir != "." {
+			return nil, fmt.Errorf("--workspace-slot cannot be combined with an explicit --work-dir")
+		}
+		var err error
+		absWorkDir, err = m.ResolveWorkspaceSlotPath(slot, opts.WorkspaceRev)
+		if err != nil {
+			return nil, err
+		}
+	} else if !mountless {
 		if opts.WorkDir == "" {
 			opts.WorkDir = "."
 		}
