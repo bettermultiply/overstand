@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/bettermultiply/overstand/internal/netstack"
+	"github.com/bettermultiply/overstand/internal/remote"
 	"github.com/bettermultiply/overstand/internal/sandbox"
 	"github.com/bettermultiply/overstand/internal/vsock"
 )
@@ -1324,24 +1325,29 @@ func runUninstallCmd(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("uninstall", flag.ContinueOnError)
 	fs.SetOutput(os.Stdout)
 	var (
-		dryRun    = fs.Bool("dry-run", false, "Print actions without deleting or modifying anything")
-		keepData  = fs.Bool("keep-data", false, "Keep ~/.local/share/overstand (images, templates, SSH keys)")
-		purgeDeps = fs.Bool("purge-deps", false, "Also remove cloud-hypervisor binary in install dir and OpenCode plugin")
+		dryRun     = fs.Bool("dry-run", false, "Print actions without deleting or modifying anything")
+		keepData   = fs.Bool("keep-data", false, "Keep ~/.local/share/overstand and ~/.config/overstand (images, templates, SSH keys, remote config, credentials)")
+		purgeDeps  = fs.Bool("purge-deps", false, "Also remove cloud-hypervisor binary in install dir and OpenCode plugin")
+		remoteOnly = fs.Bool("remote", false, "Run uninstall on the configured remote KVM host instead of this machine")
 	)
 	fs.Usage = func() {
 		fmt.Fprintf(fs.Output(), `Usage:
   overstand uninstall [flags]
 
-Stop all sandboxes, clean managed SSH config blocks, remove runtime sockets,
-delete ~/.local/share/overstand (unless --keep-data), and remove the overstand binary.
+Stop all local sandboxes, clean managed SSH config blocks, remove runtime sockets and
+~/.cache/overstand, delete ~/.local/share/overstand and ~/.config/overstand (unless --keep-data),
+and remove the overstand binary. Installed AI agent skills are intentionally left untouched.
 
 Flags:
       --dry-run      Preview actions without deleting or modifying anything
-      --keep-data    Keep images, templates, and SSH keys under OVERSTAND_HOME
+      --keep-data    Keep images, templates, SSH keys, remote config, and credentials
       --purge-deps   Also remove installed cloud-hypervisor binary and OpenCode plugin
+      --remote       Uninstall overstand on the configured remote KVM host instead of locally
 
 Examples:
   overstand uninstall --dry-run
+  overstand uninstall --remote --dry-run
+  overstand uninstall --remote --purge-deps
   overstand uninstall --keep-data
   overstand uninstall --purge-deps
 `)
@@ -1350,10 +1356,50 @@ Examples:
 		"--dry-run": true, "-dry-run": true,
 		"--keep-data": true, "-keep-data": true,
 		"--purge-deps": true, "-purge-deps": true,
+		"--remote": true, "-remote": true,
 		"-h": true, "--help": true,
 	}
 	if err := fs.Parse(reorderFlagsFirst(args, boolFlags)); err != nil {
 		return err
+	}
+
+	if *remoteOnly {
+		target, err := remote.ActiveTarget()
+		if err != nil {
+			return err
+		}
+		if target == nil {
+			return fmt.Errorf("no remote host configured (configure one with `overstand remote set <user@host>` or set OVERSTAND_HOST)")
+		}
+		remoteArgs := []string{"uninstall"}
+		if *dryRun {
+			remoteArgs = append(remoteArgs, "--dry-run")
+		}
+		if *keepData {
+			remoteArgs = append(remoteArgs, "--keep-data")
+		}
+		if *purgeDeps {
+			remoteArgs = append(remoteArgs, "--purge-deps")
+		}
+		err = remote.RunCommand(ctx, remote.ExecOptions{
+			Target: *target,
+			Env:    map[string]string{"OVERSTAND_HOST": "local"},
+			Args:   remoteArgs,
+			Stdout: os.Stdout,
+			Stderr: os.Stderr,
+		})
+		if err != nil {
+			return propagateExitErr(err)
+		}
+		if !*dryRun {
+			fmt.Printf("[uninstall] Remote host %q uninstalled. Run `overstand remote clear` or `overstand uninstall` locally when ready.\n", target.Host)
+		}
+		return nil
+	}
+
+	activeRemoteHost := ""
+	if target, err := remote.ActiveTarget(); err == nil && target != nil {
+		activeRemoteHost = target.Host
 	}
 
 	targetHome, err := os.UserHomeDir()
@@ -1361,9 +1407,11 @@ Examples:
 		return err
 	}
 	targetUID := fmt.Sprintf("%d", os.Getuid())
+	viaSudo := false
 	if os.Geteuid() == 0 {
 		if sudoUser := strings.TrimSpace(os.Getenv("SUDO_USER")); sudoUser != "" && sudoUser != "root" {
 			if u, lookupErr := user.Lookup(sudoUser); lookupErr == nil {
+				viaSudo = true
 				if u.HomeDir != "" {
 					targetHome = u.HomeDir
 				}
@@ -1378,6 +1426,28 @@ Examples:
 	if stateRoot == "" {
 		stateRoot = filepath.Join(targetHome, ".local", "share", "overstand")
 	}
+	configDir := strings.TrimSpace(os.Getenv("OVERSTAND_CONFIG_DIR"))
+	if configDir == "" {
+		if !viaSudo {
+			if xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); xdg != "" {
+				configDir = filepath.Join(xdg, "overstand")
+			}
+		}
+		if configDir == "" {
+			configDir = filepath.Join(targetHome, ".config", "overstand")
+		}
+	}
+	cacheDir := strings.TrimSpace(os.Getenv("OVERSTAND_CACHE_DIR"))
+	if cacheDir == "" {
+		if !viaSudo {
+			if xdg := strings.TrimSpace(os.Getenv("XDG_CACHE_HOME")); xdg != "" {
+				cacheDir = filepath.Join(xdg, "overstand")
+			}
+		}
+		if cacheDir == "" {
+			cacheDir = filepath.Join(targetHome, ".cache", "overstand")
+		}
+	}
 	sshCfg := strings.TrimSpace(os.Getenv("OVERSTAND_SSH_CONFIG"))
 	if sshCfg == "" {
 		sshCfg = filepath.Join(targetHome, ".ssh", "config")
@@ -1385,9 +1455,12 @@ Examples:
 	socketRoot := strings.TrimSpace(os.Getenv("OVERSTAND_RUNTIME_DIR"))
 	var extraRuntime []string
 	if socketRoot == "" {
-		if xdg := strings.TrimSpace(os.Getenv("XDG_RUNTIME_DIR")); xdg != "" {
-			socketRoot = filepath.Join(xdg, "overstand")
-		} else {
+		if !viaSudo {
+			if xdg := strings.TrimSpace(os.Getenv("XDG_RUNTIME_DIR")); xdg != "" {
+				socketRoot = filepath.Join(xdg, "overstand")
+			}
+		}
+		if socketRoot == "" {
 			socketRoot = filepath.Join("/run/user", targetUID, "overstand")
 		}
 		extraRuntime = []string{
@@ -1407,15 +1480,28 @@ Examples:
 		pluginPath = filepath.Join(targetHome, ".config", "opencode", "plugins", "overstand-session.ts")
 	}
 
-	return mgr.Uninstall(ctx, sandbox.UninstallOptions{
+	err = mgr.Uninstall(ctx, sandbox.UninstallOptions{
 		DryRun:         *dryRun,
 		KeepData:       *keepData,
 		PurgeDeps:      *purgeDeps,
+		ConfigDir:      configDir,
+		CacheDir:       cacheDir,
 		OpenCodePlugin: pluginPath,
 		ExtraRuntime:   extraRuntime,
 		TargetHome:     targetHome,
 		Out:            os.Stdout,
 	})
+	if err != nil {
+		return err
+	}
+	if activeRemoteHost != "" {
+		prefix := "[uninstall]"
+		if *dryRun {
+			prefix = "[dry-run]"
+		}
+		fmt.Printf("%s Note: remote host %q was configured; remote sandboxes were not touched (run `overstand uninstall --remote` before local uninstall to remove overstand from the remote server).\n", prefix, activeRemoteHost)
+	}
+	return nil
 }
 
 func runSkill(args []string) error {

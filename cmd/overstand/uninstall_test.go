@@ -36,11 +36,14 @@ func setupFakeHost(t *testing.T) (env []string, paths map[string]string) {
 	root := t.TempDir()
 	binDir := filepath.Join(root, "bin")
 	homeDir := filepath.Join(root, "overstand-home")
+	configDir := filepath.Join(root, ".config", "overstand")
+	cacheDir := filepath.Join(root, ".cache", "overstand")
+	skillFile := filepath.Join(root, ".pi", "agent", "skills", "overstand", "SKILL.md")
 	runtimeDir := filepath.Join(root, "runtime")
 	sshDir := filepath.Join(root, ".ssh")
 	pluginDir := filepath.Join(root, "opencode", "plugins")
 
-	for _, d := range []string{binDir, homeDir, runtimeDir, sshDir, pluginDir} {
+	for _, d := range []string{binDir, homeDir, configDir, cacheDir, filepath.Dir(skillFile), runtimeDir, sshDir, pluginDir} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			t.Fatalf("mkdir %s: %v", d, err)
 		}
@@ -48,7 +51,7 @@ func setupFakeHost(t *testing.T) (env []string, paths map[string]string) {
 
 	logFile := filepath.Join(root, "overstand.log")
 	overstandBin := filepath.Join(binDir, "overstand")
-	script := "#!/usr/bin/env bash\necho \"$*\" >> \"" + logFile + "\"\n"
+	script := "#!/usr/bin/env bash\nprintf 'HOST=%s ARGS=%s\\n' \"${OVERSTAND_HOST:-}\" \"$*\" >> \"" + logFile + "\"\n"
 	if err := os.WriteFile(overstandBin, []byte(script), 0o755); err != nil {
 		t.Fatalf("write fake overstand: %v", err)
 	}
@@ -65,6 +68,15 @@ func setupFakeHost(t *testing.T) (env []string, paths map[string]string) {
 
 	if err := os.WriteFile(filepath.Join(homeDir, "state.json"), []byte("{}"), 0o644); err != nil {
 		t.Fatalf("write fake state: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(configDir, "config.json"), []byte(`{"remote_host":"dev@kvm"}`), 0o600); err != nil {
+		t.Fatalf("write fake config: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(cacheDir, "dl.tmp"), []byte("cache"), 0o644); err != nil {
+		t.Fatalf("write fake cache: %v", err)
+	}
+	if err := os.WriteFile(skillFile, []byte("# skill"), 0o644); err != nil {
+		t.Fatalf("write fake skill: %v", err)
 	}
 	if err := os.WriteFile(filepath.Join(runtimeDir, "vm.sock"), []byte(""), 0o600); err != nil {
 		t.Fatalf("write fake sock: %v", err)
@@ -93,6 +105,8 @@ func setupFakeHost(t *testing.T) (env []string, paths map[string]string) {
 		"HOME=" + root,
 		"INSTALL_DIR=" + binDir,
 		"OVERSTAND_HOME=" + homeDir,
+		"OVERSTAND_CONFIG_DIR=" + configDir,
+		"OVERSTAND_CACHE_DIR=" + cacheDir,
 		"OVERSTAND_RUNTIME_DIR=" + runtimeDir,
 		"OVERSTAND_SSH_CONFIG=" + sshConfig,
 		"OPENCODE_PLUGIN=" + pluginFile,
@@ -101,6 +115,9 @@ func setupFakeHost(t *testing.T) (env []string, paths map[string]string) {
 		"bin":     overstandBin,
 		"ch":      chBin,
 		"home":    homeDir,
+		"config":  configDir,
+		"cache":   cacheDir,
+		"skill":   skillFile,
 		"runtime": runtimeDir,
 		"ssh":     sshConfig,
 		"plugin":  pluginFile,
@@ -114,7 +131,7 @@ func TestUninstallHelp(t *testing.T) {
 	if err != nil {
 		t.Fatalf("--help failed: %v\n%s", err, out)
 	}
-	for _, flag := range []string{"--dry-run", "--keep-data", "--purge-deps"} {
+	for _, flag := range []string{"--dry-run", "--keep-data", "--purge-deps", "OVERSTAND_CONFIG_DIR", "OVERSTAND_CACHE_DIR"} {
 		if !strings.Contains(out, flag) {
 			t.Errorf("help output missing %s:\n%s", flag, out)
 		}
@@ -127,7 +144,7 @@ func TestUninstallDryRunMakesNoChanges(t *testing.T) {
 	if err != nil {
 		t.Fatalf("--dry-run failed: %v\n%s", err, out)
 	}
-	for _, k := range []string{"bin", "ch", "home", "runtime", "ssh", "plugin"} {
+	for _, k := range []string{"bin", "ch", "home", "config", "cache", "skill", "runtime", "ssh", "plugin"} {
 		if _, err := os.Stat(p[k]); err != nil {
 			t.Errorf("dry-run should not remove %s (%s): %v", k, p[k], err)
 		}
@@ -143,6 +160,8 @@ func TestUninstallDryRunMakesNoChanges(t *testing.T) {
 
 func TestUninstallDefaultCleanAndPreserveDeps(t *testing.T) {
 	env, p := setupFakeHost(t)
+	// Even if caller has OVERSTAND_HOST set, local uninstall must force OVERSTAND_HOST=local.
+	env = append(env, "OVERSTAND_HOST=dev@remote-kvm")
 	out, err := runUninstall(t, env)
 	if err != nil {
 		t.Fatalf("default uninstall failed: %v\n%s", err, out)
@@ -152,18 +171,19 @@ func TestUninstallDefaultCleanAndPreserveDeps(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected fake overstand to be invoked: %v", err)
 	}
-	if !strings.Contains(string(logBytes), "down --all --clean-ssh") {
-		t.Errorf("unexpected overstand args: %q", string(logBytes))
+	logText := string(logBytes)
+	if !strings.Contains(logText, "HOST=local ARGS=down --all --clean-ssh") {
+		t.Errorf("expected OVERSTAND_HOST=local for local down --all; got: %q", logText)
 	}
 
-	for _, k := range []string{"bin", "home", "runtime"} {
+	for _, k := range []string{"bin", "home", "config", "cache", "runtime"} {
 		if _, err := os.Stat(p[k]); !os.IsNotExist(err) {
 			t.Errorf("expected %s (%s) to be removed", k, p[k])
 		}
 	}
-	for _, k := range []string{"ch", "plugin"} {
+	for _, k := range []string{"ch", "plugin", "skill"} {
 		if _, err := os.Stat(p[k]); err != nil {
-			t.Errorf("expected %s (%s) to be preserved without --purge-deps", k, p[k])
+			t.Errorf("expected %s (%s) to be preserved", k, p[k])
 		}
 	}
 
@@ -190,10 +210,12 @@ func TestUninstallKeepDataAndPurgeDeps(t *testing.T) {
 	if err != nil {
 		t.Fatalf("uninstall --keep-data --purge-deps failed: %v\n%s", err, out)
 	}
-	if _, err := os.Stat(p["home"]); err != nil {
-		t.Errorf("expected OVERSTAND_HOME to be kept: %v", err)
+	for _, k := range []string{"home", "config", "skill"} {
+		if _, err := os.Stat(p[k]); err != nil {
+			t.Errorf("expected %s to be kept with --keep-data: %v", k, err)
+		}
 	}
-	for _, k := range []string{"bin", "ch", "plugin", "runtime"} {
+	for _, k := range []string{"bin", "ch", "plugin", "cache", "runtime"} {
 		if _, err := os.Stat(p[k]); !os.IsNotExist(err) {
 			t.Errorf("expected %s (%s) to be removed", k, p[k])
 		}
@@ -225,9 +247,11 @@ func TestUninstallSudoPassesTargetEnvToOverstand(t *testing.T) {
 	rootHome := filepath.Join(root, "root-home")
 	sshDir := filepath.Join(targetHome, ".ssh")
 	overstandHome := filepath.Join(targetHome, ".local", "share", "overstand")
+	overstandConfig := filepath.Join(targetHome, ".config", "overstand")
+	overstandCache := filepath.Join(targetHome, ".cache", "overstand")
 	runtimeDir := filepath.Join(root, "runtime")
 
-	for _, d := range []string{binDir, sysBinDir, targetHome, rootHome, sshDir, overstandHome, runtimeDir} {
+	for _, d := range []string{binDir, sysBinDir, targetHome, rootHome, sshDir, overstandHome, overstandConfig, overstandCache, runtimeDir} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			t.Fatalf("mkdir %s: %v", d, err)
 		}
@@ -240,7 +264,7 @@ func TestUninstallSudoPassesTargetEnvToOverstand(t *testing.T) {
 	}
 
 	envLog := filepath.Join(root, "overstand-env.log")
-	overstandScript := "#!/usr/bin/env bash\nprintf 'HOME=%s\nOVERSTAND_HOME=%s\nOVERSTAND_SSH_CONFIG=%s\nARGS=%s\n' \"$HOME\" \"$OVERSTAND_HOME\" \"$OVERSTAND_SSH_CONFIG\" \"$*\" > \"" + envLog + "\"\n"
+	overstandScript := "#!/usr/bin/env bash\nprintf 'HOME=%s\nOVERSTAND_HOST=%s\nOVERSTAND_HOME=%s\nOVERSTAND_SSH_CONFIG=%s\nARGS=%s\n' \"$HOME\" \"$OVERSTAND_HOST\" \"$OVERSTAND_HOME\" \"$OVERSTAND_SSH_CONFIG\" \"$*\" > \"" + envLog + "\"\n"
 	if err := os.WriteFile(filepath.Join(binDir, "overstand"), []byte(overstandScript), 0o755); err != nil {
 		t.Fatalf("write fake overstand: %v", err)
 	}
@@ -255,10 +279,15 @@ func TestUninstallSudoPassesTargetEnvToOverstand(t *testing.T) {
 	for _, kv := range os.Environ() {
 		if strings.HasPrefix(kv, "HOME=") ||
 			strings.HasPrefix(kv, "SUDO_USER=") ||
+			strings.HasPrefix(kv, "OVERSTAND_HOST=") ||
 			strings.HasPrefix(kv, "OVERSTAND_HOME=") ||
+			strings.HasPrefix(kv, "OVERSTAND_CONFIG_DIR=") ||
+			strings.HasPrefix(kv, "OVERSTAND_CACHE_DIR=") ||
 			strings.HasPrefix(kv, "OVERSTAND_SSH_CONFIG=") ||
 			strings.HasPrefix(kv, "OVERSTAND_RUNTIME_DIR=") ||
 			strings.HasPrefix(kv, "XDG_RUNTIME_DIR=") ||
+			strings.HasPrefix(kv, "XDG_CONFIG_HOME=") ||
+			strings.HasPrefix(kv, "XDG_CACHE_HOME=") ||
 			strings.HasPrefix(kv, "PATH=") {
 			continue
 		}
@@ -286,12 +315,18 @@ func TestUninstallSudoPassesTargetEnvToOverstand(t *testing.T) {
 	got := string(gotBytes)
 	for _, want := range []string{
 		"HOME=" + targetHome,
+		"OVERSTAND_HOST=local",
 		"OVERSTAND_HOME=" + overstandHome,
 		"OVERSTAND_SSH_CONFIG=" + sshConfig,
 		"ARGS=down --all --clean-ssh",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("overstand did not receive %q; got:\n%s", want, got)
+		}
+	}
+	for _, removed := range []string{overstandHome, overstandConfig, overstandCache} {
+		if _, err := os.Stat(removed); !os.IsNotExist(err) {
+			t.Errorf("expected %s to be removed under sudo uninstall, err=%v", removed, err)
 		}
 	}
 }

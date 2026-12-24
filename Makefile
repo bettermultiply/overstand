@@ -1,4 +1,5 @@
 BINARY_DIR := bin
+INSTALL_DIR ?= /usr/local/bin
 GO ?= go
 GOOS_LINUX := linux
 GOARCH ?= $(shell $(GO) env GOARCH)
@@ -28,13 +29,14 @@ fmt:
 
 install:
 	@test -x $(BINARY_DIR)/overstand || { echo "error: $(BINARY_DIR)/overstand not built; run 'make build' first" >&2; exit 1; }
-	install -m 0755 $(BINARY_DIR)/overstand /usr/local/bin/overstand
+	@mkdir -p $(INSTALL_DIR)
+	install -m 0755 $(BINARY_DIR)/overstand $(INSTALL_DIR)/overstand
 
 uninstall:
-	./scripts/uninstall.sh
+	INSTALL_DIR=$(INSTALL_DIR) ./scripts/uninstall.sh
 
 deps:
-	./scripts/install-deps.sh
+	INSTALL_DIR=$(INSTALL_DIR) ./scripts/install-deps.sh
 
 rootfs: build-guest
 	./scripts/build-guest-image.sh

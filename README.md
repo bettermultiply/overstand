@@ -32,7 +32,9 @@ git clone https://github.com/bettermultiply/overstand.git
 cd overstand
 
 make build         # 编译 bin/overstand 与 bin/standd
-sudo make install  # 安装 /usr/local/bin/overstand
+# 全局安装（/usr/local/bin）或免 sudo 安装到用户目录（~/.local/bin，推荐测试部署使用）
+sudo make install
+# make install INSTALL_DIR=~/.local/bin
 overstand doctor   # 一次性列出本机缺失的依赖与修复命令
 ```
 
@@ -42,6 +44,8 @@ overstand doctor   # 一次性列出本机缺失的依赖与修复命令
 
 ```bash
 make deps
+# 免 sudo 将 cloud-hypervisor 装到 ~/.local/bin（仅缺失 virtiofsd 系统包时才需包管理器）
+# make deps INSTALL_DIR=~/.local/bin
 ```
 
 如果提示缺少基础 Guest 镜像，二选一即可：
@@ -189,25 +193,29 @@ overstand/
 
 ## 卸载
 
-任意目录下直接通过 `overstand uninstall` 停止所有运行中的沙箱并清理二进制、运行态 socket、SSH 配置块与本地数据：
+任意目录下直接通过 `overstand uninstall` 停止所有本地沙箱，并清理二进制、运行态 socket、下载缓存（`~/.cache/overstand`）、受管 SSH 配置块、本地数据（`~/.local/share/overstand`）与配置/凭证目录（`~/.config/overstand`）：
 
 ```bash
 # 仅预览将执行的操作，不做实际修改
 overstand uninstall --dry-run
 
-# 保留 ~/.local/share/overstand（镜像、模板、SSH 密钥）
+# 若绑定了远端 KVM 服务器，可先远程一键卸载服务器侧（同样支持 --dry-run / --keep-data / --purge-deps）
+overstand uninstall --remote --dry-run
+overstand uninstall --remote --purge-deps
+
+# 保留 ~/.local/share/overstand 与 ~/.config/overstand（镜像、模板、SSH 密钥、远端配置与凭证）
 overstand uninstall --keep-data
 
-# 彻底卸载（含本地镜像与模板）
+# 彻底卸载本机（含本地镜像、模板、配置与凭证；绝不误删远端沙箱）
 overstand uninstall
 
 # 同时删除安装目录中的 cloud-hypervisor 二进制与 OpenCode 插件
 overstand uninstall --purge-deps
 ```
 
-也保留了仓库脚本入口：`make uninstall`（通过 `DRY_RUN=1` / `KEEP_DATA=1` / `PURGE_DEPS=1` 传参）或 `./scripts/uninstall.sh --dry-run --keep-data`。
+也保留了仓库脚本入口：`make uninstall`（支持 `INSTALL_DIR=~/.local/bin`、`DRY_RUN=1`、`KEEP_DATA=1`、`PURGE_DEPS=1`）或 `./scripts/uninstall.sh --dry-run --keep-data`。
 
-> 注：通过系统包管理器安装的 `virtiofsd`、`debootstrap`、`e2fsprogs` 不会自动卸载，如不再需要请使用 `apt`/`dnf` 手动移除。
+> 注：已安装到各 AI Agent 目录的 Skill（如 `~/.pi/agent/skills/overstand`）**不会被卸载命令越界删除**，如需移除请单独执行 `overstand skill uninstall --all`。通过系统包管理器安装的 `virtiofsd`、`debootstrap`、`e2fsprogs` 亦不会自动卸载，如不再需要请使用 `apt`/`dnf` 手动移除。
 
 ## License
 
