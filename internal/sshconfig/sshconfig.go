@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // HostEntry describes a managed SSH config stanza for an overstand sandbox.
@@ -68,6 +69,9 @@ func UpsertHost(configPath string, entry HostEntry) error {
 		return fmt.Errorf("mkdir %s: %w", dir, err)
 	}
 
+	unlock := acquireDirLock(filepath.Join(dir, "."+filepath.Base(configPath)+".overstand.lock"), 5*time.Second)
+	defer unlock()
+
 	existing := ""
 	if raw, err := os.ReadFile(configPath); err == nil {
 		existing = string(raw)
@@ -93,6 +97,10 @@ func UpsertHost(configPath string, entry HostEntry) error {
 
 // RemoveHost removes the managed SSH config block for alias from configPath if present.
 func RemoveHost(configPath, alias string) error {
+	dir := filepath.Dir(configPath)
+	unlock := acquireDirLock(filepath.Join(dir, "."+filepath.Base(configPath)+".overstand.lock"), 5*time.Second)
+	defer unlock()
+
 	raw, err := os.ReadFile(configPath)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -160,6 +168,24 @@ func writeAtomic0600(path string, data []byte) error {
 	return nil
 }
 
+// acquireDirLock provides a portable cross-platform lock directory with stale-lock recovery.
+func acquireDirLock(lockPath string, timeout time.Duration) func() {
+	deadline := time.Now().Add(timeout)
+	for {
+		if err := os.Mkdir(lockPath, 0o700); err == nil {
+			return func() { _ = os.Remove(lockPath) }
+		}
+		if info, err := os.Stat(lockPath); err == nil && time.Since(info.ModTime()) > timeout {
+			_ = os.Remove(lockPath)
+			continue
+		}
+		if time.Now().After(deadline) {
+			return func() {}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 // EnsureKeypair ensures an Ed25519 SSH keypair exists in sshDir and returns
 // (privateKeyPath, publicKeyAuthorizedLine, error). It is safe for concurrent callers.
 func EnsureKeypair(sshDir string) (string, string, error) {
@@ -170,13 +196,26 @@ func EnsureKeypair(sshDir string) (string, string, error) {
 	privPath := filepath.Join(sshDir, "id_ed25519")
 	pubPath := privPath + ".pub"
 
-	if _, err := os.Stat(privPath); err == nil {
-		if pubRaw, err := os.ReadFile(pubPath); err == nil {
-			pubLine := strings.TrimSpace(string(pubRaw))
-			if pubLine != "" {
-				return privPath, pubLine, nil
+	readExisting := func() (string, bool) {
+		if _, err := os.Stat(privPath); err == nil {
+			if pubRaw, err := os.ReadFile(pubPath); err == nil {
+				if pubLine := strings.TrimSpace(string(pubRaw)); pubLine != "" {
+					return pubLine, true
+				}
 			}
 		}
+		return "", false
+	}
+
+	if pubLine, ok := readExisting(); ok {
+		return privPath, pubLine, nil
+	}
+
+	unlock := acquireDirLock(filepath.Join(sshDir, ".keygen.lock"), 10*time.Second)
+	defer unlock()
+
+	if pubLine, ok := readExisting(); ok {
+		return privPath, pubLine, nil
 	}
 
 	tmpDir, err := os.MkdirTemp(sshDir, ".keygen-*")
@@ -193,9 +232,13 @@ func EnsureKeypair(sshDir string) (string, string, error) {
 	}
 	_ = os.Chmod(tmpPriv, 0o600)
 
-	// Atomically claim privPath via hardlink so concurrent first-run processes never overwrite each other's keypair.
-	if linkErr := os.Link(tmpPriv, privPath); linkErr == nil {
-		_ = os.Rename(tmpPub, pubPath)
+	// Publish pubPath strictly BEFORE privPath so lock-free fast-path readers
+	// that observe privPath are guaranteed pubPath is already committed.
+	if err := os.Rename(tmpPub, pubPath); err != nil {
+		return "", "", fmt.Errorf("commit generated public key %s: %w", pubPath, err)
+	}
+	if err := os.Rename(tmpPriv, privPath); err != nil {
+		return "", "", fmt.Errorf("commit generated private key %s: %w", privPath, err)
 	}
 
 	pubRaw, err := os.ReadFile(pubPath)
