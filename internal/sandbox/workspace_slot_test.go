@@ -409,3 +409,56 @@ func TestListAndRemoveWorkspaceSlotsAndTemplateSize(t *testing.T) {
 		t.Fatalf("expected LogicalBytes=8192 on template, got %+v", tpls)
 	}
 }
+
+func TestWorkspaceSnapshotsEqual(t *testing.T) {
+	tmp := t.TempDir()
+	rev1 := filepath.Join(tmp, "rev-1")
+	rev2 := filepath.Join(tmp, "rev-2")
+	if err := os.MkdirAll(filepath.Join(rev1, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(rev2, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f1 := filepath.Join(rev1, "sub", "main.go")
+	if err := os.WriteFile(f1, []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("main.go", filepath.Join(rev1, "sub", "link.go")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Hardlink unchanged file (simulating rsync --link-dest) and matching symlink.
+	if err := os.Link(f1, filepath.Join(rev2, "sub", "main.go")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("main.go", filepath.Join(rev2, "sub", "link.go")); err != nil {
+		t.Fatal(err)
+	}
+
+	if !WorkspaceSnapshotsEqual(rev1, rev1) {
+		t.Fatal("identical directory must be equal")
+	}
+	if !WorkspaceSnapshotsEqual(rev1, rev2) {
+		t.Fatal("hardlinked snapshot with identical tree must be equal")
+	}
+
+	// Adding a file must mark snapshots different.
+	extra := filepath.Join(rev2, "new.txt")
+	if err := os.WriteFile(extra, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if WorkspaceSnapshotsEqual(rev1, rev2) {
+		t.Fatal("snapshot with added file must not be equal")
+	}
+	_ = os.Remove(extra)
+
+	// Modifying a file (breaking hardlink / new inode) must mark snapshots different.
+	_ = os.Remove(filepath.Join(rev2, "sub", "main.go"))
+	if err := os.WriteFile(filepath.Join(rev2, "sub", "main.go"), []byte("package main // edited\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if WorkspaceSnapshotsEqual(rev1, rev2) {
+		t.Fatal("snapshot with modified file must not be equal")
+	}
+}

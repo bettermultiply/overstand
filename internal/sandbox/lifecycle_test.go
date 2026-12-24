@@ -397,3 +397,134 @@ func TestArchiveAndAutoWakePreservesSparsityAndReportsArchivedNotice(t *testing.
 		t.Fatalf("template saved from archived sandbox had mismatched SHA-256")
 	}
 }
+
+func TestUpRefreshesWorkspaceSnapshotSmoothly(t *testing.T) {
+	_, kernel, rootfs, mockCH, mockVirtiofsd, mgr := setupMockHarness(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	slot := "demo-1234567890ab"
+	// Prepare & commit rev-1.
+	staging1, err := mgr.PrepareWorkspaceStaging(slot)
+	if err != nil {
+		t.Fatalf("PrepareWorkspaceStaging 1: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(staging1.StagingPath, "app.go"), []byte("v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rev1Path, err := mgr.CommitWorkspaceStaging(slot, staging1.RevID)
+	if err != nil {
+		t.Fatalf("CommitWorkspaceStaging 1: %v", err)
+	}
+
+	// 1. Initial boot on rev-1.
+	st1, err := mgr.Up(ctx, UpOptions{
+		WorkspaceSlot:    slot,
+		WorkspaceRev:     staging1.RevID,
+		NetMode:          "none",
+		NetModeExplicit:  true,
+		KernelPath:       kernel,
+		BaseRootfsPath:   rootfs,
+		CloudHypervisor:  mockCH,
+		Virtiofsd:        mockVirtiofsd,
+		OverstandBin:     "/usr/local/bin/overstand",
+		WaitSSH:          true,
+		WaitTimeout:      5 * time.Second,
+		DisableNetDaemon: true,
+	})
+	if err != nil {
+		t.Fatalf("initial Up on rev-1: %v", err)
+	}
+	defer func() { _ = mgr.Down(ctx, st1.Name) }()
+
+	// Write marker into guest rootfs disk to verify disk & caches are preserved across refresh.
+	diskMarker := "preserved-guest-disk-and-caches"
+	if err := os.WriteFile(st1.RootfsCopy, []byte(diskMarker), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Prepare & commit rev-2 with identical hardlinked file -> must reuse without restarting!
+	staging2, err := mgr.PrepareWorkspaceStaging(slot)
+	if err != nil {
+		t.Fatalf("PrepareWorkspaceStaging 2: %v", err)
+	}
+	if err := os.Link(filepath.Join(rev1Path, "app.go"), filepath.Join(staging2.StagingPath, "app.go")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.CommitWorkspaceStaging(slot, staging2.RevID); err != nil {
+		t.Fatalf("CommitWorkspaceStaging 2: %v", err)
+	}
+
+	st2, err := mgr.Up(ctx, UpOptions{
+		WorkspaceSlot:    slot,
+		WorkspaceRev:     staging2.RevID,
+		NetMode:          "none",
+		NetModeExplicit:  true,
+		KernelPath:       kernel,
+		BaseRootfsPath:   rootfs,
+		CloudHypervisor:  mockCH,
+		Virtiofsd:        mockVirtiofsd,
+		OverstandBin:     "/usr/local/bin/overstand",
+		WaitSSH:          true,
+		WaitTimeout:      5 * time.Second,
+		DisableNetDaemon: true,
+	})
+	if err != nil {
+		t.Fatalf("Up on identical rev-2: %v", err)
+	}
+	if !st2.ReusedExisting || st2.CHPID != st1.CHPID || st2.WorkspaceRefreshed {
+		t.Fatalf("expected identical snapshot to reuse running sandbox without restart: st2=%+v (orig PID=%d)", st2, st1.CHPID)
+	}
+
+	// 3. Prepare & commit rev-3 with modified file -> must smoothly restart onto rev-3 while preserving disk!
+	staging3, err := mgr.PrepareWorkspaceStaging(slot)
+	if err != nil {
+		t.Fatalf("PrepareWorkspaceStaging 3: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(staging3.StagingPath, "app.go"), []byte("v2-changed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rev3Path, err := mgr.CommitWorkspaceStaging(slot, staging3.RevID)
+	if err != nil {
+		t.Fatalf("CommitWorkspaceStaging 3: %v", err)
+	}
+
+	st3, err := mgr.Up(ctx, UpOptions{
+		WorkspaceSlot:    slot,
+		WorkspaceRev:     staging3.RevID,
+		NetMode:          "none",
+		NetModeExplicit:  true,
+		KernelPath:       kernel,
+		BaseRootfsPath:   rootfs,
+		CloudHypervisor:  mockCH,
+		Virtiofsd:        mockVirtiofsd,
+		OverstandBin:     "/usr/local/bin/overstand",
+		WaitSSH:          true,
+		WaitTimeout:      5 * time.Second,
+		DisableNetDaemon: true,
+	})
+	if err != nil {
+		t.Fatalf("Up on modified rev-3: %v", err)
+	}
+	if st3.ReusedExisting || st3.RestartedFrom != "workspace-refresh" || !st3.WorkspaceRefreshed {
+		t.Fatalf("expected workspace-refresh restart, got %+v", st3)
+	}
+	if filepath.Clean(st3.WorkDir) != filepath.Clean(rev3Path) {
+		t.Fatalf("expected WorkDir updated to %s, got %s", rev3Path, st3.WorkDir)
+	}
+	if st3.CHPID == st1.CHPID {
+		t.Fatalf("expected new CHPID after smooth restart, still %d", st3.CHPID)
+	}
+	diskAfter, err := os.ReadFile(st3.RootfsCopy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(diskAfter) != diskMarker {
+		t.Fatalf("expected guest disk preserved across workspace refresh, got %q", string(diskAfter))
+	}
+	chLog3, _ := os.ReadFile(st3.CHLog)
+	if !strings.Contains(string(chLog3), "overstand.preserve_overlay=0") {
+		t.Fatalf("expected preserve_overlay=0 when refreshing workspace snapshot, got log:\n%s", string(chLog3))
+	}
+}

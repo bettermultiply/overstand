@@ -103,6 +103,7 @@ type InstanceState struct {
 	ArchivedAt         *time.Time             `json:"archived_at,omitempty"`
 	ReusedExisting     bool                   `json:"-"`
 	RestartedFrom      string                 `json:"-"`
+	WorkspaceRefreshed bool                   `json:"-"`
 }
 
 // InstanceStatus enriches InstanceState with live runtime status and activity metrics.
@@ -442,6 +443,7 @@ func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error
 		if !opts.Recreate && SameLogicalWorkspace(existing.WorkDir, absWorkDir) {
 			_ = m.EnsureSSHConfig(opts.OverstandBin)
 			return m.EnsureRunning(ctx, name, WakeOptions{
+				WorkDir:             absWorkDir,
 				ClientID:            clientID,
 				Session:             &callerSession,
 				UpdateSession:       true,

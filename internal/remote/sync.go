@@ -108,7 +108,7 @@ func SyncWorkspace(ctx context.Context, target Target, localDir string, opts Syn
 	}
 
 	// 2. Run one-way incremental rsync into the staging directory.
-	rsyncArgs := []string{"-az", "--delete", "-e", SSHBinary()}
+	rsyncArgs := []string{"-az", "--delete", "-e", SSHRsyncCommand(target.Host)}
 	if !opts.SyncAll {
 		rsyncArgs = append(rsyncArgs, "--filter=:- .gitignore")
 	}

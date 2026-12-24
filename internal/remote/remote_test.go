@@ -438,3 +438,35 @@ func TestRunCommandPassesDashNWhenStdinNil(t *testing.T) {
 		t.Fatalf("expected no -n flag when Stdin is provided, got:\n%s", string(raw2))
 	}
 }
+
+func TestSSHMuxArgsAndDisable(t *testing.T) {
+	t.Setenv("OVERSTAND_SSH_MUX", "")
+	args := SSHMuxArgs("dev@kvm-server")
+	if len(args) != 6 {
+		t.Fatalf("expected 6 mux args, got %v", args)
+	}
+	joined := strings.Join(args, " ")
+	if !strings.Contains(joined, "ControlMaster=auto") || !strings.Contains(joined, "ControlPersist=60s") {
+		t.Fatalf("missing ControlMaster/ControlPersist in %q", joined)
+	}
+	var sockPath string
+	for _, a := range args {
+		if strings.HasPrefix(a, "ControlPath=") {
+			sockPath = strings.TrimPrefix(a, "ControlPath=")
+		}
+	}
+	if sockPath == "" || len(sockPath) >= 100 {
+		t.Fatalf("expected short ControlPath (< 100 bytes), got %q (len=%d)", sockPath, len(sockPath))
+	}
+	if !strings.Contains(SSHRsyncCommand("dev@kvm-server"), "ControlMaster=auto") {
+		t.Fatalf("expected SSHRsyncCommand to include mux args, got %q", SSHRsyncCommand("dev@kvm-server"))
+	}
+
+	t.Setenv("OVERSTAND_SSH_MUX", "0")
+	if got := SSHMuxArgs("dev@kvm-server"); len(got) != 0 {
+		t.Fatalf("expected no mux args when OVERSTAND_SSH_MUX=0, got %v", got)
+	}
+	if strings.Contains(SSHRsyncCommand("dev@kvm-server"), "ControlMaster") {
+		t.Fatalf("expected no mux args in SSHRsyncCommand when disabled, got %q", SSHRsyncCommand("dev@kvm-server"))
+	}
+}

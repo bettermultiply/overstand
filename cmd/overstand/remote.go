@@ -159,7 +159,7 @@ func runRemoteAddOrSet(cfgPath string, args []string, requireAlias bool) error {
 	hc := cfg.Hosts[alias]
 	modeNote := "top-level commands remain local by default; use `overstand up --remote` or `overstand remote ...`"
 	if cfg.DefaultHost == alias {
-		modeNote = "marked as default host for bare `overstand up` (use `--local` or `overstand remote use local` for local execution)"
+		modeNote = "marked as default host for `overstand up/list/doctor/template` (use `--local` or `overstand remote use local` for local execution)"
 	}
 	fmt.Printf("Configured remote host [%s]: %s (bin: %s)\n", alias, hc.Host, remote.ResolveHostBin(hc.Bin))
 	fmt.Printf("  Mode : %s\n", modeNote)
@@ -193,8 +193,8 @@ func runRemoteUse(cfgPath string, args []string) error {
 	if err := remote.SaveConfig(cfgPath, cfg); err != nil {
 		return err
 	}
-	fmt.Printf("Default `overstand up` target set to remote [%s] (%s).\n", choice, cfg.Hosts[choice].Host)
-	fmt.Println("Note: `overstand template`, `overstand list`, `overstand doctor`, and `overstand uninstall` still operate locally; use `overstand remote <subcommand>` for remote management.")
+	fmt.Printf("Default target set to remote [%s] (%s).\n", choice, cfg.Hosts[choice].Host)
+	fmt.Println("Note: `overstand up`, `list`, `doctor`, and `template` now target this remote host by default (pass `--local` to operate locally; `overstand uninstall` always stays local).")
 	return nil
 }
 
@@ -371,6 +371,14 @@ func runRemoteList(ctx context.Context, cfgPath string, args []string) error {
 	if err != nil {
 		return err
 	}
+	target, err := remote.ResolveExplicitTarget(cfgPath, hostSel)
+	if err != nil {
+		return err
+	}
+	return runRemoteListForTarget(ctx, *target, rest)
+}
+
+func runRemoteListForTarget(ctx context.Context, target remote.Target, rest []string) error {
 	fs := flag.NewFlagSet("remote list", flag.ContinueOnError)
 	fs.SetOutput(os.Stdout)
 	allClients := fs.Bool("all", false, "List sandboxes from all clients on the remote server (default: only this client)")
@@ -381,10 +389,6 @@ func runRemoteList(ctx context.Context, cfgPath string, args []string) error {
 		return err
 	}
 
-	target, err := remote.ResolveExplicitTarget(cfgPath, hostSel)
-	if err != nil {
-		return err
-	}
 	fwdArgs := []string{"list"}
 	if !*allClients && target.ClientID != "" {
 		fwdArgs = append(fwdArgs, "--client-id", target.ClientID)
@@ -403,7 +407,7 @@ func runRemoteList(ctx context.Context, cfgPath string, args []string) error {
 		fmt.Printf("Remote host: %s [%s]\n", label, scope)
 	}
 	return propagateExitErr(remote.RunCommand(ctx, remote.ExecOptions{
-		Target: *target,
+		Target: target,
 		Env:    remote.ForwardEnv(target.ClientID),
 		Args:   fwdArgs,
 		Stdout: os.Stdout,
@@ -483,8 +487,8 @@ func runRemoteTemplate(ctx context.Context, cfgPath string, args []string) error
   overstand remote template save [-H <alias>] [instance] --as <name> [--stop] [--force]
   overstand remote template rm [-H <alias>] <name>
 
-Manage image templates on a remote Linux KVM host (whereas top-level 'overstand template ...'
-manages templates on your local machine).
+Manage image templates on a remote Linux KVM host (top-level 'overstand template ...' also
+routes here automatically when a --default remote host is configured; pass --local for local templates).
 `)
 		return nil
 	}
@@ -492,17 +496,24 @@ manages templates on your local machine).
 	if err != nil {
 		return err
 	}
+	return runRemoteTemplateForTarget(ctx, *target, rest)
+}
+
+func runRemoteTemplateForTarget(ctx context.Context, target remote.Target, rest []string) error {
+	if len(rest) == 0 || rest[0] == "-h" || rest[0] == "--help" || rest[0] == "help" {
+		return runTemplate(ctx, rest)
+	}
 	env := remote.ForwardEnv(target.ClientID)
 	if rest[0] == "build" {
 		if wantsHelp(rest[1:]) {
 			return runTemplate(ctx, rest)
 		}
 		recipePath, passThrough := parseRemoteTemplateBuildArgs(rest[1:])
-		return propagateExitErr(remote.RunRemoteTemplateBuild(ctx, *target, env, recipePath, passThrough, os.Stdout, os.Stderr))
+		return propagateExitErr(remote.RunRemoteTemplateBuild(ctx, target, env, recipePath, passThrough, os.Stdout, os.Stderr))
 	}
 	fwdArgs := append([]string{"template"}, rest...)
 	return propagateExitErr(remote.RunCommand(ctx, remote.ExecOptions{
-		Target: *target,
+		Target: target,
 		Env:    env,
 		Args:   fwdArgs,
 		Stdout: os.Stdout,
@@ -773,14 +784,20 @@ func looksLikeRemoteSelector(cfg *remote.Config, cmd, tok string) bool {
 	return false
 }
 
-// maybeForwardRemote checks if a sandbox session command (`up`, `dial`, `stop`, `archive`,
-// `down`, `logs`, `env`) targets a remote host—either via explicit `--remote [alias]`, an
-// active per-session remote route, `OVERSTAND_HOST`, or an explicit `--default` remote host.
-// Top-level `template`, `workspace`, `list`, `doctor`, and `uninstall` are NEVER forwarded here;
-// they remain strictly local while their remote counterparts live under `overstand remote ...`.
+// maybeForwardRemote checks if a command targets a remote host:
+//   - Session lifecycle commands (`up`, `dial`, `stop`, `archive`, `down`, `logs`, `env`) route
+//     via explicit `--remote [alias]`, active per-session remote routes, `OVERSTAND_HOST`, or
+//     an explicit `--default` remote host.
+//   - Inspection & template commands (`doctor`, `list`, `template`) remain local by default when
+//     no `--default` remote host is configured, and follow `--default` / `OVERSTAND_HOST` / `--remote`
+//     seamlessly for remote-first clients (pass `--local` to force local execution).
+//   - `workspace` and `uninstall` always remain strictly local.
 func maybeForwardRemote(ctx context.Context, cmd string, args []string) (bool, error) {
+	isDefaultFollowCmd := false
 	switch cmd {
 	case "up", "dial", "stop", "archive", "down", "logs", "env":
+	case "doctor", "check", "list", "ls", "template", "tpl":
+		isDefaultFollowCmd = true
 	default:
 		return false, nil
 	}
@@ -805,6 +822,29 @@ func maybeForwardRemote(ctx context.Context, cmd string, args []string) (bool, e
 		// Strip `--local` before handing off to the local command parser.
 		os.Args = append([]string{os.Args[0], cmd}, sf.cleanedArgs...)
 		return false, nil
+	}
+
+	if isDefaultFollowCmd {
+		var target *remote.Target
+		if sf.explicitRemote {
+			target, err = remote.ResolveExplicitTarget(cfgPath, sf.remoteSelector)
+		} else {
+			target, err = remote.ResolveEnvOrDefaultTarget(cfgPath, true)
+		}
+		if err != nil {
+			return true, err
+		}
+		if target == nil {
+			return false, nil
+		}
+		switch cmd {
+		case "doctor", "check":
+			return true, runRemoteDoctor(ctx, *target, sf.cleanedArgs)
+		case "list", "ls":
+			return true, runRemoteListForTarget(ctx, *target, sf.cleanedArgs)
+		case "template", "tpl":
+			return true, runRemoteTemplateForTarget(ctx, *target, sf.cleanedArgs)
+		}
 	}
 
 	// Top-level `overstand down --all` (without `--remote`) is strictly local so a user never

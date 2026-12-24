@@ -51,6 +51,7 @@ type ArchiveResult struct {
 
 // WakeOptions configures restarting a stopped or archived sandbox instance from its preserved disk.
 type WakeOptions struct {
+	WorkDir             string
 	ClientID            string
 	Session             *SessionContext
 	UpdateSession       bool
@@ -348,8 +349,12 @@ func (m *Manager) EnsureRunning(ctx context.Context, nameOrHost string, opts Wak
 			}
 		}
 	}
+	newWorkDir := strings.TrimSpace(opts.WorkDir)
+	wantsWorkspaceRefresh := newWorkDir != "" &&
+		filepath.Clean(newWorkDir) != filepath.Clean(initial.WorkDir) &&
+		!WorkspaceSnapshotsEqual(initial.WorkDir, newWorkDir)
 	newClientID := strings.TrimSpace(opts.ClientID) != "" && initial.ClientID == ""
-	hasOverrides := newClientID || opts.UpdateSession || hasNewKey || opts.CPUs > 0 || opts.MemoryMiB > 0 || opts.NetModeExplicit || len(opts.Ports) > 0 || opts.IdleStop != "" || opts.IdleArchive != ""
+	hasOverrides := wantsWorkspaceRefresh || newClientID || opts.UpdateSession || hasNewKey || opts.CPUs > 0 || opts.MemoryMiB > 0 || opts.NetModeExplicit || len(opts.Ports) > 0 || opts.IdleStop != "" || opts.IdleArchive != ""
 
 	// Fast unlocked check when already running and healthy.
 	if processAlive(initial.CHPID) && !hasOverrides {
@@ -392,37 +397,51 @@ func (m *Manager) EnsureRunning(ctx context.Context, nameOrHost string, opts Wak
 			st.ExtraAuthorizedKeys = NormalizeAuthorizedKeys(append(st.ExtraAuthorizedKeys, extraKeys...)...)
 		}
 
+		needsWorkspaceRefresh := newWorkDir != "" &&
+			filepath.Clean(newWorkDir) != filepath.Clean(st.WorkDir) &&
+			!WorkspaceSnapshotsEqual(st.WorkDir, newWorkDir)
+
+		wakeSource := "stopped"
 		// Re-check inside lock in case a concurrent caller already woke this sandbox.
 		if processAlive(st.CHPID) {
-			if newClientID || opts.IdleStop != "" || opts.IdleArchive != "" || hasNewKey {
-				_ = m.saveState(st)
-			}
-			m.ensureIdleWatchdog(st, opts.DisableNetDaemon)
-			if opts.WaitSSH {
-				probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-				probeErr := vsock.ProbeSSHReady(probeCtx, st.VsockSocket, st.SSHVsockPort)
-				cancel()
-				if probeErr == nil {
+			if needsWorkspaceRefresh {
+				// Smoothly restart the running VM onto the updated workspace snapshot while
+				// preserving the guest disk and caches (resetting only the OverlayFS upper layer).
+				m.gracefulShutdownProcesses(ctx, st, DefaultStopTimeout)
+				wakeSource = "workspace-refresh"
+			} else {
+				if newClientID || opts.IdleStop != "" || opts.IdleArchive != "" || hasNewKey {
+					_ = m.saveState(st)
+				}
+				m.ensureIdleWatchdog(st, opts.DisableNetDaemon)
+				if opts.WaitSSH {
+					probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+					probeErr := vsock.ProbeSSHReady(probeCtx, st.VsockSocket, st.SSHVsockPort)
+					cancel()
+					if probeErr == nil {
+						m.TouchActivity(name)
+						st.ReusedExisting = true
+						result = st
+						return nil
+					}
+				} else {
 					m.TouchActivity(name)
 					st.ReusedExisting = true
 					result = st
 					return nil
 				}
-			} else {
-				m.TouchActivity(name)
-				st.ReusedExisting = true
-				result = st
-				return nil
+				// CHPID is alive, but SSH probe failed; shut down hung processes before rebooting disk.
+				m.gracefulShutdownProcesses(ctx, st, 2*time.Second)
 			}
-			// CHPID is alive, but SSH probe failed; shut down hung processes before rebooting disk.
-			m.gracefulShutdownProcesses(ctx, st, 2*time.Second)
 		}
 
 		// Clean up any leftover helper daemons from an unexpected VM crash.
 		terminatePID(st.NetPID, 500*time.Millisecond)
 		terminatePID(st.VirtiofsdPID, 500*time.Millisecond)
 
-		wakeSource := "stopped"
+		if needsWorkspaceRefresh {
+			st.WorkDir = newWorkDir
+		}
 		if isArchivedState(st) || (st.RootfsArchive != "" && fileExists(st.RootfsArchive) && !fileExists(st.RootfsCopy)) {
 			wakeSource = "archived"
 			if st.RootfsCopy == "" {
@@ -494,10 +513,12 @@ func (m *Manager) EnsureRunning(ctx context.Context, nameOrHost string, opts Wak
 			return err
 		}
 
-		if err := m.bootInstance(ctx, st, true, opts.WaitSSH, opts.WaitTimeout, opts.DisableNetDaemon); err != nil {
+		preserveOverlay := !needsWorkspaceRefresh
+		if err := m.bootInstance(ctx, st, preserveOverlay, opts.WaitSSH, opts.WaitTimeout, opts.DisableNetDaemon); err != nil {
 			return err
 		}
 		st.RestartedFrom = wakeSource
+		st.WorkspaceRefreshed = needsWorkspaceRefresh
 		result = st
 		return nil
 	})
