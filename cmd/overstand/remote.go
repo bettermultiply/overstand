@@ -15,7 +15,7 @@ import (
 	"github.com/bettermultiply/overstand/internal/sandbox"
 )
 
-func runRemote(args []string) error {
+func runRemote(ctx context.Context, args []string) error {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
 		printRemoteUsage(os.Stdout)
 		return nil
@@ -32,7 +32,7 @@ func runRemote(args []string) error {
 	case "set":
 		fs := flag.NewFlagSet("remote set", flag.ContinueOnError)
 		fs.SetOutput(os.Stdout)
-		remoteBin := fs.String("bin", "", "Path to overstand binary on the remote host (default: 'overstand')")
+		remoteBin := fs.String("bin", "", "Optional custom path to overstand on the remote host (auto-detects PATH, ~/.local/bin, /usr/local/bin)")
 		fs.Usage = func() { printRemoteUsage(fs.Output()) }
 		if err := fs.Parse(reorderFlagsFirst(rest, map[string]bool{"-h": true, "--help": true})); err != nil {
 			return err
@@ -52,11 +52,17 @@ func runRemote(args []string) error {
 			return err
 		}
 		cfg.RemoteHost = host
-		if strings.TrimSpace(*remoteBin) != "" {
-			cfg.RemoteBin = strings.TrimSpace(*remoteBin)
+		cfg.RemoteBin = strings.TrimSpace(*remoteBin)
+		if strings.TrimSpace(cfg.ClientID) == "" {
+			if id, idErr := remote.EnsureClientID(cfgPath); idErr == nil && id != "" {
+				cfg.ClientID = id
+			}
 		}
 		if err := remote.SaveConfig(cfgPath, cfg); err != nil {
 			return err
+		}
+		if strings.TrimSpace(cfg.ClientID) == "" {
+			_, _ = remote.EnsureClientID(cfgPath)
 		}
 		mgr, err := sandbox.NewDefaultManager()
 		if err == nil {
@@ -83,12 +89,78 @@ func runRemote(args []string) error {
 		if env := strings.TrimSpace(os.Getenv("OVERSTAND_HOST")); env != "" {
 			source = "OVERSTAND_HOST"
 		}
+		clientID := strings.TrimSpace(cfg.ClientID)
+		if clientID == "" {
+			clientID, _ = remote.EnsureClientID(cfgPath)
+		}
 		fmt.Printf("Mode: remote\n")
 		fmt.Printf("  Host      : %s (from %s)\n", effectiveHost, source)
-		fmt.Printf("  Remote bin: %s\n", remote.ResolveRemoteBin(cfg))
+		fmt.Printf("  Remote bin: %s (auto-searches PATH, ~/.local/bin, /usr/local/bin)\n", remote.ResolveRemoteBin(cfg))
+		if clientID != "" {
+			fmt.Printf("  Client ID : %s\n", clientID)
+		}
+		return nil
+
+	case "clean":
+		fs := flag.NewFlagSet("remote clean", flag.ContinueOnError)
+		fs.SetOutput(os.Stdout)
+		dryRun := fs.Bool("dry-run", false, "Preview client-owned remote sandboxes and workspace slots without deleting")
+		asJSON := fs.Bool("json", false, "Output structured JSON")
+		fs.Usage = func() { printRemoteUsage(fs.Output()) }
+		boolFlags := map[string]bool{"--dry-run": true, "-dry-run": true, "--json": true, "-json": true, "-h": true, "--help": true}
+		if err := fs.Parse(reorderFlagsFirst(rest, boolFlags)); err != nil {
+			return err
+		}
+		target, err := remote.ResolveTarget(cfgPath)
+		if err != nil {
+			return err
+		}
+		if target == nil {
+			return fmt.Errorf("no remote host configured (configure one with `overstand remote set <user@host>` or set OVERSTAND_HOST)")
+		}
+		report, err := remote.CleanClientState(ctx, *target, *dryRun)
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			return enc.Encode(report)
+		}
+		printRemoteCleanSummary(os.Stdout, target.Host, report)
 		return nil
 
 	case "clear", "unset", "rm":
+		fs := flag.NewFlagSet("remote clear", flag.ContinueOnError)
+		fs.SetOutput(os.Stdout)
+		cleanRemote := fs.Bool("clean", false, "First remove this client's sandboxes and synced workspace slots on the remote host")
+		dryRun := fs.Bool("dry-run", false, "With --clean, preview remote cleanup without modifying remote or local state")
+		fs.Usage = func() { printRemoteUsage(fs.Output()) }
+		boolFlags := map[string]bool{"--clean": true, "-clean": true, "--dry-run": true, "-dry-run": true, "-h": true, "--help": true}
+		if err := fs.Parse(reorderFlagsFirst(rest, boolFlags)); err != nil {
+			return err
+		}
+		if *cleanRemote {
+			target, err := remote.ResolveTarget(cfgPath)
+			if err != nil {
+				return err
+			}
+			if target != nil {
+				report, err := remote.CleanClientState(ctx, *target, *dryRun)
+				if err != nil {
+					return err
+				}
+				printRemoteCleanSummary(os.Stdout, target.Host, report)
+			}
+			if *dryRun {
+				fmt.Println("[dry-run] Would clear local remote host configuration.")
+				return nil
+			}
+		} else if *dryRun {
+			fmt.Println("[dry-run] Would clear local remote host configuration.")
+			return nil
+		}
+
 		cfg, err := remote.LoadConfig(cfgPath)
 		if err != nil {
 			return err
@@ -103,25 +175,50 @@ func runRemote(args []string) error {
 
 	default:
 		printRemoteUsage(os.Stderr)
-		return fmt.Errorf("unknown remote subcommand %q (expected: set, show, clear)", sub)
+		return fmt.Errorf("unknown remote subcommand %q (expected: set, show, clean, clear)", sub)
 	}
+}
+
+func printRemoteCleanSummary(w io.Writer, host string, report *sandbox.ClientCleanReport) {
+	prefix := ""
+	if report.DryRun {
+		prefix = "[dry-run] "
+	}
+	if len(report.Sandboxes) == 0 && len(report.WorkspaceSlots) == 0 {
+		fmt.Fprintf(w, "%sNo sandboxes or workspace snapshots owned by client %s on %s.\n", prefix, report.ClientID, host)
+		return
+	}
+	for _, sb := range report.Sandboxes {
+		fmt.Fprintf(w, "%sDestroyed remote sandbox %q on %s (client %s)\n", prefix, sb, host, report.ClientID)
+	}
+	for _, slot := range report.WorkspaceSlots {
+		fmt.Fprintf(w, "%sRemoved remote workspace snapshot slot %q on %s (client %s)\n", prefix, slot, host, report.ClientID)
+	}
+	fmt.Fprintf(w, "%sRemote server installation, base images, templates, and other clients' sandboxes on %s were left untouched.\n", prefix, host)
 }
 
 func printRemoteUsage(w io.Writer) {
 	fmt.Fprintf(w, `Usage:
   overstand remote set <user@host> [--bin <remote-overstand-bin>]
   overstand remote show
-  overstand remote clear
+  overstand remote clean [--dry-run] [--json]
+  overstand remote clear [--clean] [--dry-run]
 
 Configure a daemonless remote Linux KVM host accessed over standard OpenSSH.
-You can also override the target per command with OVERSTAND_HOST=<user@host>
-(or OVERSTAND_HOST=local to force local execution).
+Remote commands automatically search PATH, ~/.local/bin, and /usr/local/bin on
+the remote host (and expand ~/ when --bin is specified), so --bin is only needed
+for non-standard install locations.
+
+Client-scoped cleanup ('overstand remote clean' or 'overstand remote clear --clean')
+removes ONLY the sandboxes and synced workspace snapshots created by this client
+(client_id) on the remote server—never uninstalling remote binaries, base images,
+templates, or other clients' sandboxes.
 
 Examples:
   overstand remote set dev@kvm-server
-  overstand remote set dev@kvm-server --bin /usr/local/bin/overstand
   overstand remote show
-  overstand remote clear
+  overstand remote clean --dry-run
+  overstand remote clear --clean
 `)
 }
 

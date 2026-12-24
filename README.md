@@ -112,9 +112,10 @@ wait
 # 5. 唤醒并继续同一任务的上下文（支持 stopped / archived 自动唤醒）
 overstand agent run --task tests --continue "Re-run only the failing package with -v."
 
-# 6. 清理远端不再被引用的工作区历史快照
+# 6. 清理远端不再被引用的历史快照，或清理本客户端在远端的所有沙箱与工作区快照
 overstand workspace prune --dry-run
-overstand workspace prune
+overstand remote clean --dry-run
+overstand remote clear --clean
 ```
 
 查看完整参数与环境变量说明：
@@ -203,14 +204,14 @@ overstand/
 # 仅预览将执行的操作，不做实际修改
 overstand uninstall --dry-run
 
-# 若绑定了远端 KVM 服务器，可先远程一键卸载服务器侧（同样支持 --dry-run / --keep-data / --purge-deps）
-overstand uninstall --remote --dry-run
-overstand uninstall --remote --purge-deps
+# 若绑定了远端 KVM 服务器，本地只能清理“本客户端（client_id）”在远端创建的沙箱与工作区快照，绝不会越界卸载远端服务端本身
+overstand remote clean --dry-run
+overstand uninstall --clean-remote
 
 # 保留 ~/.local/share/overstand 与 ~/.config/overstand（镜像、模板、SSH 密钥、远端配置与凭证）
 overstand uninstall --keep-data
 
-# 彻底卸载本机（含本地镜像、模板、配置与凭证；绝不误删远端沙箱）
+# 彻底卸载当前这台机器（含本地镜像、模板、配置与凭证；若要卸载远端服务器，请登录远端服务器执行 overstand uninstall）
 overstand uninstall
 
 # 同时删除安装目录中的 cloud-hypervisor 二进制与 OpenCode 插件

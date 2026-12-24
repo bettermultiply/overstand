@@ -26,6 +26,14 @@ func RsyncBinary() string {
 	return "rsync"
 }
 
+func clientIDEnv(clientID string) map[string]string {
+	cid := strings.TrimSpace(clientID)
+	if cid == "" || sandbox.ValidateClientID(cid) != nil {
+		return nil
+	}
+	return map[string]string{"OVERSTAND_CLIENT_ID": cid}
+}
+
 // SyncWorkspace performs a one-way incremental `rsync --link-dest` upload of localDir
 // into a confined immutable snapshot under `$OVERSTAND_HOME/workspaces/<slot>/revs/<rev>`
 // on the remote KVM host.
@@ -49,11 +57,13 @@ func SyncWorkspace(ctx context.Context, target Target, localDir string, opts Syn
 	}
 
 	slot = sandbox.DeriveWorkspaceSlot(target.ClientID, absDir)
+	cEnv := clientIDEnv(target.ClientID)
 
 	if opts.NoSync {
 		// Verify a snapshot already exists on the remote host.
 		_, stderr, runErr := RunCommandCapture(ctx, ExecOptions{
 			Target: target,
+			Env:    cEnv,
 			Args:   []string{"workspace", "current", "--slot", slot},
 		})
 		if runErr != nil {
@@ -76,6 +86,7 @@ func SyncWorkspace(ctx context.Context, target Target, localDir string, opts Syn
 	// 1. Allocate staging dir on remote server and discover current snapshot for --link-dest.
 	prepOut, prepErrBuf, err := RunCommandCapture(ctx, ExecOptions{
 		Target: target,
+		Env:    cEnv,
 		Args:   []string{"workspace", "prepare", "--slot", slot, "--json"},
 	})
 	if err != nil {
@@ -116,6 +127,7 @@ func SyncWorkspace(ctx context.Context, target Target, localDir string, opts Syn
 	// 3. Atomically promote staging dir to immutable rev-<id> and update `current`.
 	_, commitErrBuf, err := RunCommandCapture(ctx, ExecOptions{
 		Target: target,
+		Env:    cEnv,
 		Args:   []string{"workspace", "commit", "--slot", slot, "--rev", staging.RevID},
 	})
 	if err != nil {

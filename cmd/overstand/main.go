@@ -58,7 +58,7 @@ func main() {
 	}
 	switch cmd {
 	case "remote":
-		err = runRemote(args)
+		err = runRemote(ctx, args)
 	case "auth":
 		err = runAuth(args)
 	case "agent":
@@ -129,7 +129,7 @@ Commands:
   down      Destroy the current session's sandbox and its disk (or --all)
   env       Print 'export OVERSTAND_INSTANCE=<name>' for manual shell binding
   template  Build (Overstandfile) or snapshot reusable local images (build|save|list|rm)
-  remote    Configure a daemonless remote Linux KVM host over OpenSSH (set|show|clear)
+  remote    Configure or clean client state on a remote Linux KVM host (set|show|clean|clear)
   workspace Manage confined remote workspace snapshots (prune [--dry-run])
   auth      Manage isolated local model credentials for in-sandbox pi sub-agents (set|login|status|clear)
   agent     Run concurrent in-sandbox pi sub-agents with ephemeral tmpfs auth (run)
@@ -1326,10 +1326,10 @@ func runUninstallCmd(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("uninstall", flag.ContinueOnError)
 	fs.SetOutput(os.Stdout)
 	var (
-		dryRun     = fs.Bool("dry-run", false, "Print actions without deleting or modifying anything")
-		keepData   = fs.Bool("keep-data", false, "Keep ~/.local/share/overstand and ~/.config/overstand (images, templates, SSH keys, remote config, credentials)")
-		purgeDeps  = fs.Bool("purge-deps", false, "Also remove cloud-hypervisor binary in install dir and OpenCode plugin")
-		remoteOnly = fs.Bool("remote", false, "Run uninstall on the configured remote KVM host instead of this machine")
+		dryRun      = fs.Bool("dry-run", false, "Print actions without deleting or modifying anything")
+		keepData    = fs.Bool("keep-data", false, "Keep ~/.local/share/overstand and ~/.config/overstand (images, templates, SSH keys, remote config, credentials)")
+		purgeDeps   = fs.Bool("purge-deps", false, "Also remove cloud-hypervisor binary in install dir and OpenCode plugin")
+		cleanRemote = fs.Bool("clean-remote", false, "Also clean this client's sandboxes and synced workspace snapshots on the configured remote host (never touches remote binaries/images/templates)")
 	)
 	fs.Usage = func() {
 		fmt.Fprintf(fs.Output(), `Usage:
@@ -1337,18 +1337,18 @@ func runUninstallCmd(ctx context.Context, args []string) error {
 
 Stop all local sandboxes, clean managed SSH config blocks, remove runtime sockets and
 ~/.cache/overstand, delete ~/.local/share/overstand and ~/.config/overstand (unless --keep-data),
-and remove the overstand binary. Installed AI agent skills are intentionally left untouched.
+and remove the overstand binary on THIS machine. Installed AI agent skills and any remote
+server installation are never uninstalled from here.
 
 Flags:
-      --dry-run      Preview actions without deleting or modifying anything
-      --keep-data    Keep images, templates, SSH keys, remote config, and credentials
-      --purge-deps   Also remove installed cloud-hypervisor binary and OpenCode plugin
-      --remote       Uninstall overstand on the configured remote KVM host instead of locally
+      --dry-run        Preview actions without deleting or modifying anything
+      --keep-data      Keep images, templates, SSH keys, remote config, and credentials
+      --purge-deps     Also remove installed cloud-hypervisor binary and OpenCode plugin
+      --clean-remote   Also remove ONLY this client's sandboxes and synced workspace slots on the configured remote host
 
 Examples:
   overstand uninstall --dry-run
-  overstand uninstall --remote --dry-run
-  overstand uninstall --remote --purge-deps
+  overstand uninstall --clean-remote
   overstand uninstall --keep-data
   overstand uninstall --purge-deps
 `)
@@ -1357,50 +1357,20 @@ Examples:
 		"--dry-run": true, "-dry-run": true,
 		"--keep-data": true, "-keep-data": true,
 		"--purge-deps": true, "-purge-deps": true,
-		"--remote": true, "-remote": true,
+		"--clean-remote": true, "-clean-remote": true,
 		"-h": true, "--help": true,
 	}
 	if err := fs.Parse(reorderFlagsFirst(args, boolFlags)); err != nil {
 		return err
 	}
 
-	if *remoteOnly {
-		target, err := remote.ActiveTarget()
+	activeTarget, _ := remote.ActiveTarget()
+	if *cleanRemote && activeTarget != nil {
+		report, err := remote.CleanClientState(ctx, *activeTarget, *dryRun)
 		if err != nil {
 			return err
 		}
-		if target == nil {
-			return fmt.Errorf("no remote host configured (configure one with `overstand remote set <user@host>` or set OVERSTAND_HOST)")
-		}
-		remoteArgs := []string{"uninstall"}
-		if *dryRun {
-			remoteArgs = append(remoteArgs, "--dry-run")
-		}
-		if *keepData {
-			remoteArgs = append(remoteArgs, "--keep-data")
-		}
-		if *purgeDeps {
-			remoteArgs = append(remoteArgs, "--purge-deps")
-		}
-		err = remote.RunCommand(ctx, remote.ExecOptions{
-			Target: *target,
-			Env:    map[string]string{"OVERSTAND_HOST": "local"},
-			Args:   remoteArgs,
-			Stdout: os.Stdout,
-			Stderr: os.Stderr,
-		})
-		if err != nil {
-			return propagateExitErr(err)
-		}
-		if !*dryRun {
-			fmt.Printf("[uninstall] Remote host %q uninstalled. Run `overstand remote clear` or `overstand uninstall` locally when ready.\n", target.Host)
-		}
-		return nil
-	}
-
-	activeRemoteHost := ""
-	if target, err := remote.ActiveTarget(); err == nil && target != nil {
-		activeRemoteHost = target.Host
+		printRemoteCleanSummary(os.Stdout, activeTarget.Host, report)
 	}
 
 	targetHome, err := os.UserHomeDir()
@@ -1495,12 +1465,12 @@ Examples:
 	if err != nil {
 		return err
 	}
-	if activeRemoteHost != "" {
+	if activeTarget != nil && !*cleanRemote {
 		prefix := "[uninstall]"
 		if *dryRun {
 			prefix = "[dry-run]"
 		}
-		fmt.Printf("%s Note: remote host %q was configured; remote sandboxes were not touched (run `overstand uninstall --remote` before local uninstall to remove overstand from the remote server).\n", prefix, activeRemoteHost)
+		fmt.Printf("%s Note: remote host %q was configured and left untouched (use `overstand remote clean` to remove this client's remote sandboxes/snapshots; uninstall the remote server directly on that host if desired).\n", prefix, activeTarget.Host)
 	}
 	return nil
 }

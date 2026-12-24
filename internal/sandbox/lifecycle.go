@@ -51,6 +51,7 @@ type ArchiveResult struct {
 
 // WakeOptions configures restarting a stopped or archived sandbox instance from its preserved disk.
 type WakeOptions struct {
+	ClientID            string
 	Session             *SessionContext
 	UpdateSession       bool
 	ExtraAuthorizedKeys []string
@@ -347,7 +348,8 @@ func (m *Manager) EnsureRunning(ctx context.Context, nameOrHost string, opts Wak
 			}
 		}
 	}
-	hasOverrides := opts.UpdateSession || hasNewKey || opts.CPUs > 0 || opts.MemoryMiB > 0 || opts.NetModeExplicit || len(opts.Ports) > 0 || opts.IdleStop != "" || opts.IdleArchive != ""
+	newClientID := strings.TrimSpace(opts.ClientID) != "" && initial.ClientID == ""
+	hasOverrides := newClientID || opts.UpdateSession || hasNewKey || opts.CPUs > 0 || opts.MemoryMiB > 0 || opts.NetModeExplicit || len(opts.Ports) > 0 || opts.IdleStop != "" || opts.IdleArchive != ""
 
 	// Fast unlocked check when already running and healthy.
 	if processAlive(initial.CHPID) && !hasOverrides {
@@ -376,6 +378,9 @@ func (m *Manager) EnsureRunning(ctx context.Context, nameOrHost string, opts Wak
 			return err
 		}
 
+		if cid := strings.TrimSpace(opts.ClientID); cid != "" && st.ClientID == "" {
+			st.ClientID = cid
+		}
 		if opts.IdleStop != "" {
 			st.IdleStop = opts.IdleStop
 		}
@@ -389,7 +394,7 @@ func (m *Manager) EnsureRunning(ctx context.Context, nameOrHost string, opts Wak
 
 		// Re-check inside lock in case a concurrent caller already woke this sandbox.
 		if processAlive(st.CHPID) {
-			if opts.IdleStop != "" || opts.IdleArchive != "" || hasNewKey {
+			if newClientID || opts.IdleStop != "" || opts.IdleArchive != "" || hasNewKey {
 				_ = m.saveState(st)
 			}
 			m.ensureIdleWatchdog(st, opts.DisableNetDaemon)

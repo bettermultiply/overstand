@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -96,8 +97,82 @@ func TestNormalizeClientSessionAndCommandQuoting(t *testing.T) {
 	cmd := BuildRemoteCommand("overstand", map[string]string{
 		"OVERSTAND_SESSION": "pi's session",
 	}, []string{"up", "--work-dir", "none"})
-	if !strings.Contains(cmd, `env 'OVERSTAND_SESSION=pi'\''s session' 'overstand' 'up' '--work-dir' 'none'`) {
+	if !strings.Contains(cmd, `env "PATH=$PATH:$HOME/.local/bin:/usr/local/bin" 'OVERSTAND_SESSION=pi'\''s session' 'overstand' 'up' '--work-dir' 'none'`) {
 		t.Fatalf("unexpected remote command: %s", cmd)
+	}
+
+	// ForwardEnv includes OVERSTAND_CLIENT_ID when valid.
+	fenv := ForwardEnv("client_42")
+	if fenv["OVERSTAND_CLIENT_ID"] != "client_42" {
+		t.Fatalf("expected OVERSTAND_CLIENT_ID=client_42, got %+v", fenv)
+	}
+}
+
+func TestBuildRemoteCommandDiscoversLocalBinAndExpandsTilde(t *testing.T) {
+	fakeHome := t.TempDir()
+	localBin := filepath.Join(fakeHome, ".local", "bin")
+	if err := os.MkdirAll(localBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fakeExe := filepath.Join(localBin, "overstand")
+	if err := os.WriteFile(fakeExe, []byte("#!/bin/sh\necho \"RAN:$*\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Bare "overstand" (no --bin) discovers ~/.local/bin/overstand even when PATH lacks ~/.local/bin.
+	cmdStr := BuildRemoteCommand("overstand", map[string]string{"OVERSTAND_CLIENT_ID": "c1"}, []string{"version"})
+	sh := exec.Command("sh", "-c", cmdStr)
+	sh.Env = []string{"HOME=" + fakeHome, "PATH=/usr/bin:/bin"}
+	out, err := sh.CombinedOutput()
+	if err != nil {
+		t.Fatalf("auto-discover ~/.local/bin failed: %v\n%s", err, string(out))
+	}
+	if strings.TrimSpace(string(out)) != "RAN:version" {
+		t.Fatalf("unexpected output: %q", string(out))
+	}
+
+	// 2. Explicit "~/..." expands $HOME properly instead of failing inside single quotes.
+	cmdTilde := BuildRemoteCommand("~/.local/bin/overstand", nil, []string{"doctor"})
+	sh2 := exec.Command("sh", "-c", cmdTilde)
+	sh2.Env = []string{"HOME=" + fakeHome, "PATH=/usr/bin:/bin"}
+	out2, err := sh2.CombinedOutput()
+	if err != nil {
+		t.Fatalf("tilde remoteBin failed: %v\n%s", err, string(out2))
+	}
+	if strings.TrimSpace(string(out2)) != "RAN:doctor" {
+		t.Fatalf("unexpected tilde output: %q", string(out2))
+	}
+}
+
+func TestCleanClientStateWithMockSSH(t *testing.T) {
+	tmp := t.TempDir()
+	mockSSH := filepath.Join(tmp, "mock-ssh.py")
+	script := `#!/usr/bin/env python3
+import json, sys
+remote_cmd = sys.argv[-1]
+assert "clean-client" in remote_cmd and "cid-99" in remote_cmd, remote_cmd
+print(json.dumps({
+    "client_id": "cid-99",
+    "dry_run": "--dry-run" in remote_cmd,
+    "sandboxes": ["app-123"],
+    "workspace_slots": ["app-abcdef123456"]
+}))
+`
+	if err := os.WriteFile(mockSSH, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OVERSTAND_SSH_BIN", mockSSH)
+
+	rep, err := CleanClientState(context.Background(), Target{
+		Host:      "dev@server",
+		RemoteBin: "overstand",
+		ClientID:  "cid-99",
+	}, true)
+	if err != nil {
+		t.Fatalf("CleanClientState: %v", err)
+	}
+	if !rep.DryRun || rep.ClientID != "cid-99" || len(rep.Sandboxes) != 1 || len(rep.WorkspaceSlots) != 1 {
+		t.Fatalf("unexpected CleanClientState report: %+v", rep)
 	}
 }
 

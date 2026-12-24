@@ -161,3 +161,131 @@ func TestLogicalWorkspaceKeyAndInstanceNameStability(t *testing.T) {
 		t.Fatalf("expected instance name derived from slot name rather than rev-*, got %q", DeriveInstanceName(rev1))
 	}
 }
+
+func TestCleanClientResourcesIsolatesClientsAndHostAssets(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	mgr := &Manager{
+		StateRoot:     filepath.Join(root, "state"),
+		SocketRoot:    filepath.Join(root, "run"),
+		SSHConfigPath: filepath.Join(root, "ssh_config"),
+	}
+
+	// Host global assets (base image & template) that must NEVER be touched by client cleanup.
+	imgDir := filepath.Join(mgr.StateRoot, "images")
+	tplDir := filepath.Join(mgr.StateRoot, "templates", "pi")
+	for _, d := range []string{imgDir, tplDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	baseImg := filepath.Join(imgDir, "rootfs.raw")
+	tplImg := filepath.Join(tplDir, "rootfs.raw")
+	if err := os.WriteFile(baseImg, []byte("base"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tplImg, []byte("tpl"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Fail closed on empty or invalid client IDs.
+	for _, bad := range []string{"", "   ", "../evil", "-bad"} {
+		if _, err := mgr.CleanClientResources(ctx, bad, false); err == nil {
+			t.Fatalf("expected error for invalid clientID %q", bad)
+		}
+	}
+
+	// Prepare workspace slots for clientA and clientB.
+	slotA := DeriveWorkspaceSlot("clientA", "/Users/alice/app")
+	t.Setenv("OVERSTAND_CLIENT_ID", "clientA")
+	stA, err := mgr.PrepareWorkspaceStaging(slotA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	revA, err := mgr.CommitWorkspaceStaging(slotA, stA.RevID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	slotB := DeriveWorkspaceSlot("clientB", "/Users/bob/app")
+	t.Setenv("OVERSTAND_CLIENT_ID", "clientB")
+	stB, err := mgr.PrepareWorkspaceStaging(slotB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	revB, err := mgr.CommitWorkspaceStaging(slotB, stB.RevID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OVERSTAND_CLIENT_ID", "")
+
+	saveStopped := func(name, clientID, workDir string) {
+		instDir := mgr.instanceDir(name)
+		if err := os.MkdirAll(instDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		disk := filepath.Join(instDir, "rootfs.raw")
+		if err := os.WriteFile(disk, []byte("disk"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := mgr.saveState(&InstanceState{
+			Name:        name,
+			ClientID:    clientID,
+			WorkDir:     workDir,
+			InstanceDir: instDir,
+			RuntimeDir:  mgr.runtimeDir(name),
+			RootfsCopy:  disk,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	saveStopped("sb-client-a-ws", "clientA", revA)
+	saveStopped("sb-client-a-none", "clientA", "")
+	saveStopped("sb-client-b", "clientB", revB)
+	saveStopped("sb-server-local", "", "/srv/local-project")
+
+	// Dry-run reports only clientA's resources and removes nothing.
+	dryRep, err := mgr.CleanClientResources(ctx, "clientA", true)
+	if err != nil {
+		t.Fatalf("dry-run CleanClientResources: %v", err)
+	}
+	if strings.Join(dryRep.Sandboxes, ",") != "sb-client-a-none,sb-client-a-ws" {
+		t.Fatalf("unexpected dry-run sandboxes: %v", dryRep.Sandboxes)
+	}
+	if strings.Join(dryRep.WorkspaceSlots, ",") != slotA {
+		t.Fatalf("unexpected dry-run slots: %v", dryRep.WorkspaceSlots)
+	}
+	if _, err := mgr.LoadState("sb-client-a-ws"); err != nil {
+		t.Fatalf("dry-run should preserve sb-client-a-ws: %v", err)
+	}
+
+	// Real clean for clientA removes ONLY clientA's sandboxes & slot.
+	rep, err := mgr.CleanClientResources(ctx, "clientA", false)
+	if err != nil {
+		t.Fatalf("CleanClientResources(clientA): %v", err)
+	}
+	if len(rep.Sandboxes) != 2 || len(rep.WorkspaceSlots) != 1 {
+		t.Fatalf("unexpected clean report: %+v", rep)
+	}
+	for _, gone := range []string{"sb-client-a-ws", "sb-client-a-none"} {
+		if _, err := mgr.LoadState(gone); err == nil {
+			t.Fatalf("expected %s to be destroyed", gone)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(mgr.WorkspacesRoot(), slotA)); !os.IsNotExist(err) {
+		t.Fatalf("expected slotA removed, err=%v", err)
+	}
+
+	// clientB, server-local sandbox, base image, and templates must remain intact.
+	for _, kept := range []string{"sb-client-b", "sb-server-local"} {
+		if _, err := mgr.LoadState(kept); err != nil {
+			t.Fatalf("expected %s to remain untouched: %v", kept, err)
+		}
+	}
+	for _, asset := range []string{filepath.Join(mgr.WorkspacesRoot(), slotB), baseImg, tplImg} {
+		if _, err := os.Stat(asset); err != nil {
+			t.Fatalf("expected asset %s to remain untouched: %v", asset, err)
+		}
+	}
+}

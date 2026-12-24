@@ -11,14 +11,15 @@ import (
 	"github.com/bettermultiply/overstand/internal/sandbox"
 )
 
-// runWorkspace implements internal server-side plumbing for confined remote workspace snapshots:
+// runWorkspace implements server-side workspace snapshot management:
 //   - overstand workspace prepare --slot <id> [--json]
 //   - overstand workspace commit --slot <id> --rev <rev-id>
 //   - overstand workspace current --slot <id>
 //   - overstand workspace prune [--dry-run]
+//   - overstand workspace clean-client --client-id <id> [--dry-run] [--json]
 func runWorkspace(ctx context.Context, args []string) error {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
-		fmt.Println("Usage: overstand workspace <prepare|commit|current|prune> [flags]")
+		fmt.Println("Usage: overstand workspace <prepare|commit|current|prune|clean-client> [flags]")
 		return nil
 	}
 	mgr, err := sandbox.NewDefaultManager()
@@ -93,7 +94,39 @@ func runWorkspace(ctx context.Context, args []string) error {
 		}
 		return nil
 
+	case "clean-client":
+		fs := flag.NewFlagSet("workspace clean-client", flag.ContinueOnError)
+		clientID := fs.String("client-id", "", "Client ID whose sandboxes and workspace slots should be removed")
+		dryRun := fs.Bool("dry-run", false, "Preview sandboxes and workspace slots without deleting")
+		asJSON := fs.Bool("json", false, "Output JSON")
+		boolFlags := map[string]bool{"--dry-run": true, "-dry-run": true, "--json": true, "-json": true, "-h": true, "--help": true}
+		if err := fs.Parse(reorderFlagsFirst(rest, boolFlags)); err != nil {
+			return err
+		}
+		cid := strings.TrimSpace(*clientID)
+		if cid == "" {
+			cid = strings.TrimSpace(os.Getenv("OVERSTAND_CLIENT_ID"))
+		}
+		report, err := mgr.CleanClientResources(ctx, cid, *dryRun)
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			return json.NewEncoder(os.Stdout).Encode(report)
+		}
+		prefix := ""
+		if *dryRun {
+			prefix = "[dry-run] "
+		}
+		for _, sb := range report.Sandboxes {
+			fmt.Printf("%sdestroyed sandbox %s\n", prefix, sb)
+		}
+		for _, slot := range report.WorkspaceSlots {
+			fmt.Printf("%sremoved workspace slot %s\n", prefix, slot)
+		}
+		return nil
+
 	default:
-		return fmt.Errorf("unknown workspace subcommand %q (expected: prepare, commit, current, prune)", sub)
+		return fmt.Errorf("unknown workspace subcommand %q (expected: prepare, commit, current, prune, clean-client)", sub)
 	}
 }

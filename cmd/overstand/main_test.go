@@ -260,3 +260,10 @@ func TestParseRemoteTemplateBuildArgs(t *testing.T) {
 		t.Fatalf("default recipe = %q, want Overstandfile", recipe3)
 	}
 }
+
+func TestUninstallRejectsRemoteFlag(t *testing.T) {
+	err := runUninstallCmd(context.Background(), []string{"--remote", "--dry-run"})
+	if err == nil {
+		t.Fatal("expected `overstand uninstall --remote` to be rejected so local clients cannot uninstall remote server installations")
+	}
+}
