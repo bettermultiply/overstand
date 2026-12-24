@@ -58,6 +58,8 @@ func main() {
 		err = runEnv(ctx, args)
 	case "template", "tpl":
 		err = runTemplate(ctx, args)
+	case "skill":
+		err = runSkill(args)
 	case "doctor", "check":
 		err = runDoctor(args)
 	case "uninstall":
@@ -99,6 +101,7 @@ Commands:
   down      Destroy the current session's sandbox (or --all)
   env       Print 'export OVERSTAND_INSTANCE=<name>' for manual shell binding
   template  Build (Overstandfile) or snapshot reusable local images (build|save|list|rm)
+  skill     Install, list, or uninstall the overstand agent skill (pi|claude|codex|opencode|gemini|agents)
   uninstall Stop all sandboxes and remove overstand from this machine
   version   Show overstand version
 
@@ -1001,4 +1004,196 @@ Examples:
 		TargetHome:     targetHome,
 		Out:            os.Stdout,
 	})
+}
+
+func runSkill(args []string) error {
+	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+		printSkillUsage(os.Stdout)
+		return nil
+	}
+
+	sub := args[0]
+	subArgs := args[1:]
+
+	homeDir, err := os.UserHomeDir()
+	if err != nil {
+		return err
+	}
+
+	switch sub {
+	case "install":
+		fs := flag.NewFlagSet("skill install", flag.ContinueOnError)
+		fs.SetOutput(os.Stdout)
+		all := fs.Bool("all", false, "Install for all detected agents on this machine")
+		project := fs.Bool("project", false, "Install into the current project directory instead of user home")
+		fs.Usage = func() { printSkillUsage(fs.Output()) }
+		boolFlags := map[string]bool{"--all": true, "-all": true, "--project": true, "-project": true, "-h": true, "--help": true}
+		if err := fs.Parse(reorderFlagsFirst(subArgs, boolFlags)); err != nil {
+			return err
+		}
+
+		projectDir := ""
+		if *project {
+			cwd, err := os.Getwd()
+			if err != nil {
+				return err
+			}
+			projectDir = cwd
+		}
+
+		var targets []sandbox.SkillTarget
+		if *all {
+			if *project {
+				return fmt.Errorf("--all cannot be combined with --project; specify target name(s) like `overstand skill install pi --project`")
+			}
+			targets = sandbox.DetectInstalledAgents(homeDir)
+			if len(targets) == 0 {
+				return fmt.Errorf("no supported agents detected; specify a target explicitly (e.g. `overstand skill install pi`)")
+			}
+		} else {
+			if fs.NArg() == 0 {
+				return fmt.Errorf("specify at least one agent target (pi, claude, codex, opencode, gemini, agents) or pass --all")
+			}
+			for _, name := range fs.Args() {
+				t, err := sandbox.ResolveSkillTarget(name, homeDir, projectDir)
+				if err != nil {
+					return err
+				}
+				targets = append(targets, t)
+			}
+		}
+
+		for _, t := range targets {
+			written, err := sandbox.InstallSkill(t)
+			if err != nil {
+				return err
+			}
+			for _, p := range written {
+				fmt.Printf("Installed [%s]: %s
+", t.Name, p)
+			}
+		}
+		return nil
+
+	case "uninstall", "rm", "remove":
+		fs := flag.NewFlagSet("skill uninstall", flag.ContinueOnError)
+		fs.SetOutput(os.Stdout)
+		all := fs.Bool("all", false, "Uninstall from all supported agent locations")
+		project := fs.Bool("project", false, "Uninstall from the current project directory")
+		fs.Usage = func() { printSkillUsage(fs.Output()) }
+		boolFlags := map[string]bool{"--all": true, "-all": true, "--project": true, "-project": true, "-h": true, "--help": true}
+		if err := fs.Parse(reorderFlagsFirst(subArgs, boolFlags)); err != nil {
+			return err
+		}
+
+		projectDir := ""
+		if *project {
+			cwd, err := os.Getwd()
+			if err != nil {
+				return err
+			}
+			projectDir = cwd
+		}
+
+		var targets []sandbox.SkillTarget
+		if *all {
+			targets = sandbox.SupportedSkillTargets(homeDir, projectDir)
+		} else {
+			if fs.NArg() == 0 {
+				return fmt.Errorf("specify at least one agent target or pass --all")
+			}
+			for _, name := range fs.Args() {
+				t, err := sandbox.ResolveSkillTarget(name, homeDir, projectDir)
+				if err != nil {
+					return err
+				}
+				targets = append(targets, t)
+			}
+		}
+
+		removedCount := 0
+		for _, t := range targets {
+			removed, err := sandbox.UninstallSkill(t)
+			if err != nil {
+				return err
+			}
+			for _, p := range removed {
+				fmt.Printf("Removed [%s]: %s
+", t.Name, p)
+				removedCount++
+			}
+		}
+		if removedCount == 0 {
+			fmt.Println("No installed overstand skills found for the specified target(s).")
+		}
+		return nil
+
+	case "list", "ls", "status":
+		fs := flag.NewFlagSet("skill list", flag.ContinueOnError)
+		fs.SetOutput(os.Stdout)
+		project := fs.Bool("project", false, "Check current project directory instead of user home")
+		fs.Usage = func() { printSkillUsage(fs.Output()) }
+		boolFlags := map[string]bool{"--project": true, "-project": true, "-h": true, "--help": true}
+		if err := fs.Parse(reorderFlagsFirst(subArgs, boolFlags)); err != nil {
+			return err
+		}
+
+		projectDir := ""
+		if *project {
+			cwd, err := os.Getwd()
+			if err != nil {
+				return err
+			}
+			projectDir = cwd
+		}
+
+		statuses := sandbox.ListSkillStatuses(homeDir, projectDir)
+		tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+		fmt.Fprintln(tw, "TARGET	STATUS	PATH")
+		for _, st := range statuses {
+			state := "not installed"
+			if st.SkillInstalled {
+				state = "installed"
+				if st.Target.PluginPath != "" && st.PluginInstalled {
+					state = "installed (+plugin)"
+				}
+			} else if st.AgentDetected {
+				state = "not installed (detected)"
+			}
+			fmt.Fprintf(tw, "%s	%s	%s
+", st.Target.Name, state, st.Target.SkillPath)
+		}
+		_ = tw.Flush()
+		return nil
+
+	default:
+		return fmt.Errorf("unknown skill subcommand %q (expected: install, uninstall, list)", sub)
+	}
+}
+
+func printSkillUsage(w io.Writer) {
+	fmt.Fprintf(w, `Usage:
+  overstand skill <install|uninstall|list> [targets...] [flags]
+
+Manage the embedded overstand SKILL.md for AI coding agents without cloning the repo.
+
+Targets:
+  pi        ~/.pi/agent/skills/overstand/SKILL.md
+  agents    ~/.agents/skills/overstand/SKILL.md
+  claude    ~/.claude/skills/overstand/SKILL.md
+  codex     ~/.codex/skills/overstand/SKILL.md
+  opencode  ~/.config/opencode/skills/overstand/SKILL.md (+ session plugin)
+  gemini    ~/.gemini/skills/overstand/SKILL.md
+
+Flags:
+      --all       Target all detected agents (install) or all targets (uninstall)
+      --project   Install/uninstall/list in the current repository instead of $HOME
+
+Examples:
+  overstand skill install pi
+  overstand skill install --all
+  overstand skill install pi --project
+  overstand skill list
+  overstand skill uninstall pi
+`)
 }

@@ -95,7 +95,15 @@ RUN apt-get update && \
 
 ## 让 AI Agent 自动使用沙箱（零记名）
 
-将 [`skills/overstand/SKILL.md`](skills/overstand/SKILL.md) 放入你的 Agent 技能目录（如 Pi、Claude Code、Codex、Gemini CLI、OpenCode 等）。Agent 全程只需要 `overstand up` → `ssh overstand "..."` → `overstand down`，无需发明或记忆任何沙箱名：
+用 `overstand skill install` 一键将内嵌的 [`SKILL.md`](skills/overstand/SKILL.md) 安装到你的 Agent 技能目录（无需留在源码目录或手动拷贝）：
+
+```bash
+overstand skill install pi        # 安装到 ~/.pi/agent/skills/overstand/SKILL.md
+overstand skill install --all     # 自动探测本机已装的 Agent（pi/claude/codex/opencode/gemini）
+overstand skill list              # 查看安装状态
+```
+
+安装后，Agent 全程只需要 `overstand up` → `ssh overstand "..."` → `overstand down`，无需发明或记忆任何沙箱名：
 
 - **pi / Codex CLI / Claude Code**：零配置，自动读取原生 `PI_SESSION_ID` / `CODEX_THREAD_ID` / `CODEX_SESSION_ID` / `CLAUDE_CODE_SESSION_ID`。
 - **OpenCode**：不同进程自动按 Linux 进程祖先链区分；若需支持单 server 进程多会话并发，安装仓库内置的 10 行插件即可自动注入 `OVERSTAND_SESSION`：
