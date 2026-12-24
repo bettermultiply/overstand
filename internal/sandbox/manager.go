@@ -26,7 +26,33 @@ import (
 const (
 	DefaultInstanceName = "default"
 	DefaultWorkspaceTag = "hostworkspace"
+	WorkDirNone         = "none"
 )
+
+// IsWorkDirNone reports whether s explicitly disables host virtio-fs workspace mounting.
+func IsWorkDirNone(s string) bool {
+	t := strings.ToLower(strings.TrimSpace(s))
+	return t == WorkDirNone || t == "-"
+}
+
+// NormalizeAuthorizedKeys splits, trims, filters comments/blanks, and deduplicates SSH public keys.
+func NormalizeAuthorizedKeys(keys ...string) []string {
+	seen := make(map[string]bool)
+	var out []string
+	for _, raw := range keys {
+		for _, line := range strings.Split(raw, "\n") {
+			k := strings.TrimSpace(line)
+			if k == "" || strings.HasPrefix(k, "#") {
+				continue
+			}
+			if !seen[k] {
+				seen[k] = true
+				out = append(out, k)
+			}
+		}
+	}
+	return out
+}
 
 // InstanceState is persisted as state.json per sandbox instance (daemon-optional design).
 type InstanceState struct {
@@ -36,7 +62,8 @@ type InstanceState struct {
 	Template           string                 `json:"template,omitempty"`
 	SessionKey         string                 `json:"session_key,omitempty"`
 	SessionSource      string                 `json:"session_source,omitempty"`
-	OwnerAncestors     []ProcessAnchor        `json:"owner_ancestors,omitempty"`
+	OwnerAncestors      []ProcessAnchor        `json:"owner_ancestors,omitempty"`
+	ExtraAuthorizedKeys []string               `json:"extra_authorized_keys,omitempty"`
 	OverstandBin       string                 `json:"overstand_bin,omitempty"`
 	CloudHypervisorBin string                 `json:"cloud_hypervisor_bin,omitempty"`
 	VirtiofsdBin       string                 `json:"virtiofsd_bin,omitempty"`
@@ -94,7 +121,8 @@ type UpOptions struct {
 	WorkDir          string
 	Image            string // unified selector: local rootfs file path or saved template name
 	Template         string
-	Session          *SessionContext // optional override (defaults to CurrentSessionContext())
+	Session             *SessionContext // optional override (defaults to CurrentSessionContext())
+	ExtraAuthorizedKeys []string        // optional extra SSH public keys authorized inside the guest
 	Recreate         bool
 	CPUs             int
 	MemoryMiB        int64
@@ -308,23 +336,29 @@ func (m *Manager) LoadState(nameOrHost string) (*InstanceState, error) {
 //     Up wakes it from its preserved disk (`st.RestartedFrom = "stopped"` or `"archived"`).
 //   - Pass opts.Name or opts.NewInstance=true to run multiple parallel sandboxes for the same WorkDir.
 func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error) {
-	if opts.WorkDir == "" {
-		opts.WorkDir = "."
+	mountless := IsWorkDirNone(opts.WorkDir)
+	absWorkDir := ""
+	if !mountless {
+		if opts.WorkDir == "" {
+			opts.WorkDir = "."
+		}
+		var err error
+		absWorkDir, err = CanonicalDir(opts.WorkDir)
+		if err != nil {
+			return nil, fmt.Errorf("resolve work-dir %q: %w", opts.WorkDir, err)
+		}
+		info, err := os.Stat(absWorkDir)
+		if err != nil {
+			return nil, fmt.Errorf("stat work-dir %q: %w", absWorkDir, err)
+		}
+		if !info.IsDir() {
+			return nil, fmt.Errorf("work-dir %q is not a directory", absWorkDir)
+		}
+		if absWorkDir == "/" {
+			return nil, errors.New("refusing to mount host root '/' as work-dir")
+		}
 	}
-	absWorkDir, err := CanonicalDir(opts.WorkDir)
-	if err != nil {
-		return nil, fmt.Errorf("resolve work-dir %q: %w", opts.WorkDir, err)
-	}
-	info, err := os.Stat(absWorkDir)
-	if err != nil {
-		return nil, fmt.Errorf("stat work-dir %q: %w", absWorkDir, err)
-	}
-	if !info.IsDir() {
-		return nil, fmt.Errorf("work-dir %q is not a directory", absWorkDir)
-	}
-	if absWorkDir == "/" {
-		return nil, errors.New("refusing to mount host root '/' as work-dir")
-	}
+	extraKeys := NormalizeAuthorizedKeys(opts.ExtraAuthorizedKeys...)
 
 	idleStopNorm, err := NormalizeIdlePolicy(opts.IdleStop)
 	if err != nil {
@@ -387,8 +421,9 @@ func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error
 		if !opts.Recreate && existing.WorkDir == absWorkDir {
 			_ = m.EnsureSSHConfig(opts.OverstandBin)
 			return m.EnsureRunning(ctx, name, WakeOptions{
-				Session:          &callerSession,
-				UpdateSession:    true,
+				Session:             &callerSession,
+				UpdateSession:       true,
+				ExtraAuthorizedKeys: extraKeys,
 				CPUs:             opts.CPUs,
 				MemoryMiB:        opts.MemoryMiB,
 				NetMode:          netMode,
@@ -461,7 +496,11 @@ func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error
 	// Ensure `Host overstand *.overstand` is registered early for deterministic SSH feedback.
 	_ = m.EnsureSSHConfig(opts.OverstandBin)
 
-	if err := m.preflightUpError(opts); err != nil {
+	preflightOpts := opts
+	if mountless {
+		preflightOpts.WorkDir = WorkDirNone
+	}
+	if err := m.preflightUpError(preflightOpts); err != nil {
 		return nil, err
 	}
 
@@ -488,9 +527,10 @@ func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error
 			SSHAlias:           CanonicalSSHHost,
 			WorkDir:            absWorkDir,
 			Template:           usedTemplate,
-			SessionKey:         callerSession.SessionKey,
-			SessionSource:      callerSession.SessionSource,
-			OwnerAncestors:     callerSession.Ancestors,
+			SessionKey:          callerSession.SessionKey,
+			SessionSource:       callerSession.SessionSource,
+			OwnerAncestors:      callerSession.Ancestors,
+			ExtraAuthorizedKeys: extraKeys,
 			OverstandBin:       opts.OverstandBin,
 			CloudHypervisorBin: opts.CloudHypervisor,
 			VirtiofsdBin:       opts.Virtiofsd,
@@ -1041,9 +1081,11 @@ func (m *Manager) resolveUpInstanceName(ctx context.Context, absWorkDir string, 
 	if items, err := m.List(ctx); err == nil {
 		var inactiveMatch string
 		for _, it := range items {
-			wd := it.WorkDir
-			if canonWD, err := CanonicalDir(wd); err == nil {
-				wd = canonWD
+			wd := strings.TrimSpace(it.WorkDir)
+			if wd != "" {
+				if canonWD, err := CanonicalDir(wd); err == nil {
+					wd = canonWD
+				}
 			}
 			if wd != absWorkDir {
 				continue

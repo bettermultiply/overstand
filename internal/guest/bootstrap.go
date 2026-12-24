@@ -17,6 +17,16 @@ import (
 	"github.com/bettermultiply/overstand/internal/vsock"
 )
 
+// WorkspaceTagNone disables virtio-fs + OverlayFS mounting in the guest,
+// leaving /workspace as a regular writable directory on the guest rootfs.
+const WorkspaceTagNone = "none"
+
+// IsMountlessWorkspaceTag reports whether tag disables host virtio-fs workspace mounting.
+func IsMountlessWorkspaceTag(tag string) bool {
+	t := strings.ToLower(strings.TrimSpace(tag))
+	return t == WorkspaceTagNone || t == "-"
+}
+
 // Config holds guest bootstrap parameters parsed from /proc/cmdline and CLI flags.
 type Config struct {
 	WorkspaceTag    string
@@ -174,7 +184,19 @@ func prepareOverlayDirs(upperDir, workDir string, preserveUpper bool) error {
 
 // SetupWorkspaceOverlay mounts the virtio-fs export read-only at cfg.HostROMount and layers
 // a writable Linux OverlayFS on top at cfg.WorkspaceDir so guest mutations never touch the host.
+// When IsMountlessWorkspaceTag(cfg.WorkspaceTag) is true, it creates cfg.WorkspaceDir directly
+// on the guest rootfs without mounting virtio-fs or OverlayFS.
 func SetupWorkspaceOverlay(cfg Config) error {
+	if cfg.WorkspaceDir == "" {
+		cfg.WorkspaceDir = "/workspace"
+	}
+	if IsMountlessWorkspaceTag(cfg.WorkspaceTag) {
+		if err := os.MkdirAll(cfg.WorkspaceDir, 0o755); err != nil {
+			return fmt.Errorf("mkdir standalone workspace %s: %w", cfg.WorkspaceDir, err)
+		}
+		return nil
+	}
+
 	upperDir := filepath.Join(cfg.OverlayRoot, "upper")
 	workDir := filepath.Join(cfg.OverlayRoot, "work")
 
@@ -361,13 +383,22 @@ func WriteResolvAndHosts(resolvPath, hostsPath string) error {
 	return nil
 }
 
-// InstallAuthorizedKey writes the injected SSH public key to /root/.ssh/authorized_keys
-// and normalizes ownership/permissions so OpenSSH StrictModes always succeeds.
+// InstallAuthorizedKey writes one or more newline-separated SSH public keys to
+// /root/.ssh/authorized_keys (deduplicated) and normalizes ownership/permissions
+// so OpenSSH StrictModes always succeeds.
 func InstallAuthorizedKey(rootHome, pubKey string) error {
-	pubKey = strings.TrimSpace(pubKey)
-	if pubKey == "" {
+	var incoming []string
+	for _, line := range strings.Split(pubKey, "\n") {
+		k := strings.TrimSpace(line)
+		if k == "" || strings.HasPrefix(k, "#") {
+			continue
+		}
+		incoming = append(incoming, k)
+	}
+	if len(incoming) == 0 {
 		return nil
 	}
+
 	sshDir := filepath.Join(rootHome, ".ssh")
 	if err := os.MkdirAll(sshDir, 0o700); err != nil {
 		return fmt.Errorf("mkdir %s: %w", sshDir, err)
@@ -381,21 +412,30 @@ func InstallAuthorizedKey(rootHome, pubKey string) error {
 
 	authFile := filepath.Join(sshDir, "authorized_keys")
 	existing, _ := os.ReadFile(authFile)
-	found := false
+	seen := make(map[string]bool)
+	var kept []string
 	for _, line := range strings.Split(string(existing), "\n") {
-		if strings.TrimSpace(line) == pubKey {
-			found = true
-			break
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		if !seen[trimmed] {
+			seen[trimmed] = true
+			kept = append(kept, trimmed)
 		}
 	}
 
-	if !found {
-		var updated string
-		if strings.TrimSpace(string(existing)) == "" {
-			updated = pubKey + "\n"
-		} else {
-			updated = strings.TrimRight(string(existing), "\n") + "\n" + pubKey + "\n"
+	changed := false
+	for _, k := range incoming {
+		if !seen[k] {
+			seen[k] = true
+			kept = append(kept, k)
+			changed = true
 		}
+	}
+
+	if changed || len(existing) == 0 {
+		updated := strings.Join(kept, "\n") + "\n"
 		if err := os.WriteFile(authFile, []byte(updated), 0o600); err != nil {
 			return err
 		}

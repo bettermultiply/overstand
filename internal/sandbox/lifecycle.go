@@ -51,8 +51,9 @@ type ArchiveResult struct {
 
 // WakeOptions configures restarting a stopped or archived sandbox instance from its preserved disk.
 type WakeOptions struct {
-	Session          *SessionContext
-	UpdateSession    bool
+	Session             *SessionContext
+	UpdateSession       bool
+	ExtraAuthorizedKeys []string
 	CPUs             int
 	MemoryMiB        int64
 	NetMode          string
@@ -164,20 +165,27 @@ func (m *Manager) bootInstance(
 		}
 	}()
 
-	// 1. Launch virtiofsd strictly with --readonly so the guest can never mutate host files.
-	sandboxMode := detectVirtiofsdSandboxMode()
-	vfsArgs := buildVirtiofsdArgs(vfsdBin, st.VirtiofsSock, st.WorkDir, sandboxMode)
-	vfsPID, err := startDetachedProcess(vfsdBin, vfsArgs, st.VirtiofsdLog)
-	if err != nil {
-		return fmt.Errorf("start virtiofsd (%s): %w", vfsdBin, err)
-	}
-	st.VirtiofsdPID = vfsPID
+	mountless := strings.TrimSpace(st.WorkDir) == "" || IsWorkDirNone(st.WorkDir)
+	if mountless {
+		st.WorkDir = ""
+		st.VirtiofsdPID = 0
+		st.VirtiofsSock = ""
+	} else {
+		// 1. Launch virtiofsd strictly with --readonly so the guest can never mutate host files.
+		sandboxMode := detectVirtiofsdSandboxMode()
+		vfsArgs := buildVirtiofsdArgs(vfsdBin, st.VirtiofsSock, st.WorkDir, sandboxMode)
+		vfsPID, err := startDetachedProcess(vfsdBin, vfsArgs, st.VirtiofsdLog)
+		if err != nil {
+			return fmt.Errorf("start virtiofsd (%s): %w", vfsdBin, err)
+		}
+		st.VirtiofsdPID = vfsPID
 
-	sockCtx, cancelSock := context.WithTimeout(ctx, 5*time.Second)
-	err = waitForFile(sockCtx, st.VirtiofsSock)
-	cancelSock()
-	if err != nil {
-		return fmt.Errorf("virtiofsd socket did not appear: %w%s", err, formatLogTail("virtiofsd.log", st.VirtiofsdLog, 15))
+		sockCtx, cancelSock := context.WithTimeout(ctx, 5*time.Second)
+		err = waitForFile(sockCtx, st.VirtiofsSock)
+		cancelSock()
+		if err != nil {
+			return fmt.Errorf("virtiofsd socket did not appear: %w%s", err, formatLogTail("virtiofsd.log", st.VirtiofsdLog, 15))
+		}
 	}
 
 	// 2. Launch Cloud Hypervisor listening on st.APISocket.
@@ -200,10 +208,25 @@ func (m *Manager) bootInstance(
 	if preserveOverlay {
 		preserveFlag = 1
 	}
-	pubB64 := base64.RawURLEncoding.EncodeToString([]byte(pubKeyLine))
+	wsTag := DefaultWorkspaceTag
+	var fsCfgs []chclient.FsConfig
+	if mountless {
+		wsTag = WorkDirNone
+	} else {
+		fsCfgs = []chclient.FsConfig{
+			{
+				Tag:       DefaultWorkspaceTag,
+				Socket:    st.VirtiofsSock,
+				NumQueues: 1,
+				QueueSize: 1024,
+			},
+		}
+	}
+	allKeys := NormalizeAuthorizedKeys(append([]string{pubKeyLine}, st.ExtraAuthorizedKeys...)...)
+	pubB64 := base64.RawURLEncoding.EncodeToString([]byte(strings.Join(allKeys, "\n")))
 	cmdline := fmt.Sprintf(
 		"console=ttyS0 root=/dev/vda rw quiet overstand.workspace_tag=%s overstand.ssh_port=%d overstand.net=%s overstand.net_port=%d overstand.fwd_port=%d overstand.ctrl_port=%d overstand.preserve_overlay=%d overstand.time=%d overstand.pubkey=%s",
-		DefaultWorkspaceTag, st.SSHVsockPort, st.NetMode, st.NetVsockPort, st.FwdVsockPort, st.CtrlVsockPort, preserveFlag, time.Now().Unix(), pubB64,
+		wsTag, st.SSHVsockPort, st.NetMode, st.NetVsockPort, st.FwdVsockPort, st.CtrlVsockPort, preserveFlag, time.Now().Unix(), pubB64,
 	)
 
 	vmCfg := chclient.VmConfig{
@@ -213,7 +236,7 @@ func (m *Manager) bootInstance(
 		},
 		Memory: &chclient.MemoryConfig{
 			Size:   st.MemoryMiB * 1024 * 1024,
-			Shared: true, // required for vhost-user virtio-fs
+			Shared: !mountless, // required for vhost-user virtio-fs
 		},
 		Payload: chclient.PayloadConfig{
 			Kernel:    st.KernelPath,
@@ -223,14 +246,7 @@ func (m *Manager) bootInstance(
 		Disks: []chclient.DiskConfig{
 			{Path: st.RootfsCopy, ImageType: "Raw"},
 		},
-		Fs: []chclient.FsConfig{
-			{
-				Tag:       DefaultWorkspaceTag,
-				Socket:    st.VirtiofsSock,
-				NumQueues: 1,
-				QueueSize: 1024,
-			},
-		},
+		Fs: fsCfgs,
 		Vsock: &chclient.VsockConfig{
 			CID:    st.CID,
 			Socket: st.VsockSocket,
@@ -317,7 +333,21 @@ func (m *Manager) EnsureRunning(ctx context.Context, nameOrHost string, opts Wak
 	}
 	name := initial.Name
 
-	hasOverrides := opts.UpdateSession || opts.CPUs > 0 || opts.MemoryMiB > 0 || opts.NetModeExplicit || len(opts.Ports) > 0 || opts.IdleStop != "" || opts.IdleArchive != ""
+	extraKeys := NormalizeAuthorizedKeys(opts.ExtraAuthorizedKeys...)
+	hasNewKey := false
+	if len(extraKeys) > 0 {
+		existingSet := make(map[string]bool, len(initial.ExtraAuthorizedKeys))
+		for _, k := range initial.ExtraAuthorizedKeys {
+			existingSet[strings.TrimSpace(k)] = true
+		}
+		for _, k := range extraKeys {
+			if !existingSet[k] {
+				hasNewKey = true
+				break
+			}
+		}
+	}
+	hasOverrides := opts.UpdateSession || hasNewKey || opts.CPUs > 0 || opts.MemoryMiB > 0 || opts.NetModeExplicit || len(opts.Ports) > 0 || opts.IdleStop != "" || opts.IdleArchive != ""
 
 	// Fast unlocked check when already running and healthy.
 	if processAlive(initial.CHPID) && !hasOverrides {
@@ -353,9 +383,13 @@ func (m *Manager) EnsureRunning(ctx context.Context, nameOrHost string, opts Wak
 			st.IdleArchive = opts.IdleArchive
 		}
 
+		if len(extraKeys) > 0 {
+			st.ExtraAuthorizedKeys = NormalizeAuthorizedKeys(append(st.ExtraAuthorizedKeys, extraKeys...)...)
+		}
+
 		// Re-check inside lock in case a concurrent caller already woke this sandbox.
 		if processAlive(st.CHPID) {
-			if opts.IdleStop != "" || opts.IdleArchive != "" {
+			if opts.IdleStop != "" || opts.IdleArchive != "" || hasNewKey {
 				_ = m.saveState(st)
 			}
 			m.ensureIdleWatchdog(st, opts.DisableNetDaemon)
@@ -441,7 +475,12 @@ func (m *Manager) EnsureRunning(ctx context.Context, nameOrHost string, opts Wak
 		if vfsdBin == "" {
 			vfsdBin = resolveVirtiofsdBinary()
 		}
+		preflightWD := st.WorkDir
+		if strings.TrimSpace(preflightWD) == "" {
+			preflightWD = WorkDirNone
+		}
 		if err := m.preflightUpError(UpOptions{
+			WorkDir:         preflightWD,
 			CloudHypervisor: chBin,
 			Virtiofsd:       vfsdBin,
 			KernelPath:      st.KernelPath,
