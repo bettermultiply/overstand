@@ -96,7 +96,7 @@ overstand down
 overstand remote set dev@kvm-server
 overstand doctor
 
-# 2. 在远端构建干净的 pi 子 Agent 模板（零凭证打包）
+# 2. 在远端构建干净的 pi 子 Agent 模板（自动将本地 Overstandfile 及 COPY 资源临时流式传输到远端，构建完自动清理）
 overstand template build -f templates/pi.Overstandfile --as pi
 
 # 3. 在本机配置 overstand 专用的隔离模型凭证（与 ~/.pi/agent 隔离）
@@ -111,6 +111,10 @@ wait
 
 # 5. 唤醒并继续同一任务的上下文（支持 stopped / archived 自动唤醒）
 overstand agent run --task tests --continue "Re-run only the failing package with -v."
+
+# 6. 清理远端不再被引用的工作区历史快照
+overstand workspace prune --dry-run
+overstand workspace prune
 ```
 
 查看完整参数与环境变量说明：
