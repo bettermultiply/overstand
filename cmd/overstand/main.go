@@ -52,6 +52,8 @@ func main() {
 		err = runStop(ctx, args)
 	case "archive":
 		err = runArchive(ctx, args)
+	case "gc":
+		err = runGC(ctx, args)
 	case "down":
 		err = runDown(ctx, args)
 	case "list", "ls":
@@ -102,7 +104,8 @@ Commands:
   up        Start, wake, or reuse a sandbox (auto-bound to current directory & agent session)
   stop      Gracefully power off a sandbox while preserving its disk & /workspace changes
   archive   Compress a sandbox disk with sparse-preserving zstd (auto-restores on wake)
-  list      List sandboxes (running / stopped / archived), images, ports, and SSH hosts
+  gc        Sweep idle sandboxes (running -> stopped -> archived) or run --watch
+  list      List sandboxes (running / stopped / archived), idle status, ports, and images
   logs      Show guest serial console log for the current session's sandbox
   down      Destroy the current session's sandbox and its disk (or --all)
   env       Print 'export OVERSTAND_INSTANCE=<name>' for manual shell binding
@@ -115,12 +118,12 @@ Common Examples:
   overstand doctor                              Check prerequisites and image paths
   overstand up                                  Start/wake/reuse sandbox for current dir & session
   overstand up --image go                       Start using saved template "go"
-  overstand up --image ./custom-rootfs.raw      Start using a local raw ext4 image file
-  overstand up --kernel ./vmlinux --rootfs ./rootfs.raw -p 8080:8080
-  overstand up --net none                       Start an offline-isolated sandbox
+  overstand up --idle-stop 15m --idle-archive 1h
+  overstand up --idle-stop off                  Disable automatic idle stop for long background jobs
   ssh overstand "make test"                     Run commands inside your session's sandbox (auto-wakes if stopped/archived)
   overstand stop                                Gracefully stop VM and free RAM while preserving disk
   overstand archive                             Gracefully stop (if running) and compress disk with sparse zstd
+  overstand gc --dry-run                        Preview automatic idle lifecycle transitions
   overstand down                                Destroy your session's sandbox and delete its disk
 
 Session Auto-Routing (no sandbox names to remember):
@@ -132,13 +135,15 @@ Session Auto-Routing (no sandbox names to remember):
     3. Current working directory (cwd) longest-prefix match
 
 Key Environment Variables:
-  OVERSTAND_IMAGE       Default image (saved template name or local rootfs file path)
-  OVERSTAND_TEMPLATE    Default saved template name
-  OVERSTAND_ROOTFS      Default base rootfs.raw path
-  OVERSTAND_KERNEL      Default guest vmlinux/bzImage path
-  OVERSTAND_INITRAMFS   Optional default guest initramfs path
-  OVERSTAND_SESSION     Explicit session ID for automatic multi-agent isolation
-  OVERSTAND_INSTANCE    Force routing to a specific sandbox instance name
+  OVERSTAND_IMAGE         Default image (saved template name or local rootfs file path)
+  OVERSTAND_TEMPLATE      Default saved template name
+  OVERSTAND_ROOTFS        Default base rootfs.raw path
+  OVERSTAND_KERNEL        Default guest vmlinux/bzImage path
+  OVERSTAND_INITRAMFS     Optional default guest initramfs path
+  OVERSTAND_SESSION       Explicit session ID for automatic multi-agent isolation
+  OVERSTAND_INSTANCE      Force routing to a specific sandbox instance name
+  OVERSTAND_IDLE_STOP     Idle duration before running -> stopped (default: 30m, or "off")
+  OVERSTAND_IDLE_ARCHIVE  Stopped duration before stopped -> archived (default: 2h, or "off")
 
 Run 'overstand <command> --help' for detailed flags and examples.
 `, version)
@@ -148,22 +153,24 @@ func runUp(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("up", flag.ContinueOnError)
 	fs.SetOutput(os.Stdout)
 	var (
-		image     = fs.String("image", "", "Image to boot: saved template name (e.g. 'go') OR local rootfs file path (e.g. './rootfs.raw')")
-		imageS    = fs.String("i", "", "Shorthand for --image")
-		template  = fs.String("template", "", "Saved local template name (or set OVERSTAND_TEMPLATE)")
-		rootfs    = fs.String("rootfs", "", "Path to base raw ext4 rootfs image (or set OVERSTAND_ROOTFS)")
-		kernel    = fs.String("kernel", "", "Path to guest vmlinux/bzImage (or set OVERSTAND_KERNEL)")
-		initramfs = fs.String("initramfs", "", "Optional path to guest initramfs (or set OVERSTAND_INITRAMFS)")
-		cpus      = fs.Int("cpus", 0, "Number of virtual CPUs (default: 2 or template default)")
-		memoryMiB = fs.Int64("memory", 0, "Guest RAM in MiB (default: 2048 or template default)")
-		netMode   = fs.String("net", "user", "Network mode: 'user' (rootless full outbound internet) or 'none' (offline)")
-		workDir   = fs.String("work-dir", "", "Host directory to mount read-only under OverlayFS /workspace (default: '.')")
-		name      = fs.String("name", "", "Optional explicit sandbox name (usually unnecessary; session routing is automatic)")
-		newInst   = fs.Bool("new", false, "Force creating a fresh parallel sandbox with an auto-generated name")
-		recreate  = fs.Bool("recreate", false, "Destroy and recreate the sandbox if already running, stopped, or archived")
-		noWait    = fs.Bool("no-wait", false, "Return immediately after vm.boot without waiting for SSH readiness")
-		timeout   = fs.Duration("timeout", 25*time.Second, "Boot & SSH readiness timeout")
-		pubFlags  multiStringFlag
+		image       = fs.String("image", "", "Image to boot: saved template name (e.g. 'go') OR local rootfs file path (e.g. './rootfs.raw')")
+		imageS      = fs.String("i", "", "Shorthand for --image")
+		template    = fs.String("template", "", "Saved local template name (or set OVERSTAND_TEMPLATE)")
+		rootfs      = fs.String("rootfs", "", "Path to base raw ext4 rootfs image (or set OVERSTAND_ROOTFS)")
+		kernel      = fs.String("kernel", "", "Path to guest vmlinux/bzImage (or set OVERSTAND_KERNEL)")
+		initramfs   = fs.String("initramfs", "", "Optional path to guest initramfs (or set OVERSTAND_INITRAMFS)")
+		cpus        = fs.Int("cpus", 0, "Number of virtual CPUs (default: 2 or template default)")
+		memoryMiB   = fs.Int64("memory", 0, "Guest RAM in MiB (default: 2048 or template default)")
+		netMode     = fs.String("net", "user", "Network mode: 'user' (rootless full outbound internet) or 'none' (offline)")
+		idleStop    = fs.String("idle-stop", "", "Auto-stop after inactivity (e.g. '30m', or 'off'; env: OVERSTAND_IDLE_STOP)")
+		idleArchive = fs.String("idle-archive", "", "Auto-archive stopped disk with sparse zstd after duration (e.g. '2h', or 'off'; env: OVERSTAND_IDLE_ARCHIVE)")
+		workDir     = fs.String("work-dir", "", "Host directory to mount read-only under OverlayFS /workspace (default: '.')")
+		name        = fs.String("name", "", "Optional explicit sandbox name (usually unnecessary; session routing is automatic)")
+		newInst     = fs.Bool("new", false, "Force creating a fresh parallel sandbox with an auto-generated name")
+		recreate    = fs.Bool("recreate", false, "Destroy and recreate the sandbox if already running, stopped, or archived")
+		noWait      = fs.Bool("no-wait", false, "Return immediately after vm.boot without waiting for SSH readiness")
+		timeout     = fs.Duration("timeout", 25*time.Second, "Boot & SSH readiness timeout")
+		pubFlags    multiStringFlag
 	)
 	fs.Var(&pubFlags, "p", "Publish guest port to host: [hostIP:]hostPort:guestPort (repeatable)")
 	fs.Var(&pubFlags, "publish", "Publish guest port to host: [hostIP:]hostPort:guestPort (repeatable)")
@@ -176,31 +183,33 @@ Start, wake, or reuse an isolated microVM sandbox bound to [work-dir] (default: 
 and automatically associated with the calling agent/terminal session.
 
 Image & Kernel Flags:
-  -i, --image <name|path>   Saved template name (e.g. "go") or local rootfs file path (e.g. "./rootfs.raw")
-      --template <name>     Saved local template name (env: OVERSTAND_TEMPLATE)
-      --rootfs <path>       Path to base raw ext4 rootfs image (env: OVERSTAND_ROOTFS)
-      --kernel <path>       Path to guest vmlinux/bzImage (env: OVERSTAND_KERNEL)
-      --initramfs <path>    Optional path to guest initramfs (env: OVERSTAND_INITRAMFS)
+  -i, --image <name|path>     Saved template name (e.g. "go") or local rootfs file path (e.g. "./rootfs.raw")
+      --template <name>       Saved local template name (env: OVERSTAND_TEMPLATE)
+      --rootfs <path>         Path to base raw ext4 rootfs image (env: OVERSTAND_ROOTFS)
+      --kernel <path>         Path to guest vmlinux/bzImage (env: OVERSTAND_KERNEL)
+      --initramfs <path>      Optional path to guest initramfs (env: OVERSTAND_INITRAMFS)
 
 Resources & Networking Flags:
-      --cpus <n>            Virtual CPUs (default: 2 or template default)
-      --memory <MiB>        Guest RAM in MiB (default: 2048 or template default)
-      --net <mode>          Network mode: "user" (default, rootless internet) or "none" (offline)
-  -p, --publish <spec>      Forward port [hostIP:]hostPort:guestPort (repeatable)
+      --cpus <n>              Virtual CPUs (default: 2 or template default)
+      --memory <MiB>          Guest RAM in MiB (default: 2048 or template default)
+      --net <mode>            Network mode: "user" (default, rootless internet) or "none" (offline)
+  -p, --publish <spec>        Forward port [hostIP:]hostPort:guestPort (repeatable)
 
 Lifecycle & Naming Flags:
-      --work-dir <dir>      Host directory to mount read-only under /workspace
-      --recreate            Destroy and recreate the current session's sandbox from a clean image
-      --name <name>         Optional explicit sandbox name (connect via: ssh <name>.overstand)
-      --new                 Force a brand-new parallel sandbox with an auto-generated name
-      --no-wait             Return immediately after vm.boot without waiting for SSH
-      --timeout <dur>       Boot & SSH readiness timeout (default: 25s)
+      --idle-stop <dur|off>   Gracefully stop after inactivity (default: 30m, env: OVERSTAND_IDLE_STOP)
+      --idle-archive <dur|off> Sparse-zstd archive after stopped duration (default: 2h, env: OVERSTAND_IDLE_ARCHIVE)
+      --work-dir <dir>        Host directory to mount read-only under /workspace
+      --recreate              Destroy and recreate the current session's sandbox from a clean image
+      --name <name>           Optional explicit sandbox name (connect via: ssh <name>.overstand)
+      --new                   Force a brand-new parallel sandbox with an auto-generated name
+      --no-wait               Return immediately after vm.boot without waiting for SSH
+      --timeout <dur>         Boot & SSH readiness timeout (default: 25s)
 
 Examples:
   overstand up
   overstand up --image go -p 8080:8080
-  overstand up --image ./my-rootfs.raw --kernel ./vmlinux
-  overstand up --net none --cpus 4 --memory 4096
+  overstand up --idle-stop 15m --idle-archive 1h
+  overstand up --idle-stop off
 `)
 	}
 
@@ -263,6 +272,8 @@ Examples:
 		NetMode:         *netMode,
 		NetModeExplicit: netExplicit,
 		Ports:           ports,
+		IdleStop:        *idleStop,
+		IdleArchive:     *idleArchive,
 		KernelPath:      *kernel,
 		InitramfsPath:   *initramfs,
 		BaseRootfsPath:  *rootfs,
@@ -495,6 +506,104 @@ Examples:
 	return nil
 }
 
+func runGC(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("gc", flag.ContinueOnError)
+	fs.SetOutput(os.Stdout)
+	var (
+		idleStop    = fs.String("idle-stop", "", "Override idle threshold for running -> stopped (e.g. '30m', 'off')")
+		idleArchive = fs.String("idle-archive", "", "Override stopped duration for stopped -> archived (e.g. '2h', 'off')")
+		dryRun      = fs.Bool("dry-run", false, "Preview idle transitions without stopping or archiving")
+		watch       = fs.Bool("watch", false, "Run self-terminating background loop until all sandboxes are archived/destroyed")
+		interval    = fs.Duration("interval", sandbox.DefaultWatchInterval, "Check interval when --watch is set")
+		level       = fs.Int("level", sandbox.DefaultZstdLevel, "Zstd compression level for archival")
+		timeout     = fs.Duration("timeout", sandbox.DefaultStopTimeout, "Graceful guest shutdown timeout")
+		asJSON      = fs.Bool("json", false, "Output structured JSON")
+	)
+	fs.Usage = func() {
+		fmt.Fprintf(fs.Output(), `Usage:
+  overstand gc [flags]
+
+Sweep idle sandboxes through the automatic lifecycle:
+  - running (0 active SSH sessions, idle >= --idle-stop) -> gracefully stopped (RAM freed)
+  - stopped (stopped duration >= --idle-archive)         -> sparse-zstd archived
+
+note: 'overstand up' automatically ensures a single self-terminating 'overstand gc --watch'
+process is active whenever idle thresholds are enabled.
+
+Flags:
+      --idle-stop <dur|off>     Override running -> stopped threshold (default: 30m or per-instance)
+      --idle-archive <dur|off>  Override stopped -> archived threshold (default: 2h or per-instance)
+      --dry-run                 Preview actions without modifying sandboxes
+      --watch                   Run continuous loop until no running/stopped sandboxes remain
+      --interval <dur>          Sweep interval for --watch (default: 30s)
+      --level <n>               Zstd compression level (default: 3)
+      --timeout <dur>           Graceful shutdown timeout (default: 10s)
+      --json                    Output structured JSON
+
+Examples:
+  overstand gc --dry-run
+  overstand gc --idle-stop 10m --idle-archive 1h
+`)
+	}
+	boolFlags := map[string]bool{
+		"--dry-run": true, "-dry-run": true,
+		"--watch": true, "-watch": true,
+		"--json": true, "-json": true,
+		"-h": true, "--help": true,
+	}
+	if err := fs.Parse(reorderFlagsFirst(args, boolFlags)); err != nil {
+		return err
+	}
+
+	mgr, err := sandbox.NewDefaultManager()
+	if err != nil {
+		return err
+	}
+
+	if *watch {
+		return mgr.RunGCWatch(ctx, *interval)
+	}
+
+	actions, err := mgr.GC(ctx, sandbox.GCOptions{
+		IdleStopOverride: *idleStop,
+		IdleArchOverride: *idleArchive,
+		GraceTimeout:     *timeout,
+		ZstdLevel:        *level,
+		DryRun:           *dryRun,
+	})
+	if err != nil {
+		return err
+	}
+
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(actions)
+	}
+
+	if len(actions) == 0 {
+		fmt.Println("No idle sandboxes eligible for transition.")
+		return nil
+	}
+
+	prefix := ""
+	if *dryRun {
+		prefix = "[dry-run] "
+	}
+	for _, a := range actions {
+		idleDur := (time.Duration(a.IdleSeconds) * time.Second).Round(time.Second)
+		if a.Archive != nil {
+			fmt.Printf("%s%s (%s): %s -> %s (idle %s, %s -> %s sparse zstd)\n",
+				prefix, a.Name, a.WorkDir, a.FromStatus, a.ToStatus, idleDur,
+				formatBytes(a.Archive.AllocatedBytes), formatBytes(a.Archive.ArchiveBytes))
+		} else {
+			fmt.Printf("%s%s (%s): %s -> %s (idle %s)\n",
+				prefix, a.Name, a.WorkDir, a.FromStatus, a.ToStatus, idleDur)
+		}
+	}
+	return nil
+}
+
 func formatBytes(b int64) string {
 	const (
 		kib = 1024
@@ -602,7 +711,7 @@ func runList(ctx context.Context, args []string) error {
 		fmt.Fprintf(fs.Output(), `Usage:
   overstand list [flags]
 
-List all running, stopped, and archived sandboxes along with their SSH hosts, network mode, ports, and images.
+List all running, stopped, and archived sandboxes along with their SSH hosts, idle time, network mode, ports, and images.
 
 Flags:
       --json   Output structured JSON
@@ -633,10 +742,16 @@ Flags:
 	}
 
 	tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "NAME\tSSH HOST\tSTATUS\tNET\tPORTS\tIMAGE\tWORK DIR\tAGE")
+	fmt.Fprintln(tw, "NAME\tSSH HOST\tSTATUS\tIDLE\tNET\tPORTS\tIMAGE\tWORK DIR\tAGE")
 	now := time.Now()
 	for _, it := range items {
 		age := now.Sub(it.CreatedAt).Round(time.Second)
+		idleStr := (time.Duration(it.IdleSeconds) * time.Second).String()
+		if it.ActiveSessions > 0 {
+			idleStr = fmt.Sprintf("active(%d)", it.ActiveSessions)
+		} else if it.Status == "archived" && it.ArchiveBytes > 0 {
+			idleStr = fmt.Sprintf("%s (%s)", idleStr, formatBytes(it.ArchiveBytes))
+		}
 		tpl := it.Template
 		if tpl == "" {
 			tpl = "base"
@@ -653,8 +768,8 @@ Flags:
 			}
 			portsStr = strings.Join(ps, ",")
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-			it.Name, sandbox.DirectSSHAlias(it.Name), it.Status, netMode, portsStr, tpl, it.WorkDir, age)
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+			it.Name, sandbox.DirectSSHAlias(it.Name), it.Status, idleStr, netMode, portsStr, tpl, it.WorkDir, age)
 	}
 	return tw.Flush()
 }
@@ -1056,7 +1171,8 @@ Flags:
 // runDial is a plumbing subcommand used by OpenSSH ProxyCommand (`overstand dial %h --port 2222`).
 // It supports both `ssh overstand` (session/cwd auto-routed) and `ssh <name>.overstand` (direct routing).
 // If the resolved sandbox is stopped or archived (unless --no-wake is set), runDial automatically
-// restores/restarts it and emits an explicit notice to stderr without polluting SSH stdout.
+// restores/restarts it, emits an explicit notice to stderr, and holds a kernel-backed session lease
+// so automatic idle GC never stops a sandbox mid-command.
 func runDial(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("dial", flag.ContinueOnError)
 	port := fs.Uint("port", uint(vsock.DefaultSSHVsockPort), "Target guest AF_VSOCK port")
@@ -1097,6 +1213,10 @@ func runDial(ctx context.Context, args []string) error {
 		}
 		if st.RestartedFrom != "" {
 			fmt.Fprintf(os.Stderr, "[overstand] notice: %s\n", sandbox.RestartNoticeText(st.Name, st.RestartedFrom))
+		}
+		releaseLease, leaseErr := mgr.AcquireSessionLease(st.Name)
+		if leaseErr == nil {
+			defer releaseLease()
 		}
 	}
 

@@ -49,6 +49,8 @@ type InstanceState struct {
 	CtrlVsockPort      uint32                 `json:"ctrl_vsock_port,omitempty"`
 	NetMode            string                 `json:"net_mode,omitempty"`
 	Ports              []netstack.PortMapping `json:"ports,omitempty"`
+	IdleStop           string                 `json:"idle_stop,omitempty"`
+	IdleArchive        string                 `json:"idle_archive,omitempty"`
 	InstanceDir        string                 `json:"instance_dir"`
 	RuntimeDir         string                 `json:"runtime_dir"`
 	RootfsCopy         string                 `json:"rootfs_copy"`
@@ -68,17 +70,21 @@ type InstanceState struct {
 	CHPID              int                    `json:"ch_pid"`
 	NetPID             int                    `json:"net_pid,omitempty"`
 	CreatedAt          time.Time              `json:"created_at"`
+	LastActiveAt       *time.Time             `json:"last_active_at,omitempty"`
 	StoppedAt          *time.Time             `json:"stopped_at,omitempty"`
 	ArchivedAt         *time.Time             `json:"archived_at,omitempty"`
 	ReusedExisting     bool                   `json:"-"`
 	RestartedFrom      string                 `json:"-"`
 }
 
-// InstanceStatus enriches InstanceState with live runtime status.
+// InstanceStatus enriches InstanceState with live runtime status and activity metrics.
 type InstanceStatus struct {
 	InstanceState
-	Status  string `json:"status"` // running | stopped | archived
-	VMState string `json:"vm_state,omitempty"`
+	Status         string    `json:"status"` // running | stopped | archived
+	VMState        string    `json:"vm_state,omitempty"`
+	ActiveSessions int       `json:"active_sessions"`
+	LastActiveAt   time.Time `json:"last_active_at"`
+	IdleSeconds    int64     `json:"idle_seconds"`
 }
 
 // UpOptions configures launching or waking a sandbox instance.
@@ -95,6 +101,8 @@ type UpOptions struct {
 	NetMode          string // "user" (default) or "none"
 	NetModeExplicit  bool   // true when caller explicitly requested NetMode override
 	Ports            []netstack.PortMapping
+	IdleStop         string // optional per-sandbox idle stop duration or "off"
+	IdleArchive      string // optional per-sandbox idle archive duration or "off"
 	KernelPath       string
 	InitramfsPath    string
 	BaseRootfsPath   string
@@ -318,6 +326,15 @@ func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error
 		return nil, errors.New("refusing to mount host root '/' as work-dir")
 	}
 
+	idleStopNorm, err := NormalizeIdlePolicy(opts.IdleStop)
+	if err != nil {
+		return nil, fmt.Errorf("--idle-stop: %w", err)
+	}
+	idleArchNorm, err := NormalizeIdlePolicy(opts.IdleArchive)
+	if err != nil {
+		return nil, fmt.Errorf("--idle-archive: %w", err)
+	}
+
 	netModeRaw := strings.ToLower(strings.TrimSpace(opts.NetMode))
 	netModeExplicit := opts.NetModeExplicit || (netModeRaw != "" && netModeRaw != "user")
 	netMode := netModeRaw
@@ -377,6 +394,8 @@ func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error
 				NetMode:          netMode,
 				NetModeExplicit:  netModeExplicit,
 				Ports:            opts.Ports,
+				IdleStop:         idleStopNorm,
+				IdleArchive:      idleArchNorm,
 				CloudHypervisor:  opts.CloudHypervisor,
 				Virtiofsd:        opts.Virtiofsd,
 				OverstandBin:     opts.OverstandBin,
@@ -463,6 +482,7 @@ func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error
 		}
 		_ = os.Chmod(rootfsCopy, 0o600)
 
+		now := time.Now().UTC()
 		st := &InstanceState{
 			Name:               name,
 			SSHAlias:           CanonicalSSHHost,
@@ -483,6 +503,8 @@ func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error
 			CtrlVsockPort:      vsock.DefaultCtrlVsockPort,
 			NetMode:            netMode,
 			Ports:              opts.Ports,
+			IdleStop:           idleStopNorm,
+			IdleArchive:        idleArchNorm,
 			InstanceDir:        instDir,
 			RuntimeDir:         runDir,
 			RootfsCopy:         rootfsCopy,
@@ -492,7 +514,8 @@ func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error
 			VirtiofsdLog:       filepath.Join(instDir, "virtiofsd.log"),
 			CHLog:              filepath.Join(instDir, "cloud-hypervisor.log"),
 			NetLog:             filepath.Join(instDir, "net-daemon.log"),
-			CreatedAt:          time.Now().UTC(),
+			CreatedAt:          now,
+			LastActiveAt:       &now,
 		}
 
 		if err := m.bootInstance(ctx, st, false, opts.WaitSSH, opts.WaitTimeout, opts.DisableNetDaemon); err != nil {
@@ -524,8 +547,9 @@ func (m *Manager) RunNetDaemon(ctx context.Context, nameOrHost string) error {
 		return err
 	}
 
-	// 1. Start host-to-guest port forwarders if configured.
+	// 1. Start host-to-guest port forwarders if configured, recording activity on each connection.
 	_, stopFwds, err := netstack.StartPortForwarders(ctx, st.Ports, func(dctx context.Context) (net.Conn, error) {
+		m.TouchActivity(st.Name)
 		return vsock.DialCloudHypervisor(dctx, st.VsockSocket, st.FwdVsockPort)
 	})
 	if err != nil {
@@ -632,7 +656,7 @@ func (m *Manager) Down(ctx context.Context, nameOrHost string) error {
 	return err
 }
 
-// DownAll destroys every recorded sandbox instance.
+// DownAll destroys every recorded sandbox instance and stops any idle watchdog.
 func (m *Manager) DownAll(ctx context.Context) (int, error) {
 	items, err := m.List(ctx)
 	if err != nil {
@@ -649,6 +673,7 @@ func (m *Manager) DownAll(ctx context.Context) (int, error) {
 		}
 		count++
 	}
+	m.stopIdleWatchdog()
 	return count, nil
 }
 
@@ -692,8 +717,16 @@ func (m *Manager) teardownState(ctx context.Context, st *InstanceState, cleanSSH
 	return nil
 }
 
-// List enumerates all sandbox instances recorded on disk along with live process & VM state.
+// List enumerates all sandbox instances recorded on disk along with live process, VM, and activity state.
 func (m *Manager) List(ctx context.Context) ([]InstanceStatus, error) {
+	return m.ListAt(ctx, time.Now().UTC())
+}
+
+// ListAt enumerates all sandbox instances computing idle durations relative to now.
+func (m *Manager) ListAt(ctx context.Context, now time.Time) ([]InstanceStatus, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
 	entries, err := os.ReadDir(m.instancesRoot())
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -711,9 +744,13 @@ func (m *Manager) List(ctx context.Context) ([]InstanceStatus, error) {
 		if err != nil {
 			continue
 		}
+		activeSessions, lastActive, idleDur := m.inspectInstanceActivity(st, now)
 		status := InstanceStatus{
-			InstanceState: *st,
-			Status:        "stopped",
+			InstanceState:  *st,
+			Status:         "stopped",
+			ActiveSessions: activeSessions,
+			LastActiveAt:   lastActive,
+			IdleSeconds:    int64(idleDur.Seconds()),
 		}
 		if processAlive(st.CHPID) {
 			status.Status = "running"

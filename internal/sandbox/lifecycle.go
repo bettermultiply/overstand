@@ -24,12 +24,14 @@ const (
 // StopOptions configures gracefully stopping a running sandbox while preserving its disk.
 type StopOptions struct {
 	GraceTimeout time.Duration
+	SkipIfActive bool // re-verify zero active SSH sessions inside lock before stopping (used by GC)
 }
 
 // StopResult describes the outcome of stopping a sandbox instance.
 type StopResult struct {
 	Instance       *InstanceState
 	AlreadyStopped bool
+	SkippedActive  bool
 }
 
 // ArchiveOptions configures compressing a sandbox's disk into sparse zstd storage.
@@ -56,6 +58,8 @@ type WakeOptions struct {
 	NetMode          string
 	NetModeExplicit  bool
 	Ports            []netstack.PortMapping
+	IdleStop         string
+	IdleArchive      string
 	CloudHypervisor  string
 	Virtiofsd        string
 	OverstandBin     string
@@ -84,12 +88,8 @@ func isArchivedState(st *InstanceState) bool {
 		fileExists(st.RootfsArchive)
 }
 
-// bootInstance spawns virtiofsd + cloud-hypervisor (+ optional net-daemon) for an initialized
-// InstanceState whose RootfsCopy already exists on disk.
-// When preserveOverlay is true, `overstand.preserve_overlay=1` is passed on the guest kernel
-// cmdline so standd keeps `/workspace` OverlayFS upperdir changes across stop/archive/restart cycles.
-// On error, bootInstance stops any processes it spawned and cleans RuntimeDir, while leaving
-// InstanceDir and RootfsCopy untouched so a wake failure never destroys a preserved disk.
+// bootInstance spawns virtiofsd + cloud-hypervisor (+ optional net-daemon & idle watchdog)
+// for an initialized InstanceState whose RootfsCopy already exists on disk.
 func (m *Manager) bootInstance(
 	ctx context.Context,
 	st *InstanceState,
@@ -254,14 +254,17 @@ func (m *Manager) bootInstance(
 		return fmt.Errorf("cloud-hypervisor vm.boot: %w%s%s", err, formatLogTail("cloud-hypervisor.log", st.CHLog, 15), formatLogTail("virtiofsd.log", st.VirtiofsdLog, 15))
 	}
 
+	now := time.Now().UTC()
+	st.LastActiveAt = &now
 	st.StoppedAt = nil
 	st.ArchivedAt = nil
 	st.NetPID = 0
 
-	// 4. Persist state.json and ensure canonical `Host overstand *.overstand` in ~/.ssh/config.
+	// 4. Persist state.json, touch activity stamp, and ensure `Host overstand *.overstand`.
 	if err := m.saveState(st); err != nil {
 		return err
 	}
+	m.TouchActivity(st.Name)
 	if err := sshconfig.UpsertHost(m.SSHConfigPath, sshconfig.HostEntry{
 		Alias:        CanonicalSSHHost,
 		HostPattern:  "overstand *.overstand",
@@ -295,6 +298,9 @@ func (m *Manager) bootInstance(
 		}
 	}
 
+	// 7. Ensure single-instance self-terminating idle watchdog is running when enabled.
+	m.ensureIdleWatchdog(st, disableNetDaemon)
+
 	cleanupBoot = false
 	return nil
 }
@@ -311,17 +317,21 @@ func (m *Manager) EnsureRunning(ctx context.Context, nameOrHost string, opts Wak
 	}
 	name := initial.Name
 
+	hasOverrides := opts.UpdateSession || opts.CPUs > 0 || opts.MemoryMiB > 0 || opts.NetModeExplicit || len(opts.Ports) > 0 || opts.IdleStop != "" || opts.IdleArchive != ""
+
 	// Fast unlocked check when already running and healthy.
-	if processAlive(initial.CHPID) && !opts.UpdateSession && opts.CPUs <= 0 && opts.MemoryMiB <= 0 && !opts.NetModeExplicit && len(opts.Ports) == 0 {
+	if processAlive(initial.CHPID) && !hasOverrides {
 		if opts.WaitSSH {
 			probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 			probeErr := vsock.ProbeSSHReady(probeCtx, initial.VsockSocket, initial.SSHVsockPort)
 			cancel()
 			if probeErr == nil {
+				m.TouchActivity(name)
 				initial.ReusedExisting = true
 				return initial, nil
 			}
 		} else {
+			m.TouchActivity(name)
 			initial.ReusedExisting = true
 			return initial, nil
 		}
@@ -334,18 +344,31 @@ func (m *Manager) EnsureRunning(ctx context.Context, nameOrHost string, opts Wak
 			return err
 		}
 
+		if opts.IdleStop != "" {
+			st.IdleStop = opts.IdleStop
+		}
+		if opts.IdleArchive != "" {
+			st.IdleArchive = opts.IdleArchive
+		}
+
 		// Re-check inside lock in case a concurrent caller already woke this sandbox.
 		if processAlive(st.CHPID) {
+			if opts.IdleStop != "" || opts.IdleArchive != "" {
+				_ = m.saveState(st)
+				m.ensureIdleWatchdog(st, opts.DisableNetDaemon)
+			}
 			if opts.WaitSSH {
 				probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 				probeErr := vsock.ProbeSSHReady(probeCtx, st.VsockSocket, st.SSHVsockPort)
 				cancel()
 				if probeErr == nil {
+					m.TouchActivity(name)
 					st.ReusedExisting = true
 					result = st
 					return nil
 				}
 			} else {
+				m.TouchActivity(name)
 				st.ReusedExisting = true
 				result = st
 				return nil
@@ -471,6 +494,16 @@ func (m *Manager) Stop(ctx context.Context, nameOrHost string, opts StopOptions)
 			return nil
 		}
 
+		now := time.Now().UTC()
+		activeSessions, lastActive, _ := m.inspectInstanceActivity(st, now)
+		if opts.SkipIfActive && activeSessions > 0 {
+			res = &StopResult{
+				Instance:      st,
+				SkippedActive: true,
+			}
+			return nil
+		}
+
 		wasRunning := processAlive(st.CHPID)
 		if wasRunning {
 			m.gracefulShutdownProcesses(ctx, st, grace)
@@ -485,9 +518,12 @@ func (m *Manager) Stop(ctx context.Context, nameOrHost string, opts StopOptions)
 		st.CHPID = 0
 		st.VirtiofsdPID = 0
 		st.NetPID = 0
+		if !lastActive.IsZero() {
+			st.LastActiveAt = &lastActive
+		}
 		if st.StoppedAt == nil || wasRunning {
-			now := time.Now().UTC()
-			st.StoppedAt = &now
+			stoppedNow := time.Now().UTC()
+			st.StoppedAt = &stoppedNow
 		}
 		if err := m.saveState(st); err != nil {
 			return err
@@ -519,7 +555,7 @@ func (m *Manager) StopAll(ctx context.Context, opts StopOptions) (int, error) {
 		if err != nil {
 			return stoppedCount, err
 		}
-		if !res.AlreadyStopped {
+		if !res.AlreadyStopped && !res.SkippedActive {
 			stoppedCount++
 		}
 	}
@@ -566,6 +602,7 @@ func (m *Manager) Archive(ctx context.Context, nameOrHost string, opts ArchiveOp
 			return nil
 		}
 
+		_, lastActive, _ := m.inspectInstanceActivity(st, time.Now().UTC())
 		wasRunning := processAlive(st.CHPID)
 		if wasRunning {
 			if !opts.StopIfRunning {
@@ -580,6 +617,9 @@ func (m *Manager) Archive(ctx context.Context, nameOrHost string, opts ArchiveOp
 			st.NetPID = 0
 			now := time.Now().UTC()
 			st.StoppedAt = &now
+			if !lastActive.IsZero() {
+				st.LastActiveAt = &lastActive
+			}
 			if err := m.saveState(st); err != nil {
 				return err
 			}
@@ -605,6 +645,9 @@ func (m *Manager) Archive(ctx context.Context, nameOrHost string, opts ArchiveOp
 		}
 
 		now := time.Now().UTC()
+		if !lastActive.IsZero() {
+			st.LastActiveAt = &lastActive
+		}
 		if st.StoppedAt == nil {
 			st.StoppedAt = &now
 		}

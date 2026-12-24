@@ -2,7 +2,7 @@
 
 > A lightweight, full-featured Cloud Hypervisor microVM sandbox manager for AI agents and developers.
 
-`overstand` 为 AI Agent 与开发者提供拥有**独立 Linux 内核、完整 `root` 权限、开箱即用联网能力与单向防误删隔离**的极速沙箱（MicroVM）。你可以把它当作一台随时可起、可停机保盘、可稀疏压缩归档、也可随时销毁的全功能隔离 Linux 机器：支持单项目多沙箱并行、免记沙箱名的自动会话反查路由、统一的 `--image` 镜像参数，以及类似 Dockerfile 的 `Overstandfile` 声明式模板。
+`overstand` 为 AI Agent 与开发者提供拥有**独立 Linux 内核、完整 `root` 权限、开箱即用联网能力与单向防误删隔离**的极速沙箱（MicroVM）。你可以把它当作一台随时可起、闲置自动分级休眠/稀疏归档、也可随时销毁的全功能隔离 Linux 机器：支持单项目多沙箱并行、免记沙箱名的自动会话反查路由、统一的 `--image` 镜像参数，以及类似 Dockerfile 的 `Overstandfile` 声明式模板。
 
 ## 核心特性
 
@@ -11,10 +11,10 @@
   1. **原生会话环境变量**：`OVERSTAND_SESSION`、`PI_SESSION_ID`（pi）、`CODEX_THREAD_ID` / `CODEX_SESSION_ID`（Codex）、`CLAUDE_CODE_SESSION_ID`（Claude Code）、`OPENCODE_SESSION_ID`、`GEMINI_SESSION_ID`、`TMUX_PANE` / `TERM_SESSION_ID` / `WT_SESSION`。
   2. **Linux 进程祖先链最近公共祖先（`(PID, starttime)`）**：无感覆盖 Gemini CLI、OpenCode 等未默认导出会话变量的 CLI Agent。
   3. **当前工作目录（`cwd`）最长前缀匹配**：存在无法区分的同构冲突时 Fail-Closed，绝不盲猜串环境。
-- **优雅停机保盘、双端保稀疏 `zstd` 归档与无感自动唤醒（`overstand stop` / `overstand archive`）**：
-  - `overstand stop` 优雅触发沙箱内 `fstrim`、`sync` 与正常关机，释放内存并完整保留沙箱磁盘及 `/workspace` OverlayFS 改动（状态 `stopped`）。
-  - `overstand archive` 使用内置纯 Go `zstd` 对沙箱磁盘做双端保稀疏归档（压缩时经 `SEEK_DATA`/`SEEK_HOLE` + 4 KiB 零块扫描跳过所有空洞与零块，解压时按非零区间写回稀疏文件，状态 `archived`）。
-  - 后续执行 `ssh overstand` 或 `overstand up` 时自动解压并唤醒原盘，同时向 Agent 明确提示沙箱已从 `stopped`/`archived` 重启、先前内存中的进程与 `/tmp` 状态已消失（`ssh` 下走 `stderr`，不污染 `stdout`）。
+- **空闲自动分级回收、双端保稀疏 `zstd` 归档与无感自动唤醒**：
+  - **活跃会话内核锁保护**：`ssh overstand` 期间持有内核 `flock` 会话租约（即使进程被 `SIGKILL` 也不会残留假活跃计数），有活跃连接时绝不误停。
+  - **两级自动回收（零配置自退出守护进程）**：沙箱空闲达到 `--idle-stop`（默认 `30m`，可通过 `OVERSTAND_IDLE_STOP` 或 `--idle-stop off` 配置）自动优雅关机释放内存（`running -> stopped`）；停机持续 `--idle-archive`（默认 `2h`，可通过 `OVERSTAND_IDLE_ARCHIVE` 配置）自动使用纯 Go `zstd` 做双端保稀疏压缩归档（`stopped -> archived`，压缩时经 `SEEK_DATA`/`SEEK_HOLE` + 4 KiB 零块扫描跳过空洞与零块，解压时按非零区间写回稀疏文件）。所有沙箱归档或销毁后后台回收进程自动退出，零常驻负担。
+  - **状态可观测与透明唤醒**：`overstand list`（及 `--json`）实时展示 `running` / `stopped` / `archived`、活跃连接数与空闲时长；再次执行 `ssh overstand` 或 `overstand up` 自动解压唤醒原盘，并向 Agent 明确提示沙箱已重启、先前内存中的进程与 `/tmp` 状态已消失（`ssh` 下走 `stderr`，不污染 `stdout`）。
 - **开箱即用的免 root 全功能网络**：内置纯 Go 用户态网络栈（基于 gVisor netstack，经 `virtio-vsock` + Guest `eth0` TUN 透传），无需宿主机 `sudo`、`TAP` 或 `iptables`，沙箱内直接 `apt`、`go get`、`npm`、`pip`、`git clone`、`curl`；支持 `-p 8080:80` 宿主机端口转发，也支持 `--net none` 一键物理断网。
 - **单向物理“防手滑”隔离**：宿主机目录通过 `virtiofsd --readonly` 只读暴露，沙箱内由 `standd` 自动叠加 Linux `OverlayFS` 挂载到 `/workspace`。沙箱内即使执行 `rm -rf /workspace` 或触发内核 Panic，宿主机源码也绝不被修改。
 - **UX 与 AX 友好的前置体检（`overstand doctor`）**：一次排查 `/dev/kvm`、VMM 二进制、SSH 路由与基础镜像状态并给出精确修复命令（支持 `--json` 供 Agent 单轮定位）。
@@ -49,28 +49,33 @@ make deps
   ```
 - **方式 B（自带镜像）**：将自备的 `vmlinux` 与原始 ext4 `rootfs.raw` 放到 `~/.local/share/overstand/images/`，或在启动时用 `--image ./rootfs.raw --kernel ./vmlinux`（或环境变量 `OVERSTAND_IMAGE` / `OVERSTAND_KERNEL` / `OVERSTAND_ROOTFS`）指定路径。
 
-### 3. 启动沙箱、指定镜像 & 构建模板
+### 3. 启动沙箱、指定镜像 & 管理生命周期
 
 ```bash
-# 1. 在项目目录下启动全功能联网沙箱（自动绑定当前目录与会话）
+# 1. 在项目目录下启动全功能联网沙箱（默认空闲 30m 自动停机，停机 2h 自动稀疏归档）
 cd /path/to/your-project
 overstand up -p 8080:8080
+
+# 可选：自定义空闲阈值，或关闭自动停机（适合无人值守长跑后台任务）
+overstand up --idle-stop 15m --idle-archive 1h
+overstand up --idle-stop off
 
 # 2. 通过 --image 指定已保存模板或本地 .raw 镜像文件
 overstand up --image go
 overstand up --image ./custom-rootfs.raw --kernel ./vmlinux
 
-# 3. 直接通过标准 SSH 进入 /workspace 工作（若沙箱已 stop / archive 会自动解压唤醒并提示进程重置）
+# 3. 直接通过标准 SSH 进入 /workspace 工作（若沙箱处于 stopped / archived 会自动解压唤醒并提示进程重置）
 ssh overstand "uname -a && curl -I https://example.com"
 
 # 4. 像 Dockerfile 一样按需构建工具链模板（如 eBPF / Go / Python / Node）
 overstand template build -f templates/ebpf.Overstandfile --as ebpf
 overstand up --image ebpf
 
-# 5. 查看状态、优雅停机、稀疏 zstd 压缩归档、查看日志或彻底销毁沙箱
+# 5. 查看状态/空闲时长、手动停机/归档/触发空闲回收、查看日志或彻底销毁
 overstand list
 overstand stop
 overstand archive
+overstand gc --dry-run
 overstand logs
 overstand down
 ```
@@ -81,6 +86,7 @@ overstand --help
 overstand up --help
 overstand stop --help
 overstand archive --help
+overstand gc --help
 ```
 
 ## `Overstandfile` 声明式模板语法
@@ -130,13 +136,13 @@ overstand skill list              # 查看安装状态
 ```text
 overstand/
 ├── cmd/
-│   ├── overstand/          # 宿主机 CLI (doctor / up / stop / archive / list / env / down / logs / template / dial / net-daemon)
+│   ├── overstand/          # 宿主机 CLI (doctor / up / stop / archive / gc / list / env / down / logs / template / dial / net-daemon)
 │   └── standd/             # 沙箱内静态守护进程 (OverlayFS + TUN 用户态网络 + 端口转发 + 生命周期控制 + AF_VSOCK SSH 桥接)
 ├── internal/
 │   ├── chclient/           # Cloud Hypervisor Unix Socket REST API 客户端
 │   ├── guest/              # Guest 内核参数解析、时钟同步、TUN 网卡配置、eBPF 文件系统与 OverlayFS 初始化
 │   ├── netstack/           # 纯 Go 免 root 用户态 IPv4 网络栈 (gVisor netstack) 与宿主机端口转发
-│   ├── sandbox/            # 实例管理、停机唤醒与双端稀疏 zstd 归档 (lifecycle.go / sparse_zstd.go)、会话路由、模板构建、体检
+│   ├── sandbox/            # 实例管理、优雅停机唤醒与稀疏归档 (lifecycle.go / sparse_zstd.go / idle.go)、会话路由、模板构建、体检
 │   ├── sshconfig/          # ~/.ssh/config `Host overstand *.overstand` 幂等管理与 Ed25519 免密密钥
 │   └── vsock/              # Cloud Hypervisor vsock 多路复用握手与原生 Linux AF_VSOCK 监听
 ├── plugins/
