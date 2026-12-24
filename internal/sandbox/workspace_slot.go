@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 )
@@ -15,6 +16,7 @@ import (
 var (
 	workspaceSlotRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
 	workspaceRevRe  = regexp.MustCompile(`^rev-[0-9]+-[0-9]+$`)
+	clientIDRe      = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`)
 )
 
 // WorkspaceStaging describes a newly prepared staging directory under a confined
@@ -24,6 +26,23 @@ type WorkspaceStaging struct {
 	RevID       string `json:"rev_id"`
 	StagingPath string `json:"staging_path"`
 	CurrentPath string `json:"current_path,omitempty"`
+}
+
+// ClientCleanReport summarizes client-owned sandboxes and workspace slots cleaned on a host.
+type ClientCleanReport struct {
+	ClientID       string   `json:"client_id"`
+	DryRun         bool     `json:"dry_run,omitempty"`
+	Sandboxes      []string `json:"sandboxes"`
+	WorkspaceSlots []string `json:"workspace_slots"`
+}
+
+// ValidateClientID enforces strict naming on remote client identifiers so
+// client-scoped cleanup fails closed on empty or malformed IDs.
+func ValidateClientID(clientID string) error {
+	if !clientIDRe.MatchString(clientID) {
+		return fmt.Errorf("invalid client ID %q (must match ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$)", clientID)
+	}
+	return nil
 }
 
 // ValidateWorkspaceSlot enforces strict confinement rules on remote workspace slot IDs
@@ -74,7 +93,6 @@ func DeriveWorkspaceSlot(clientID, canonicalWorkDir string) string {
 	hashHex := hex.EncodeToString(sum[:])[:12]
 	return fmt.Sprintf("%s-%s", slug, hashHex)
 }
-
 
 // LogicalWorkspaceKey normalizes a confined revision path `<root>/workspaces/<slot>/revs/<rev>`
 // back to its parent `<root>/workspaces/<slot>` so instance naming and session reuse remain
@@ -130,6 +148,28 @@ func (m *Manager) workspaceSlotDir(slot string) (string, error) {
 	return dir, nil
 }
 
+func recordSlotClientID(slotDir, clientID string) {
+	cid := strings.TrimSpace(clientID)
+	if cid == "" || ValidateClientID(cid) != nil {
+		return
+	}
+	marker := filepath.Join(slotDir, "client_id")
+	tmp := fmt.Sprintf("%s.tmp.%d.%d", marker, os.Getpid(), time.Now().UnixNano())
+	if err := os.WriteFile(tmp, []byte(cid+"\n"), 0o600); err == nil {
+		if renameErr := os.Rename(tmp, marker); renameErr != nil {
+			_ = os.Remove(tmp)
+		}
+	}
+}
+
+func readSlotClientID(slotDir string) string {
+	raw, err := os.ReadFile(filepath.Join(slotDir, "client_id"))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(raw))
+}
+
 // PrepareWorkspaceStaging allocates a fresh staging directory under `$OVERSTAND_HOME/workspaces/<slot>/revs/`
 // and reports the current immutable snapshot path (if any) for `rsync --link-dest`.
 func (m *Manager) PrepareWorkspaceStaging(slot string) (*WorkspaceStaging, error) {
@@ -141,6 +181,7 @@ func (m *Manager) PrepareWorkspaceStaging(slot string) (*WorkspaceStaging, error
 	if err := os.MkdirAll(revsDir, 0o755); err != nil {
 		return nil, fmt.Errorf("create revs dir: %w", err)
 	}
+	recordSlotClientID(slotDir, os.Getenv("OVERSTAND_CLIENT_ID"))
 
 	revID := fmt.Sprintf("rev-%d-%d", time.Now().UTC().UnixNano(), os.Getpid())
 	stagingPath := filepath.Join(revsDir, ".staging-"+revID)
@@ -167,6 +208,7 @@ func (m *Manager) CommitWorkspaceStaging(slot, revID string) (string, error) {
 	if err := ValidateWorkspaceRev(revID); err != nil {
 		return "", err
 	}
+	recordSlotClientID(slotDir, os.Getenv("OVERSTAND_CLIENT_ID"))
 
 	revsDir := filepath.Join(slotDir, "revs")
 	stagingPath := filepath.Join(revsDir, ".staging-"+revID)
@@ -257,6 +299,105 @@ func (m *Manager) ResolveWorkspaceSlotPath(slot, revID string) (string, error) {
 		return "", fmt.Errorf("workspace snapshot %s/%s not found", slot, revID)
 	}
 	return canon, nil
+}
+
+// CleanClientResources destroys all sandboxes (running, stopped, or archived) and
+// confined workspace snapshot slots owned by clientID on this host, while leaving
+// host binaries, base images, templates, and other clients' resources untouched.
+func (m *Manager) CleanClientResources(ctx context.Context, clientID string, dryRun bool) (*ClientCleanReport, error) {
+	cid := strings.TrimSpace(clientID)
+	if err := ValidateClientID(cid); err != nil {
+		return nil, err
+	}
+
+	report := &ClientCleanReport{
+		ClientID:       cid,
+		DryRun:         dryRun,
+		Sandboxes:      []string{},
+		WorkspaceSlots: []string{},
+	}
+
+	ownedSlotPaths := make(map[string]string) // slotDir -> slot
+	wsRoot := m.WorkspacesRoot()
+	if entries, err := os.ReadDir(wsRoot); err == nil {
+		for _, entry := range entries {
+			if !entry.IsDir() {
+				continue
+			}
+			slot := entry.Name()
+			slotDir, slotErr := m.workspaceSlotDir(slot)
+			if slotErr != nil {
+				continue
+			}
+			if readSlotClientID(slotDir) != cid {
+				continue
+			}
+			report.WorkspaceSlots = append(report.WorkspaceSlots, slot)
+			ownedSlotPaths[filepath.Clean(slotDir)] = slot
+			if canon, err := CanonicalDir(slotDir); err == nil {
+				ownedSlotPaths[canon] = slot
+			}
+		}
+	}
+	sort.Strings(report.WorkspaceSlots)
+
+	items, err := m.List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, it := range items {
+		if instanceOwnedByClient(&it.InstanceState, cid, ownedSlotPaths) {
+			report.Sandboxes = append(report.Sandboxes, it.Name)
+		}
+	}
+	sort.Strings(report.Sandboxes)
+
+	if dryRun {
+		return report, nil
+	}
+
+	var firstErr error
+	for _, name := range report.Sandboxes {
+		if err := m.Down(ctx, name); err != nil && firstErr == nil {
+			firstErr = fmt.Errorf("destroy sandbox %q: %w", name, err)
+		}
+	}
+	for _, slot := range report.WorkspaceSlots {
+		slotDir, err := m.workspaceSlotDir(slot)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		if err := os.RemoveAll(slotDir); err != nil && firstErr == nil {
+			firstErr = fmt.Errorf("remove workspace slot %q: %w", slot, err)
+		}
+	}
+	return report, firstErr
+}
+
+func instanceOwnedByClient(st *InstanceState, clientID string, ownedSlotPaths map[string]string) bool {
+	if st == nil || clientID == "" {
+		return false
+	}
+	if strings.TrimSpace(st.ClientID) == clientID {
+		return true
+	}
+	sk := strings.TrimSpace(st.SessionKey)
+	if strings.HasPrefix(sk, "client:"+clientID+":") ||
+		strings.HasPrefix(sk, "OVERSTAND_SESSION=client:"+clientID+":") {
+		return true
+	}
+	if key := LogicalWorkspaceKey(st.WorkDir); key != "" {
+		if ownedSlotPaths[filepath.Clean(key)] != "" {
+			return true
+		}
+		if canon, err := CanonicalDir(key); err == nil && ownedSlotPaths[canon] != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // PruneUnusedWorkspaceSnapshots deletes historical `rev-*` directories under `$OVERSTAND_HOME/workspaces/`

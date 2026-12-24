@@ -60,6 +60,7 @@ type InstanceState struct {
 	SSHAlias           string                 `json:"ssh_alias"`
 	WorkDir            string                 `json:"work_dir"`
 	Template           string                 `json:"template,omitempty"`
+	ClientID           string                 `json:"client_id,omitempty"`
 	SessionKey         string                 `json:"session_key,omitempty"`
 	SessionSource      string                 `json:"session_source,omitempty"`
 	OwnerAncestors      []ProcessAnchor        `json:"owner_ancestors,omitempty"`
@@ -123,6 +124,7 @@ type UpOptions struct {
 	WorkspaceRev     string // optional immutable revision ID under the workspace slot
 	Image            string // unified selector: local rootfs file path or saved template name
 	Template         string
+	ClientID            string          // optional remote client ID (defaults to OVERSTAND_CLIENT_ID)
 	Session             *SessionContext // optional override (defaults to CurrentSessionContext())
 	ExtraAuthorizedKeys []string        // optional extra SSH public keys authorized inside the guest
 	Recreate         bool
@@ -371,6 +373,13 @@ func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error
 		}
 	}
 	extraKeys := NormalizeAuthorizedKeys(opts.ExtraAuthorizedKeys...)
+	clientID := strings.TrimSpace(opts.ClientID)
+	if clientID == "" {
+		clientID = strings.TrimSpace(os.Getenv("OVERSTAND_CLIENT_ID"))
+	}
+	if clientID != "" && ValidateClientID(clientID) != nil {
+		clientID = ""
+	}
 
 	idleStopNorm, err := NormalizeIdlePolicy(opts.IdleStop)
 	if err != nil {
@@ -433,6 +442,7 @@ func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error
 		if !opts.Recreate && SameLogicalWorkspace(existing.WorkDir, absWorkDir) {
 			_ = m.EnsureSSHConfig(opts.OverstandBin)
 			return m.EnsureRunning(ctx, name, WakeOptions{
+				ClientID:            clientID,
 				Session:             &callerSession,
 				UpdateSession:       true,
 				ExtraAuthorizedKeys: extraKeys,
@@ -539,6 +549,7 @@ func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error
 			SSHAlias:           CanonicalSSHHost,
 			WorkDir:            absWorkDir,
 			Template:           usedTemplate,
+			ClientID:           clientID,
 			SessionKey:          callerSession.SessionKey,
 			SessionSource:       callerSession.SessionSource,
 			OwnerAncestors:      callerSession.Ancestors,
@@ -978,24 +989,69 @@ func isValidName(name string) bool {
 	return true
 }
 
+func expandUserHome(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "~" {
+		if h, err := os.UserHomeDir(); err == nil && h != "" {
+			return h
+		}
+		return p
+	}
+	if strings.HasPrefix(p, "~/") {
+		if h, err := os.UserHomeDir(); err == nil && h != "" {
+			return filepath.Join(h, strings.TrimPrefix(p, "~/"))
+		}
+	}
+	return p
+}
+
+func fallbackExecutableDirs() []string {
+	var dirs []string
+	if exe, err := os.Executable(); err == nil && exe != "" {
+		if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+			exe = resolved
+		}
+		dirs = append(dirs, filepath.Dir(exe))
+	}
+	if h, err := os.UserHomeDir(); err == nil && h != "" {
+		dirs = append(dirs, filepath.Join(h, ".local", "bin"))
+	}
+	dirs = append(dirs, "/usr/local/bin")
+	return dirs
+}
+
 func resolveBinary(envVar, fallback string) string {
-	if v := os.Getenv(envVar); v != "" {
-		return v
+	if v := strings.TrimSpace(os.Getenv(envVar)); v != "" {
+		return expandUserHome(v)
+	}
+	if _, err := exec.LookPath(fallback); err == nil {
+		return fallback
+	}
+	for _, dir := range fallbackExecutableDirs() {
+		cand := filepath.Join(dir, fallback)
+		if info, err := os.Stat(cand); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
+			return cand
+		}
 	}
 	return fallback
 }
 
 func resolveVirtiofsdBinary() string {
-	if v := os.Getenv("OVERSTAND_VIRTIOFSD_BIN"); v != "" {
-		return v
+	if v := strings.TrimSpace(os.Getenv("OVERSTAND_VIRTIOFSD_BIN")); v != "" {
+		return expandUserHome(v)
 	}
-	for _, candidate := range []string{
+	var candidates []string
+	for _, dir := range fallbackExecutableDirs() {
+		candidates = append(candidates, filepath.Join(dir, "virtiofsd"))
+	}
+	candidates = append(candidates,
 		"/usr/libexec/virtiofsd",
 		"/usr/lib/virtiofsd",
 		"/usr/lib/qemu/virtiofsd",
 		"/usr/local/bin/virtiofsd",
-	} {
-		if _, err := os.Stat(candidate); err == nil {
+	)
+	for _, candidate := range candidates {
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
 			return candidate
 		}
 	}

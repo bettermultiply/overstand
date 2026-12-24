@@ -44,12 +44,37 @@ func ShellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
-// BuildRemoteCommand formats an env-prefixed remote overstand invocation suitable for `ssh -T`.
-func BuildRemoteCommand(remoteBin string, env map[string]string, args []string) string {
-	if strings.TrimSpace(remoteBin) == "" {
-		remoteBin = "overstand"
+// QuoteRemoteExecutable quotes a remote executable path while allowing a leading
+// `~` or `~/` prefix to expand to `$HOME` on the remote host.
+func QuoteRemoteExecutable(remoteBin string) string {
+	bin := strings.TrimSpace(remoteBin)
+	if bin == "" {
+		bin = "overstand"
 	}
-	var parts []string
+	if bin == "~" {
+		return `"$HOME"`
+	}
+	if strings.HasPrefix(bin, "~/") {
+		return `"$HOME/"` + ShellQuote(strings.TrimPrefix(bin, "~/"))
+	}
+	return ShellQuote(bin)
+}
+
+// BuildRemoteCommand formats an env-prefixed remote overstand invocation suitable for `ssh -T`.
+// It automatically appends `$HOME/.local/bin` and `/usr/local/bin` to `PATH` so non-login SSH
+// sessions discover rootless `~/.local/bin/overstand` and `~/.local/bin/cloud-hypervisor` installs
+// without requiring `--bin`.
+func BuildRemoteCommand(remoteBin string, env map[string]string, args []string) string {
+	parts := []string{"env"}
+	hasCustomPath := false
+	if len(env) > 0 {
+		if v := strings.TrimSpace(env["PATH"]); v != "" {
+			hasCustomPath = true
+		}
+	}
+	if !hasCustomPath {
+		parts = append(parts, `"PATH=$PATH:$HOME/.local/bin:/usr/local/bin"`)
+	}
 	if len(env) > 0 {
 		keys := make([]string, 0, len(env))
 		for k, v := range env {
@@ -59,14 +84,11 @@ func BuildRemoteCommand(remoteBin string, env map[string]string, args []string) 
 			keys = append(keys, k)
 		}
 		sort.Strings(keys)
-		if len(keys) > 0 {
-			parts = append(parts, "env")
-			for _, k := range keys {
-				parts = append(parts, ShellQuote(k+"="+env[k]))
-			}
+		for _, k := range keys {
+			parts = append(parts, ShellQuote(k+"="+env[k]))
 		}
 	}
-	parts = append(parts, ShellQuote(remoteBin))
+	parts = append(parts, QuoteRemoteExecutable(remoteBin))
 	for _, a := range args {
 		parts = append(parts, ShellQuote(a))
 	}
@@ -123,6 +145,9 @@ func isTransientComm(comm string) bool {
 // ForwardEnv builds the standard environment variables propagated to remote overstand commands.
 func ForwardEnv(clientID string) map[string]string {
 	env := make(map[string]string)
+	if cid := strings.TrimSpace(clientID); cid != "" && sandbox.ValidateClientID(cid) == nil {
+		env["OVERSTAND_CLIENT_ID"] = cid
+	}
 	if sess := NormalizeClientSession(sandbox.CurrentSessionContext(), clientID); sess != "" {
 		env["OVERSTAND_SESSION"] = sess
 	}
@@ -202,6 +227,36 @@ func DialBridge(ctx context.Context, target Target, env map[string]string, dialA
 		Stdout: stdout,
 		Stderr: stderr,
 	})
+}
+
+// CleanClientState destroys only the sandboxes and workspace snapshot slots owned by
+// target.ClientID on the remote KVM host, leaving remote binaries, base images,
+// templates, and other clients' resources untouched.
+func CleanClientState(ctx context.Context, target Target, dryRun bool) (*sandbox.ClientCleanReport, error) {
+	cid := strings.TrimSpace(target.ClientID)
+	if err := sandbox.ValidateClientID(cid); err != nil {
+		return nil, fmt.Errorf("cannot clean remote client state without a valid local client_id: %w", err)
+	}
+	args := []string{"workspace", "clean-client", "--client-id", cid, "--json"}
+	if dryRun {
+		args = append(args, "--dry-run")
+	}
+	stdout, stderr, err := RunCommandCapture(ctx, ExecOptions{
+		Target: target,
+		Args:   args,
+	})
+	if err != nil {
+		msg := strings.TrimSpace(string(stderr))
+		if msg == "" {
+			msg = err.Error()
+		}
+		return nil, fmt.Errorf("remote client cleanup failed on %s: %s", target.Host, msg)
+	}
+	var report sandbox.ClientCleanReport
+	if err := json.Unmarshal(bytes.TrimSpace(stdout), &report); err != nil {
+		return nil, fmt.Errorf("parse remote client cleanup report: %w (%s)", err, strings.TrimSpace(string(stdout)))
+	}
+	return &report, nil
 }
 
 // DoctorRemote checks local SSH client prerequisites and merges `overstand doctor --json`
@@ -301,7 +356,7 @@ func DoctorRemote(ctx context.Context, mgr *sandbox.Manager, target Target, temp
 			Name:        fmt.Sprintf("Remote host (%s)", target.Host),
 			Status:      "fail",
 			Detail:      detail,
-			Remediation: fmt.Sprintf("Verify passwordless SSH (`ssh %s %s version`) or clear with `overstand remote clear`.", target.Host, target.RemoteBin),
+			Remediation: fmt.Sprintf("Verify passwordless SSH and that overstand is installed on %s (`/usr/local/bin` or `~/.local/bin`), or clear with `overstand remote clear`.", target.Host),
 		})
 		return report
 	}
