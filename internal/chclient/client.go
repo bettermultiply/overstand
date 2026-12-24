@@ -146,6 +146,11 @@ func (c *Client) Info(ctx context.Context) (*VmInfo, error) {
 	return &info, nil
 }
 
+// PowerButton sends PUT /api/v1/vm.power-button to trigger a graceful ACPI guest shutdown.
+func (c *Client) PowerButton(ctx context.Context) error {
+	return c.do(ctx, http.MethodPut, "/api/v1/vm.power-button", nil, nil)
+}
+
 // ShutdownVM sends PUT /api/v1/vm.shutdown.
 func (c *Client) ShutdownVM(ctx context.Context) error {
 	return c.do(ctx, http.MethodPut, "/api/v1/vm.shutdown", nil, nil)

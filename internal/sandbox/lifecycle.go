@@ -1,0 +1,581 @@
+package sandbox
+
+import (
+	"context"
+	"encoding/base64"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/bettermultiply/overstand/internal/chclient"
+	"github.com/bettermultiply/overstand/internal/netstack"
+	"github.com/bettermultiply/overstand/internal/sshconfig"
+	"github.com/bettermultiply/overstand/internal/vsock"
+)
+
+const DefaultStopTimeout = 10 * time.Second
+
+// StopOptions configures gracefully stopping a running sandbox while preserving its disk.
+type StopOptions struct {
+	GraceTimeout time.Duration
+}
+
+// StopResult describes the outcome of stopping a sandbox instance.
+type StopResult struct {
+	Instance       *InstanceState
+	AlreadyStopped bool
+}
+
+// WakeOptions configures restarting a stopped sandbox instance from its preserved disk.
+type WakeOptions struct {
+	Session          *SessionContext
+	UpdateSession    bool
+	CPUs             int
+	MemoryMiB        int64
+	NetMode          string
+	NetModeExplicit  bool
+	Ports            []netstack.PortMapping
+	CloudHypervisor  string
+	Virtiofsd        string
+	OverstandBin     string
+	WaitSSH          bool
+	WaitTimeout      time.Duration
+	DisableNetDaemon bool
+}
+
+func (m *Manager) lockFile(name string) string {
+	return filepath.Join(m.StateRoot, "locks", name+".lock")
+}
+
+// bootInstance spawns virtiofsd + cloud-hypervisor (+ optional net-daemon) for an initialized
+// InstanceState whose RootfsCopy already exists on disk.
+// When preserveOverlay is true, `overstand.preserve_overlay=1` is passed on the guest kernel
+// cmdline so standd keeps `/workspace` OverlayFS upperdir changes across stop/restart cycles.
+// On error, bootInstance stops any processes it spawned and cleans RuntimeDir, while leaving
+// InstanceDir and RootfsCopy untouched so a wake failure never destroys a preserved disk.
+func (m *Manager) bootInstance(
+	ctx context.Context,
+	st *InstanceState,
+	preserveOverlay bool,
+	waitSSH bool,
+	waitTimeout time.Duration,
+	disableNetDaemon bool,
+) error {
+	if waitTimeout <= 0 {
+		waitTimeout = 30 * time.Second
+	}
+	if st.CtrlVsockPort == 0 {
+		st.CtrlVsockPort = vsock.DefaultCtrlVsockPort
+	}
+	if st.SSHVsockPort == 0 {
+		st.SSHVsockPort = vsock.DefaultSSHVsockPort
+	}
+	if st.NetVsockPort == 0 {
+		st.NetVsockPort = vsock.DefaultNetVsockPort
+	}
+	if st.FwdVsockPort == 0 {
+		st.FwdVsockPort = vsock.DefaultFwdVsockPort
+	}
+	if st.CID == 0 {
+		st.CID = deriveCID(st.Name)
+	}
+	if st.NetMode == "" {
+		st.NetMode = "user"
+	}
+
+	chBin := st.CloudHypervisorBin
+	if chBin == "" {
+		chBin = resolveBinary("OVERSTAND_CH_BIN", "cloud-hypervisor")
+		st.CloudHypervisorBin = chBin
+	}
+	vfsdBin := st.VirtiofsdBin
+	if vfsdBin == "" {
+		vfsdBin = resolveVirtiofsdBinary()
+		st.VirtiofsdBin = vfsdBin
+	}
+	if st.OverstandBin == "" {
+		if exe, err := os.Executable(); err == nil {
+			st.OverstandBin, _ = filepath.Abs(exe)
+		}
+	}
+
+	runDir := m.runtimeDir(st.Name)
+	if err := os.MkdirAll(runDir, 0o700); err != nil {
+		return fmt.Errorf("create runtime dir: %w", err)
+	}
+	st.RuntimeDir = runDir
+	st.APISocket = filepath.Join(runDir, "ch.sock")
+	st.VsockSocket = filepath.Join(runDir, "vsock.sock")
+	st.VirtiofsSock = filepath.Join(runDir, "vfs.sock")
+	for _, s := range []string{st.APISocket, st.VsockSocket, st.VirtiofsSock} {
+		_ = os.Remove(s)
+	}
+
+	privKeyPath, pubKeyLine, err := sshconfig.EnsureKeypair(filepath.Join(m.StateRoot, "ssh"))
+	if err != nil {
+		return fmt.Errorf("prepare ssh keypair: %w", err)
+	}
+
+	cleanupBoot := true
+	defer func() {
+		if cleanupBoot {
+			m.stopProcessesHard(ctx, st)
+			_ = os.RemoveAll(st.RuntimeDir)
+			st.CHPID = 0
+			st.VirtiofsdPID = 0
+			st.NetPID = 0
+		}
+	}()
+
+	// 1. Launch virtiofsd strictly with --readonly so the guest can never mutate host files.
+	sandboxMode := detectVirtiofsdSandboxMode()
+	vfsArgs := buildVirtiofsdArgs(vfsdBin, st.VirtiofsSock, st.WorkDir, sandboxMode)
+	vfsPID, err := startDetachedProcess(vfsdBin, vfsArgs, st.VirtiofsdLog)
+	if err != nil {
+		return fmt.Errorf("start virtiofsd (%s): %w", vfsdBin, err)
+	}
+	st.VirtiofsdPID = vfsPID
+
+	sockCtx, cancelSock := context.WithTimeout(ctx, 5*time.Second)
+	err = waitForFile(sockCtx, st.VirtiofsSock)
+	cancelSock()
+	if err != nil {
+		return fmt.Errorf("virtiofsd socket did not appear: %w%s", err, formatLogTail("virtiofsd.log", st.VirtiofsdLog, 15))
+	}
+
+	// 2. Launch Cloud Hypervisor listening on st.APISocket.
+	chPID, err := startDetachedProcess(chBin, []string{"--api-socket", st.APISocket}, st.CHLog)
+	if err != nil {
+		return fmt.Errorf("start cloud-hypervisor (%s): %w", chBin, err)
+	}
+	st.CHPID = chPID
+
+	ch := chclient.New(st.APISocket)
+	apiCtx, cancelAPI := context.WithTimeout(ctx, 5*time.Second)
+	err = ch.WaitReady(apiCtx)
+	cancelAPI()
+	if err != nil {
+		return fmt.Errorf("cloud-hypervisor API not ready: %w%s", err, formatLogTail("cloud-hypervisor.log", st.CHLog, 15))
+	}
+
+	// 3. Configure and boot VM.
+	preserveFlag := 0
+	if preserveOverlay {
+		preserveFlag = 1
+	}
+	pubB64 := base64.RawURLEncoding.EncodeToString([]byte(pubKeyLine))
+	cmdline := fmt.Sprintf(
+		"console=ttyS0 root=/dev/vda rw quiet overstand.workspace_tag=%s overstand.ssh_port=%d overstand.net=%s overstand.net_port=%d overstand.fwd_port=%d overstand.ctrl_port=%d overstand.preserve_overlay=%d overstand.time=%d overstand.pubkey=%s",
+		DefaultWorkspaceTag, st.SSHVsockPort, st.NetMode, st.NetVsockPort, st.FwdVsockPort, st.CtrlVsockPort, preserveFlag, time.Now().Unix(), pubB64,
+	)
+
+	vmCfg := chclient.VmConfig{
+		Cpus: &chclient.CpusConfig{
+			BootVcpus: st.CPUs,
+			MaxVcpus:  st.CPUs,
+		},
+		Memory: &chclient.MemoryConfig{
+			Size:   st.MemoryMiB * 1024 * 1024,
+			Shared: true, // required for vhost-user virtio-fs
+		},
+		Payload: chclient.PayloadConfig{
+			Kernel:    st.KernelPath,
+			Initramfs: st.InitramfsPath,
+			Cmdline:   cmdline,
+		},
+		Disks: []chclient.DiskConfig{
+			{Path: st.RootfsCopy, ImageType: "Raw"},
+		},
+		Fs: []chclient.FsConfig{
+			{
+				Tag:       DefaultWorkspaceTag,
+				Socket:    st.VirtiofsSock,
+				NumQueues: 1,
+				QueueSize: 1024,
+			},
+		},
+		Vsock: &chclient.VsockConfig{
+			CID:    st.CID,
+			Socket: st.VsockSocket,
+		},
+		Serial: &chclient.ConsoleConfig{
+			Mode: "File",
+			File: st.ConsoleLog,
+		},
+		Console: &chclient.ConsoleConfig{
+			Mode: "Off",
+		},
+		Rng: &chclient.RngConfig{
+			Src: "/dev/urandom",
+		},
+	}
+
+	if err := ch.CreateVM(ctx, vmCfg); err != nil {
+		return fmt.Errorf("cloud-hypervisor vm.create: %w%s%s", err, formatLogTail("cloud-hypervisor.log", st.CHLog, 15), formatLogTail("virtiofsd.log", st.VirtiofsdLog, 15))
+	}
+	if err := ch.BootVM(ctx); err != nil {
+		return fmt.Errorf("cloud-hypervisor vm.boot: %w%s%s", err, formatLogTail("cloud-hypervisor.log", st.CHLog, 15), formatLogTail("virtiofsd.log", st.VirtiofsdLog, 15))
+	}
+
+	st.StoppedAt = nil
+	st.NetPID = 0
+
+	// 4. Persist state.json and ensure canonical `Host overstand *.overstand` in ~/.ssh/config.
+	if err := m.saveState(st); err != nil {
+		return err
+	}
+	if err := sshconfig.UpsertHost(m.SSHConfigPath, sshconfig.HostEntry{
+		Alias:        CanonicalSSHHost,
+		HostPattern:  "overstand *.overstand",
+		User:         "root",
+		IdentityFile: privKeyPath,
+		OverstandBin: st.OverstandBin,
+		VsockPort:    st.SSHVsockPort,
+	}); err != nil {
+		return fmt.Errorf("update ssh config %s: %w", m.SSHConfigPath, err)
+	}
+
+	// 5. Start detached user-space net-daemon when networking or port forwarding is enabled.
+	if !disableNetDaemon && (st.NetMode == "user" || len(st.Ports) > 0) && canSpawnNetDaemon(st.OverstandBin) {
+		netPID, err := startDetachedProcess(st.OverstandBin, []string{"net-daemon", st.Name}, st.NetLog)
+		if err != nil {
+			return fmt.Errorf("start user-space net-daemon: %w", err)
+		}
+		st.NetPID = netPID
+		if err := m.saveState(st); err != nil {
+			return err
+		}
+	}
+
+	// 6. Wait until guest standd + sshd answer over AF_VSOCK.
+	if waitSSH {
+		waitCtx, cancelWait := context.WithTimeout(ctx, waitTimeout)
+		err = waitForSSHReady(waitCtx, st.VsockSocket, st.SSHVsockPort)
+		cancelWait()
+		if err != nil {
+			return fmt.Errorf("sandbox booted but SSH over vsock did not become ready: %w%s", err, formatLogTail("console.log", st.ConsoleLog, 25))
+		}
+	}
+
+	cleanupBoot = false
+	return nil
+}
+
+// EnsureRunning guarantees that the named sandbox instance is booted and SSH-ready.
+// If the sandbox was stopped, EnsureRunning restarts it from its preserved RootfsCopy
+// (with `overstand.preserve_overlay=1`) and sets `st.RestartedFrom = "stopped"`.
+func (m *Manager) EnsureRunning(ctx context.Context, nameOrHost string, opts WakeOptions) (*InstanceState, error) {
+	initial, err := m.LoadState(nameOrHost)
+	if err != nil {
+		return nil, err
+	}
+	name := initial.Name
+
+	// Fast unlocked check when already running and healthy.
+	if processAlive(initial.CHPID) && !opts.UpdateSession && opts.CPUs <= 0 && opts.MemoryMiB <= 0 && !opts.NetModeExplicit && len(opts.Ports) == 0 {
+		if opts.WaitSSH {
+			probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			probeErr := vsock.ProbeSSHReady(probeCtx, initial.VsockSocket, initial.SSHVsockPort)
+			cancel()
+			if probeErr == nil {
+				initial.ReusedExisting = true
+				return initial, nil
+			}
+		} else {
+			initial.ReusedExisting = true
+			return initial, nil
+		}
+	}
+
+	var result *InstanceState
+	err = withInstanceLock(m.lockFile(name), func() error {
+		st, err := m.loadStateByName(name)
+		if err != nil {
+			return err
+		}
+
+		// Re-check inside lock in case a concurrent caller already woke this sandbox.
+		if processAlive(st.CHPID) {
+			if opts.WaitSSH {
+				probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+				probeErr := vsock.ProbeSSHReady(probeCtx, st.VsockSocket, st.SSHVsockPort)
+				cancel()
+				if probeErr == nil {
+					st.ReusedExisting = true
+					result = st
+					return nil
+				}
+			} else {
+				st.ReusedExisting = true
+				result = st
+				return nil
+			}
+			// CHPID is alive, but SSH probe failed; shut down hung processes before rebooting disk.
+			m.gracefulShutdownProcesses(ctx, st, 2*time.Second)
+		}
+
+		// Clean up any leftover helper daemons from an unexpected VM crash.
+		terminatePID(st.NetPID, 500*time.Millisecond)
+		terminatePID(st.VirtiofsdPID, 500*time.Millisecond)
+
+		if opts.UpdateSession && opts.Session != nil {
+			st.SessionKey = opts.Session.SessionKey
+			st.SessionSource = opts.Session.SessionSource
+			st.OwnerAncestors = opts.Session.Ancestors
+		}
+		if opts.CPUs > 0 {
+			st.CPUs = opts.CPUs
+		}
+		if opts.MemoryMiB > 0 {
+			st.MemoryMiB = opts.MemoryMiB
+		}
+		if opts.NetModeExplicit && opts.NetMode != "" {
+			st.NetMode = opts.NetMode
+		}
+		if len(opts.Ports) > 0 {
+			st.Ports = opts.Ports
+		}
+		if opts.CloudHypervisor != "" {
+			st.CloudHypervisorBin = opts.CloudHypervisor
+		}
+		if opts.Virtiofsd != "" {
+			st.VirtiofsdBin = opts.Virtiofsd
+		}
+		if opts.OverstandBin != "" {
+			st.OverstandBin = opts.OverstandBin
+		}
+
+		chBin := st.CloudHypervisorBin
+		if chBin == "" {
+			chBin = resolveBinary("OVERSTAND_CH_BIN", "cloud-hypervisor")
+		}
+		vfsdBin := st.VirtiofsdBin
+		if vfsdBin == "" {
+			vfsdBin = resolveVirtiofsdBinary()
+		}
+		if err := m.preflightUpError(UpOptions{
+			CloudHypervisor: chBin,
+			Virtiofsd:       vfsdBin,
+			KernelPath:      st.KernelPath,
+			BaseRootfsPath:  st.RootfsCopy,
+		}); err != nil {
+			return err
+		}
+
+		if err := m.bootInstance(ctx, st, true, opts.WaitSSH, opts.WaitTimeout, opts.DisableNetDaemon); err != nil {
+			return err
+		}
+		st.RestartedFrom = "stopped"
+		result = st
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// Stop gracefully shuts down the guest OS of a running sandbox, stops its host VMM/helper
+// processes in safe order (VM first, then net-daemon and virtiofsd), removes transient
+// runtime sockets, and preserves `rootfs.raw` + `state.json` so the sandbox can be restarted.
+func (m *Manager) Stop(ctx context.Context, nameOrHost string, opts StopOptions) (*StopResult, error) {
+	initial, err := m.LoadState(nameOrHost)
+	if err != nil {
+		return nil, err
+	}
+	name := initial.Name
+	grace := opts.GraceTimeout
+	if grace <= 0 {
+		grace = DefaultStopTimeout
+	}
+
+	var res *StopResult
+	err = withInstanceLock(m.lockFile(name), func() error {
+		st, err := m.loadStateByName(name)
+		if err != nil {
+			return err
+		}
+
+		wasRunning := processAlive(st.CHPID)
+		if wasRunning {
+			m.gracefulShutdownProcesses(ctx, st, grace)
+		} else {
+			terminatePID(st.NetPID, 500*time.Millisecond)
+			terminatePID(st.VirtiofsdPID, 500*time.Millisecond)
+		}
+
+		if st.RuntimeDir != "" {
+			_ = os.RemoveAll(st.RuntimeDir)
+		}
+		st.CHPID = 0
+		st.VirtiofsdPID = 0
+		st.NetPID = 0
+		if st.StoppedAt == nil || wasRunning {
+			now := time.Now().UTC()
+			st.StoppedAt = &now
+		}
+		if err := m.saveState(st); err != nil {
+			return err
+		}
+		res = &StopResult{
+			Instance:       st,
+			AlreadyStopped: !wasRunning,
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
+// StopAll gracefully stops all currently running sandboxes while preserving their disks.
+func (m *Manager) StopAll(ctx context.Context, opts StopOptions) (int, error) {
+	items, err := m.List(ctx)
+	if err != nil {
+		return 0, err
+	}
+	stoppedCount := 0
+	for _, it := range items {
+		if it.Status != "running" {
+			continue
+		}
+		res, err := m.Stop(ctx, it.Name, opts)
+		if err != nil {
+			return stoppedCount, err
+		}
+		if !res.AlreadyStopped {
+			stoppedCount++
+		}
+	}
+	return stoppedCount, nil
+}
+
+// gracefulShutdownProcesses triggers a clean guest OS poweroff while keeping virtiofsd
+// and net-daemon alive until the guest VM finishes flushing and unmounting filesystems.
+// Only if graceTimeout expires does it fall back to hard VMM termination.
+func (m *Manager) gracefulShutdownProcesses(ctx context.Context, st *InstanceState, graceTimeout time.Duration) {
+	if st == nil {
+		return
+	}
+	if graceTimeout <= 0 {
+		graceTimeout = DefaultStopTimeout
+	}
+
+	if processAlive(st.CHPID) {
+		ctrlSent := false
+		if st.VsockSocket != "" {
+			ctrlPort := st.CtrlVsockPort
+			if ctrlPort == 0 {
+				ctrlPort = vsock.DefaultCtrlVsockPort
+			}
+			ctrlCtx, cancel := context.WithTimeout(ctx, 1*time.Second)
+			if err := vsock.RequestGuestPoweroff(ctrlCtx, st.VsockSocket, ctrlPort); err == nil {
+				ctrlSent = true
+			}
+			cancel()
+		}
+
+		// Fallback for older guest images without standd control vsock port:
+		// request clean guest shutdown over SSH and press ACPI power button.
+		if !ctrlSent {
+			m.trySSHGuestPoweroff(ctx, st)
+			if st.APISocket != "" {
+				pwrCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+				_ = chclient.New(st.APISocket).PowerButton(pwrCtx)
+				cancel()
+			}
+		}
+
+		// Wait for the guest OS to complete clean shutdown while virtiofsd remains alive.
+		var ch *chclient.Client
+		if st.APISocket != "" {
+			ch = chclient.New(st.APISocket)
+		}
+		deadline := time.Now().Add(graceTimeout)
+		for time.Now().Before(deadline) {
+			if !processAlive(st.CHPID) {
+				break
+			}
+			if ch != nil {
+				infoCtx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+				info, err := ch.Info(infoCtx)
+				cancel()
+				if err == nil && (info.State == "Shutdown" || info.State == "Created") {
+					vmmCtx, vcancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+					_ = ch.ShutdownVMM(vmmCtx)
+					vcancel()
+					waitProcessExit(st.CHPID, 1*time.Second)
+					break
+				}
+			}
+			select {
+			case <-ctx.Done():
+				deadline = time.Now()
+			case <-time.After(50 * time.Millisecond):
+			}
+		}
+	}
+
+	// Escalate if the VM did not exit within graceTimeout, then stop host helpers in order.
+	m.stopProcessesHard(ctx, st)
+}
+
+func (m *Manager) trySSHGuestPoweroff(ctx context.Context, st *InstanceState) {
+	privKeyPath := filepath.Join(m.StateRoot, "ssh", "id_ed25519")
+	exe := st.OverstandBin
+	if exe == "" {
+		exe, _ = os.Executable()
+		if exe != "" {
+			exe, _ = filepath.Abs(exe)
+		}
+	}
+	_, keyErr := os.Stat(privKeyPath)
+	exeInfo, exeErr := os.Stat(exe)
+	if keyErr != nil || exeErr != nil || exeInfo.IsDir() || strings.HasSuffix(exe, ".test") || !processAlive(st.CHPID) {
+		return
+	}
+	sshCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	proxyCmd := fmt.Sprintf("%q dial %s --port %d --no-wake", exe, st.Name, st.SSHVsockPort)
+	remoteCmd := "sync; (sleep 0.05; systemctl poweroff --no-wall 2>/dev/null || poweroff 2>/dev/null || poweroff -f) >/dev/null 2>&1 &"
+	_ = exec.CommandContext(
+		sshCtx,
+		"ssh",
+		"-i", privKeyPath,
+		"-o", "IdentitiesOnly=yes",
+		"-o", "StrictHostKeyChecking=no",
+		"-o", "UserKnownHostsFile=/dev/null",
+		"-o", "LogLevel=ERROR",
+		"-o", "ConnectTimeout=2",
+		"-o", "ProxyCommand="+proxyCmd,
+		"root@overstand",
+		remoteCmd,
+	).Run()
+}
+
+func waitProcessExit(pid int, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if !processAlive(pid) {
+			return true
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	return !processAlive(pid)
+}
+
+// RestartNoticeText returns a clear, human- and agent-readable explanation when a stopped
+// or archived sandbox has been cold-booted from its preserved disk.
+func RestartNoticeText(name, fromState string) string {
+	if fromState == "" {
+		fromState = "stopped"
+	}
+	return fmt.Sprintf(
+		"sandbox %q restarted from %s state; disk and /workspace changes were preserved, but previous running processes and /tmp state are gone.",
+		name, fromState,
+	)
+}

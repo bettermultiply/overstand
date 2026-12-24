@@ -17,6 +17,8 @@ const (
 	DefaultNetVsockPort uint32 = 2223
 	// DefaultFwdVsockPort is the guest AF_VSOCK port handling host-to-guest TCP port forwarding.
 	DefaultFwdVsockPort uint32 = 2224
+	// DefaultCtrlVsockPort is the guest AF_VSOCK port handling standd lifecycle control (graceful poweroff).
+	DefaultCtrlVsockPort uint32 = 2225
 )
 
 type closeWriter interface {
@@ -82,6 +84,39 @@ func DialCloudHypervisor(ctx context.Context, udsPath string, port uint32) (net.
 		return nil, fmt.Errorf("clear vsock deadline: %w", err)
 	}
 	return conn, nil
+}
+
+// RequestGuestPoweroff asks standd's lifecycle control vsock listener to flush filesystems
+// and execute a clean guest OS poweroff.
+func RequestGuestPoweroff(ctx context.Context, udsPath string, ctrlPort uint32) error {
+	if ctrlPort == 0 {
+		ctrlPort = DefaultCtrlVsockPort
+	}
+	conn, err := DialCloudHypervisor(ctx, udsPath, ctrlPort)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		deadline = time.Now().Add(2 * time.Second)
+	}
+	_ = conn.SetDeadline(deadline)
+
+	if _, err := io.WriteString(conn, "poweroff\n"); err != nil {
+		return fmt.Errorf("send poweroff command: %w", err)
+	}
+	var buf [32]byte
+	n, err := conn.Read(buf[:])
+	if err != nil && err != io.EOF {
+		return fmt.Errorf("read poweroff ack: %w", err)
+	}
+	reply := strings.TrimSpace(string(buf[:n]))
+	if !strings.HasPrefix(reply, "OK") {
+		return fmt.Errorf("unexpected control reply %q", reply)
+	}
+	return nil
 }
 
 // ProbeSSHReady dials the guest SSH vsock port and verifies that an "SSH-" banner is readable.

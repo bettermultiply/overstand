@@ -2,6 +2,8 @@ package guest
 
 import (
 	"encoding/base64"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,14 +13,17 @@ import (
 func TestParseKernelCmdlineAndAuthorizedKey(t *testing.T) {
 	pub := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey overstand"
 	pubB64 := base64.RawURLEncoding.EncodeToString([]byte(pub))
-	cmdline := "console=ttyS0 root=/dev/vda rw overstand.workspace_tag=myproj overstand.ssh_port=2299 overstand.net=none overstand.net_port=2300 overstand.fwd_port=2301 overstand.pubkey=" + pubB64
+	cmdline := "console=ttyS0 root=/dev/vda rw overstand.workspace_tag=myproj overstand.ssh_port=2299 overstand.net=none overstand.net_port=2300 overstand.fwd_port=2301 overstand.ctrl_port=2302 overstand.preserve_overlay=1 overstand.pubkey=" + pubB64
 
 	cfg := ParseKernelCmdline(cmdline)
 	if cfg.WorkspaceTag != "myproj" {
 		t.Fatalf("expected myproj, got %q", cfg.WorkspaceTag)
 	}
-	if cfg.SSHVsockPort != 2299 || cfg.NetVsockPort != 2300 || cfg.FwdVsockPort != 2301 {
-		t.Fatalf("unexpected ports: ssh=%d net=%d fwd=%d", cfg.SSHVsockPort, cfg.NetVsockPort, cfg.FwdVsockPort)
+	if cfg.SSHVsockPort != 2299 || cfg.NetVsockPort != 2300 || cfg.FwdVsockPort != 2301 || cfg.CtrlVsockPort != 2302 {
+		t.Fatalf("unexpected ports: ssh=%d net=%d fwd=%d ctrl=%d", cfg.SSHVsockPort, cfg.NetVsockPort, cfg.FwdVsockPort, cfg.CtrlVsockPort)
+	}
+	if !cfg.PreserveOverlay {
+		t.Fatalf("expected PreserveOverlay=true")
 	}
 	if cfg.NetMode != "none" {
 		t.Fatalf("expected net=none, got %q", cfg.NetMode)
@@ -88,8 +93,68 @@ func TestParseKernelCmdlineHostTime(t *testing.T) {
 	if cfg.HostTime != 1766420911 {
 		t.Fatalf("HostTime = %d, want 1766420911", cfg.HostTime)
 	}
+	if cfg.PreserveOverlay {
+		t.Fatalf("PreserveOverlay = true by default, want false")
+	}
 	cfgBad := ParseKernelCmdline("overstand.time=notanumber")
 	if cfgBad.HostTime != 0 {
 		t.Fatalf("HostTime = %d, want 0 for invalid value", cfgBad.HostTime)
+	}
+}
+
+func TestPrepareOverlayDirsPreservesUpperOnRestart(t *testing.T) {
+	tmp := t.TempDir()
+	upper := filepath.Join(tmp, "upper")
+	work := filepath.Join(tmp, "work")
+	if err := os.MkdirAll(upper, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(work, "stale"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	editedFile := filepath.Join(upper, "edited.go")
+	if err := os.WriteFile(editedFile, []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Restart boot (preserveUpper=true) keeps upper/edited.go while resetting work/.
+	if err := prepareOverlayDirs(upper, work, true); err != nil {
+		t.Fatalf("prepareOverlayDirs(preserve=true): %v", err)
+	}
+	if got, err := os.ReadFile(editedFile); err != nil || string(got) != "package main\n" {
+		t.Fatalf("expected upper/edited.go preserved, got %q (err=%v)", string(got), err)
+	}
+	if _, err := os.Stat(filepath.Join(work, "stale")); !os.IsNotExist(err) {
+		t.Fatalf("expected stale work subdir removed on restart, err=%v", err)
+	}
+
+	// Fresh boot (preserveUpper=false) wipes upper/edited.go cleanly.
+	if err := prepareOverlayDirs(upper, work, false); err != nil {
+		t.Fatalf("prepareOverlayDirs(preserve=false): %v", err)
+	}
+	if _, err := os.Stat(editedFile); !os.IsNotExist(err) {
+		t.Fatalf("expected upper/edited.go wiped on fresh boot, err=%v", err)
+	}
+}
+
+func TestHandleControlConn(t *testing.T) {
+	poweredOff := false
+	c1, c2 := net.Pipe()
+	go HandleControlConn(c2, func() {
+		poweredOff = true
+	})
+
+	if _, err := io.WriteString(c1, "poweroff\n"); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := io.ReadAll(c1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(raw)) != "OK" {
+		t.Fatalf("expected OK reply, got %q", string(raw))
+	}
+	if !poweredOff {
+		t.Fatalf("expected triggerPoweroff callback to run")
 	}
 }

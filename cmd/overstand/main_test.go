@@ -5,9 +5,14 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/bettermultiply/overstand/internal/sandbox"
 )
 
 func TestReorderFlagsFirst(t *testing.T) {
@@ -19,20 +24,208 @@ func TestReorderFlagsFirst(t *testing.T) {
 	}
 }
 
-func TestPrintUsageIncludesImageAndSessionRouting(t *testing.T) {
+func TestPrintUsageIncludesImageSessionRoutingAndStop(t *testing.T) {
 	var buf bytes.Buffer
 	printUsage(&buf)
 	out := buf.String()
-	for _, want := range []string{"--image", "OVERSTAND_IMAGE", "OVERSTAND_SESSION", "PI_SESSION_ID", "CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID"} {
+	for _, want := range []string{"stop", "--image", "OVERSTAND_IMAGE", "OVERSTAND_SESSION", "PI_SESSION_ID", "CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("expected top-level usage to mention %q, got:\n%s", want, out)
 		}
 	}
 }
 
-func TestUpHelpReturnsErrHelp(t *testing.T) {
-	err := runUp(context.Background(), []string{"--help"})
-	if !errors.Is(err, flag.ErrHelp) {
+func TestUpAndStopHelpReturnsErrHelp(t *testing.T) {
+	if err := runUp(context.Background(), []string{"--help"}); !errors.Is(err, flag.ErrHelp) {
 		t.Fatalf("expected flag.ErrHelp from `up --help`, got %v", err)
+	}
+	if err := runStop(context.Background(), []string{"--help"}); !errors.Is(err, flag.ErrHelp) {
+		t.Fatalf("expected flag.ErrHelp from `stop --help`, got %v", err)
+	}
+}
+
+func TestDialAutoWakesStoppedSandboxAndEmitsNoticeToStderrOnly(t *testing.T) {
+	tmp := t.TempDir()
+	sockRoot, err := os.MkdirTemp("/tmp", "ost-dial-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(sockRoot)
+
+	stateRoot := filepath.Join(tmp, "state")
+	sshCfg := filepath.Join(tmp, "ssh_config")
+	t.Setenv("OVERSTAND_HOME", stateRoot)
+	t.Setenv("OVERSTAND_RUNTIME_DIR", sockRoot)
+	t.Setenv("OVERSTAND_SSH_CONFIG", sshCfg)
+
+	kernel := filepath.Join(tmp, "vmlinux")
+	rootfs := filepath.Join(tmp, "rootfs.raw")
+	if err := os.WriteFile(kernel, []byte("fake-kernel"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(rootfs, []byte("fake-rootfs"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	mockVfsd := filepath.Join(tmp, "mock-vfsd.py")
+	if err := os.WriteFile(mockVfsd, []byte(`#!/usr/bin/env python3
+import socket, sys, time
+args = sys.argv[1:]
+if "--version" in args or "--help" in args:
+    print("virtiofsd 1.15.0 (--shared-dir --readonly)")
+    sys.exit(0)
+sock_path = args[args.index("--socket-path") + 1]
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(sock_path)
+s.listen(5)
+while True:
+    time.sleep(1)
+`), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	mockCH := filepath.Join(tmp, "mock-ch.py")
+	if err := os.WriteFile(mockCH, []byte(`#!/usr/bin/env python3
+import json, os, socket, sys, threading
+from http.server import BaseHTTPRequestHandler
+import socketserver
+
+args = sys.argv[1:]
+api_sock = args[args.index("--api-socket") + 1]
+vm_cfg = {}
+vm_state = "Created"
+srv_ref = None
+
+def run_vsock_mux(vsock_path):
+    global vm_state
+    if os.path.exists(vsock_path):
+        os.unlink(vsock_path)
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.bind(vsock_path)
+    s.listen(8)
+    while True:
+        try:
+            conn, _ = s.accept()
+        except Exception:
+            break
+        line = b""
+        while not line.endswith(b"\n"):
+            ch = conn.recv(1)
+            if not ch:
+                break
+            line += ch
+        if line.startswith(b"CONNECT 2225"):
+            conn.sendall(b"OK 1025\n")
+            cmd = conn.recv(64)
+            vm_state = "Shutdown"
+            conn.sendall(b"OK\n")
+            conn.close()
+            if srv_ref is not None:
+                threading.Thread(target=srv_ref.shutdown, daemon=True).start()
+            break
+        elif line.startswith(b"CONNECT "):
+            conn.sendall(b"OK 1024\nSSH-2.0-OpenSSH_Mock\r\n")
+        conn.close()
+
+class UnixHTTPServer(socketserver.UnixStreamServer):
+    allow_reuse_address = True
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        pass
+    def do_GET(self):
+        if self.path == "/api/v1/vmm.ping":
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"version":"mock"}')
+        elif self.path == "/api/v1/vm.info":
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps({"config": vm_cfg, "state": vm_state, "memory_actual_size": 1024}).encode())
+    def do_PUT(self):
+        global vm_cfg, vm_state
+        length = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(length) if length > 0 else b""
+        if self.path == "/api/v1/vm.create":
+            vm_cfg = json.loads(body.decode())
+            t = threading.Thread(target=run_vsock_mux, args=(vm_cfg["vsock"]["socket"],), daemon=True)
+            t.start()
+            self.send_response(204)
+            self.end_headers()
+        elif self.path == "/api/v1/vm.boot":
+            vm_state = "Running"
+            self.send_response(204)
+            self.end_headers()
+        elif self.path in ("/api/v1/vm.power-button", "/api/v1/vm.shutdown", "/api/v1/vmm.shutdown"):
+            vm_state = "Shutdown"
+            self.send_response(204)
+            self.end_headers()
+            if self.path == "/api/v1/vmm.shutdown":
+                threading.Thread(target=self.server.shutdown, daemon=True).start()
+
+srv = UnixHTTPServer(api_sock, Handler)
+srv_ref = srv
+srv.serve_forever()
+`), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	repo := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr, err := sandbox.NewDefaultManager()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	st, err := mgr.Up(ctx, sandbox.UpOptions{
+		WorkDir:          repo,
+		KernelPath:       kernel,
+		BaseRootfsPath:   rootfs,
+		CloudHypervisor:  mockCH,
+		Virtiofsd:        mockVfsd,
+		WaitSSH:          true,
+		WaitTimeout:      5 * time.Second,
+		DisableNetDaemon: true,
+	})
+	if err != nil {
+		t.Fatalf("Up: %v", err)
+	}
+	defer func() { _ = mgr.Down(ctx, st.Name) }()
+
+	if _, err := mgr.Stop(ctx, st.Name, sandbox.StopOptions{GraceTimeout: 5 * time.Second}); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+
+	// Capture os.Stdin, os.Stdout, and os.Stderr around runDial.
+	inR, inW, _ := os.Pipe()
+	_ = inW.Close() // immediate EOF on stdin
+	outR, outW, _ := os.Pipe()
+	errR, errW, _ := os.Pipe()
+
+	origIn, origOut, origErr := os.Stdin, os.Stdout, os.Stderr
+	os.Stdin, os.Stdout, os.Stderr = inR, outW, errW
+	dialErr := runDial(ctx, []string{st.Name, "--port", "2222"})
+	_ = outW.Close()
+	_ = errW.Close()
+	os.Stdin, os.Stdout, os.Stderr = origIn, origOut, origErr
+
+	if dialErr != nil {
+		t.Fatalf("runDial on stopped sandbox: %v", dialErr)
+	}
+
+	var outBuf, errBuf bytes.Buffer
+	_, _ = outBuf.ReadFrom(outR)
+	_, _ = errBuf.ReadFrom(errR)
+
+	if outBuf.String() != "SSH-2.0-OpenSSH_Mock\r\n" {
+		t.Fatalf("expected pure SSH banner on stdout without notice pollution, got %q", outBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "[overstand] notice:") || !strings.Contains(errBuf.String(), "processes and /tmp state are gone") {
+		t.Fatalf("expected restart notice on stderr, got %q", errBuf.String())
 	}
 }
