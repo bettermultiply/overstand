@@ -27,9 +27,21 @@ else
 fi
 
 INSTALL_DIR="${INSTALL_DIR:-/usr/local/bin}"
-SUDO=""
+PKG_SUDO=""
 if [ "$(id -u)" -ne 0 ]; then
-  SUDO="sudo"
+  PKG_SUDO="sudo"
+fi
+
+# Only use sudo for INSTALL_DIR when the target directory is not writable by the current user.
+INSTALL_SUDO=""
+if [ "$(id -u)" -ne 0 ]; then
+  if [ -d "$INSTALL_DIR" ]; then
+    [ -w "$INSTALL_DIR" ] || INSTALL_SUDO="sudo"
+  else
+    if ! mkdir -p "$INSTALL_DIR" 2>/dev/null; then
+      INSTALL_SUDO="sudo"
+    fi
+  fi
 fi
 
 TMP_BIN=""
@@ -41,8 +53,8 @@ cleanup() {
 trap cleanup EXIT
 
 echo "==> Checking cloud-hypervisor (target ${CH_VERSION} for kernel $(uname -r))..."
-if ! command -v cloud-hypervisor >/dev/null 2>&1; then
-  if [ -z "${CH_VERSION_PINNED:-}" ] && command -v pacman >/dev/null 2>&1 && $SUDO pacman -Sy --needed --noconfirm cloud-hypervisor; then
+if ! command -v cloud-hypervisor >/dev/null 2>&1 && [ ! -x "${INSTALL_DIR}/cloud-hypervisor" ]; then
+  if [ -z "${CH_VERSION_PINNED:-}" ] && [ "$INSTALL_DIR" = "/usr/local/bin" ] && command -v pacman >/dev/null 2>&1 && $PKG_SUDO pacman -Sy --needed --noconfirm cloud-hypervisor; then
     echo "cloud-hypervisor installed via pacman: $(command -v cloud-hypervisor)"
   else
     BIN_NAME="cloud-hypervisor-static"
@@ -59,22 +71,23 @@ if ! command -v cloud-hypervisor >/dev/null 2>&1; then
       exit 1
     fi
     chmod +x "$TMP_BIN"
-    $SUDO install -m 0755 "$TMP_BIN" "${INSTALL_DIR}/cloud-hypervisor"
+    $INSTALL_SUDO mkdir -p "$INSTALL_DIR"
+    $INSTALL_SUDO install -m 0755 "$TMP_BIN" "${INSTALL_DIR}/cloud-hypervisor"
     rm -f "$TMP_BIN"
     TMP_BIN=""
   fi
 else
-  echo "cloud-hypervisor already installed: $(command -v cloud-hypervisor)"
+  echo "cloud-hypervisor already installed: $(command -v cloud-hypervisor || echo "${INSTALL_DIR}/cloud-hypervisor")"
 fi
 
 echo "==> Checking virtiofsd..."
 if ! command -v virtiofsd >/dev/null 2>&1 && [ ! -x /usr/libexec/virtiofsd ] && [ ! -x /usr/lib/virtiofsd ] && [ ! -x /usr/lib/qemu/virtiofsd ]; then
   if command -v apt-get >/dev/null 2>&1; then
-    $SUDO apt-get update && ($SUDO apt-get install -y virtiofsd || $SUDO apt-get install -y qemu-system-common)
+    $PKG_SUDO apt-get update && ($PKG_SUDO apt-get install -y virtiofsd || $PKG_SUDO apt-get install -y qemu-system-common)
   elif command -v pacman >/dev/null 2>&1; then
-    $SUDO pacman -Sy --noconfirm virtiofsd
+    $PKG_SUDO pacman -Sy --noconfirm virtiofsd
   elif command -v dnf >/dev/null 2>&1; then
-    $SUDO dnf install -y virtiofsd
+    $PKG_SUDO dnf install -y virtiofsd
   else
     echo "Please install 'virtiofsd' via your package manager or 'cargo install virtiofsd'." >&2
     exit 1

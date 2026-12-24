@@ -17,6 +17,8 @@ type UninstallOptions struct {
 	PurgeDeps      bool
 	BinaryPath     string    // path to overstand binary to remove (defaults to current executable)
 	InstallDir     string    // directory containing installed binaries (defaults to dir of BinaryPath)
+	ConfigDir      string    // optional config/credentials directory (~/.config/overstand) to remove unless KeepData
+	CacheDir       string    // optional cache directory (~/.cache/overstand) to remove
 	OpenCodePlugin string    // optional OpenCode plugin path to remove when PurgeDeps is true
 	ExtraRuntime   []string  // optional extra runtime directories to clean
 	TargetHome     string    // user home directory used for unsafe-path validation
@@ -24,8 +26,9 @@ type UninstallOptions struct {
 }
 
 // Uninstall removes overstand from the host: stops sandboxes, cleans managed
-// SSH config blocks, deletes runtime sockets, removes data (unless KeepData),
-// optionally removes dependencies (PurgeDeps), and deletes the overstand binary.
+// SSH config blocks, deletes runtime sockets and cache, removes data/config
+// (unless KeepData), optionally removes dependencies (PurgeDeps), and deletes
+// the overstand binary. Installed agent skills are intentionally left untouched.
 func (m *Manager) Uninstall(ctx context.Context, opts UninstallOptions) error {
 	out := opts.Out
 	if out == nil {
@@ -48,6 +51,14 @@ func (m *Manager) Uninstall(ctx context.Context, opts UninstallOptions) error {
 
 	if !opts.KeepData && isUnsafeUninstallPath(m.StateRoot, targetHome) {
 		return fmt.Errorf("refusing to remove unsafe OVERSTAND_HOME path: %s", m.StateRoot)
+	}
+	configDir := strings.TrimSpace(opts.ConfigDir)
+	if !opts.KeepData && configDir != "" && isUnsafeUninstallPath(configDir, targetHome) {
+		return fmt.Errorf("refusing to remove unsafe OVERSTAND_CONFIG_DIR path: %s", configDir)
+	}
+	cacheDir := strings.TrimSpace(opts.CacheDir)
+	if cacheDir != "" && isUnsafeUninstallPath(cacheDir, targetHome) {
+		return fmt.Errorf("refusing to remove unsafe OVERSTAND_CACHE_DIR path: %s", cacheDir)
 	}
 
 	// 1. Stop all running sandboxes and any background idle watchdog.
@@ -86,12 +97,27 @@ func (m *Manager) Uninstall(ctx context.Context, opts UninstallOptions) error {
 		}
 	}
 
-	// 4. Remove OVERSTAND_HOME unless --keep-data.
+	// 4. Remove cache directory (~/.cache/overstand).
+	if cacheDir != "" {
+		if err := safeRemoveDir(cacheDir, "OVERSTAND_CACHE_DIR", targetHome, opts.DryRun, logf); err != nil {
+			return err
+		}
+	}
+
+	// 5. Remove OVERSTAND_HOME and OVERSTAND_CONFIG_DIR unless --keep-data.
 	if opts.KeepData {
 		logf("Keeping OVERSTAND_HOME: %s", m.StateRoot)
+		if configDir != "" {
+			logf("Keeping OVERSTAND_CONFIG_DIR: %s", configDir)
+		}
 	} else {
 		if err := safeRemoveDir(m.StateRoot, "OVERSTAND_HOME", targetHome, opts.DryRun, logf); err != nil {
 			return err
+		}
+		if configDir != "" {
+			if err := safeRemoveDir(configDir, "OVERSTAND_CONFIG_DIR", targetHome, opts.DryRun, logf); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -109,7 +135,7 @@ func (m *Manager) Uninstall(ctx context.Context, opts UninstallOptions) error {
 		installDir = filepath.Dir(binPath)
 	}
 
-	// 5. Optional dependency cleanup.
+	// 6. Optional dependency cleanup.
 	if opts.PurgeDeps {
 		if installDir != "" {
 			chPath := filepath.Join(installDir, "cloud-hypervisor")
@@ -125,7 +151,7 @@ func (m *Manager) Uninstall(ctx context.Context, opts UninstallOptions) error {
 		logf("Note: system packages (virtiofsd, debootstrap, e2fsprogs) are package-managed; remove them manually with your package manager if no longer needed.")
 	}
 
-	// 6. Remove overstand binary last (Linux allows unlinking a running binary).
+	// 7. Remove overstand binary last (Linux allows unlinking a running binary).
 	if binPath != "" {
 		if err := removeFileMaybeSudo(binPath, "overstand binary", opts.DryRun, logf); err != nil {
 			return err
@@ -154,10 +180,29 @@ func isUnsafeUninstallPath(dir, targetHome string) bool {
 	if unsafe[clean] {
 		return true
 	}
-	if targetHome != "" && clean == filepath.Clean(targetHome) {
+	checkHome := func(home string) bool {
+		h := filepath.Clean(strings.TrimSpace(home))
+		if h == "" || h == "." {
+			return false
+		}
+		for _, protected := range []string{
+			h,
+			filepath.Join(h, ".config"),
+			filepath.Join(h, ".cache"),
+			filepath.Join(h, ".local"),
+			filepath.Join(h, ".local", "share"),
+			filepath.Join(h, ".ssh"),
+		} {
+			if clean == protected {
+				return true
+			}
+		}
+		return false
+	}
+	if checkHome(targetHome) {
 		return true
 	}
-	if curHome, err := os.UserHomeDir(); err == nil && curHome != "" && clean == filepath.Clean(curHome) {
+	if curHome, err := os.UserHomeDir(); err == nil && checkHome(curHome) {
 		return true
 	}
 	return false
