@@ -134,10 +134,10 @@ func (m *Manager) RemoveTemplate(name string) error {
 	return os.RemoveAll(dir)
 }
 
-// SaveTemplate snapshots a sandbox instance's rootfs.raw into an immutable
-// local template using CoW reflink cloning. If the sandbox is running, Stop
-// must be true so the guest filesystem is flushed (`sync`), /workspace overlay
-// upperdir is cleared, and the VM shuts down cleanly before copying ext4 state.
+// SaveTemplate snapshots a sandbox instance's rootfs.raw (or archived rootfs.raw.ost.zst)
+// into an immutable local template. If the sandbox is running, Stop must be true so the
+// guest filesystem is flushed (`sync`), /workspace overlay upperdir is cleared, and the
+// VM shuts down cleanly before copying ext4 state.
 func (m *Manager) SaveTemplate(ctx context.Context, opts SaveTemplateOptions) (*TemplateMeta, error) {
 	tplName := strings.TrimSpace(opts.TemplateName)
 	if !isValidName(tplName) {
@@ -159,11 +159,14 @@ func (m *Manager) SaveTemplate(ctx context.Context, opts SaveTemplateOptions) (*
 		return nil, err
 	}
 
-	if st.RootfsCopy == "" {
-		return nil, errors.New("sandbox state has no rootfs path")
-	}
-	if _, err := os.Stat(st.RootfsCopy); err != nil {
-		return nil, fmt.Errorf("sandbox rootfs %s not found: %w", st.RootfsCopy, err)
+	archived := isArchivedState(st)
+	if !archived {
+		if st.RootfsCopy == "" {
+			return nil, errors.New("sandbox state has no rootfs path")
+		}
+		if _, err := os.Stat(st.RootfsCopy); err != nil {
+			return nil, fmt.Errorf("sandbox rootfs %s not found: %w", st.RootfsCopy, err)
+		}
 	}
 
 	if processAlive(st.CHPID) {
@@ -182,8 +185,14 @@ func (m *Manager) SaveTemplate(ctx context.Context, opts SaveTemplateOptions) (*
 
 	dstRootfs := filepath.Join(tplDir, "rootfs.raw")
 	_ = os.Chmod(dstRootfs, 0o600)
-	if err := CloneDiskReflink(st.RootfsCopy, dstRootfs); err != nil {
-		return nil, fmt.Errorf("clone sandbox disk to template %q: %w", tplName, err)
+	if archived {
+		if _, err := RestoreSparseZstd(ctx, st.RootfsArchive, dstRootfs); err != nil {
+			return nil, fmt.Errorf("decompress archived sandbox disk to template %q: %w", tplName, err)
+		}
+	} else {
+		if err := CloneDiskReflink(st.RootfsCopy, dstRootfs); err != nil {
+			return nil, fmt.Errorf("clone sandbox disk to template %q: %w", tplName, err)
+		}
 	}
 	// Mark template disk read-only to protect it from accidental edits.
 	if err := os.Chmod(dstRootfs, 0o444); err != nil {

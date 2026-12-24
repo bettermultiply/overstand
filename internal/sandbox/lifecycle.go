@@ -16,7 +16,10 @@ import (
 	"github.com/bettermultiply/overstand/internal/vsock"
 )
 
-const DefaultStopTimeout = 10 * time.Second
+const (
+	DefaultStopTimeout = 10 * time.Second
+	DefaultZstdLevel   = 3
+)
 
 // StopOptions configures gracefully stopping a running sandbox while preserving its disk.
 type StopOptions struct {
@@ -29,7 +32,22 @@ type StopResult struct {
 	AlreadyStopped bool
 }
 
-// WakeOptions configures restarting a stopped sandbox instance from its preserved disk.
+// ArchiveOptions configures compressing a sandbox's disk into sparse zstd storage.
+type ArchiveOptions struct {
+	GraceTimeout  time.Duration
+	StopIfRunning bool // gracefully stop first if currently running
+	ZstdLevel     int  // zstd compression level (default: 3)
+}
+
+// ArchiveResult describes the outcome of archiving a sandbox instance.
+type ArchiveResult struct {
+	Instance        *InstanceState
+	AlreadyArchived bool
+	WasRunning      bool
+	Stats           SparseArchiveStats
+}
+
+// WakeOptions configures restarting a stopped or archived sandbox instance from its preserved disk.
 type WakeOptions struct {
 	Session          *SessionContext
 	UpdateSession    bool
@@ -50,10 +68,26 @@ func (m *Manager) lockFile(name string) string {
 	return filepath.Join(m.StateRoot, "locks", name+".lock")
 }
 
+func fileExists(path string) bool {
+	if path == "" {
+		return false
+	}
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir()
+}
+
+func isArchivedState(st *InstanceState) bool {
+	return st != nil &&
+		!processAlive(st.CHPID) &&
+		st.ArchivedAt != nil &&
+		st.RootfsArchive != "" &&
+		fileExists(st.RootfsArchive)
+}
+
 // bootInstance spawns virtiofsd + cloud-hypervisor (+ optional net-daemon) for an initialized
 // InstanceState whose RootfsCopy already exists on disk.
 // When preserveOverlay is true, `overstand.preserve_overlay=1` is passed on the guest kernel
-// cmdline so standd keeps `/workspace` OverlayFS upperdir changes across stop/restart cycles.
+// cmdline so standd keeps `/workspace` OverlayFS upperdir changes across stop/archive/restart cycles.
 // On error, bootInstance stops any processes it spawned and cleans RuntimeDir, while leaving
 // InstanceDir and RootfsCopy untouched so a wake failure never destroys a preserved disk.
 func (m *Manager) bootInstance(
@@ -221,6 +255,7 @@ func (m *Manager) bootInstance(
 	}
 
 	st.StoppedAt = nil
+	st.ArchivedAt = nil
 	st.NetPID = 0
 
 	// 4. Persist state.json and ensure canonical `Host overstand *.overstand` in ~/.ssh/config.
@@ -265,8 +300,10 @@ func (m *Manager) bootInstance(
 }
 
 // EnsureRunning guarantees that the named sandbox instance is booted and SSH-ready.
-// If the sandbox was stopped, EnsureRunning restarts it from its preserved RootfsCopy
-// (with `overstand.preserve_overlay=1`) and sets `st.RestartedFrom = "stopped"`.
+//   - If the sandbox was archived, EnsureRunning sparsely decompresses RootfsArchive -> RootfsCopy,
+//     boots with `overstand.preserve_overlay=1`, and sets `st.RestartedFrom = "archived"`.
+//   - If the sandbox was stopped, EnsureRunning boots RootfsCopy with `overstand.preserve_overlay=1`
+//     and sets `st.RestartedFrom = "stopped"`.
 func (m *Manager) EnsureRunning(ctx context.Context, nameOrHost string, opts WakeOptions) (*InstanceState, error) {
 	initial, err := m.LoadState(nameOrHost)
 	if err != nil {
@@ -321,6 +358,29 @@ func (m *Manager) EnsureRunning(ctx context.Context, nameOrHost string, opts Wak
 		terminatePID(st.NetPID, 500*time.Millisecond)
 		terminatePID(st.VirtiofsdPID, 500*time.Millisecond)
 
+		wakeSource := "stopped"
+		if isArchivedState(st) || (st.RootfsArchive != "" && fileExists(st.RootfsArchive) && !fileExists(st.RootfsCopy)) {
+			wakeSource = "archived"
+			if st.RootfsCopy == "" {
+				st.RootfsCopy = filepath.Join(st.InstanceDir, "rootfs.raw")
+			}
+			archivePath := st.RootfsArchive
+			if _, err := RestoreSparseZstd(ctx, archivePath, st.RootfsCopy); err != nil {
+				return fmt.Errorf("restore archived disk for sandbox %q: %w", st.Name, err)
+			}
+			// Commit decompressed stopped state before unlinking archive or booting VM, so any
+			// transient boot error (e.g. busy host port) leaves a valid stopped disk on disk.
+			st.ArchivedAt = nil
+			st.ArchiveBytes = 0
+			st.RootfsArchive = ""
+			if err := m.saveState(st); err != nil {
+				return err
+			}
+			if archivePath != st.RootfsCopy {
+				_ = os.Remove(archivePath)
+			}
+		}
+
 		if opts.UpdateSession && opts.Session != nil {
 			st.SessionKey = opts.Session.SessionKey
 			st.SessionSource = opts.Session.SessionSource
@@ -368,7 +428,7 @@ func (m *Manager) EnsureRunning(ctx context.Context, nameOrHost string, opts Wak
 		if err := m.bootInstance(ctx, st, true, opts.WaitSSH, opts.WaitTimeout, opts.DisableNetDaemon); err != nil {
 			return err
 		}
-		st.RestartedFrom = "stopped"
+		st.RestartedFrom = wakeSource
 		result = st
 		return nil
 	})
@@ -397,6 +457,18 @@ func (m *Manager) Stop(ctx context.Context, nameOrHost string, opts StopOptions)
 		st, err := m.loadStateByName(name)
 		if err != nil {
 			return err
+		}
+
+		// Preserve archived state if already archived.
+		if isArchivedState(st) {
+			if st.RuntimeDir != "" {
+				_ = os.RemoveAll(st.RuntimeDir)
+			}
+			res = &StopResult{
+				Instance:       st,
+				AlreadyStopped: true,
+			}
+			return nil
 		}
 
 		wasRunning := processAlive(st.CHPID)
@@ -452,6 +524,136 @@ func (m *Manager) StopAll(ctx context.Context, opts StopOptions) (int, error) {
 		}
 	}
 	return stoppedCount, nil
+}
+
+// Archive compresses a sandbox's raw ext4 disk into a sparse-preserving zstd archive
+// (`rootfs.raw.ost.zst`) and removes the uncompressed `rootfs.raw`.
+// If the sandbox is running and opts.StopIfRunning is true, Archive gracefully shuts it down first.
+func (m *Manager) Archive(ctx context.Context, nameOrHost string, opts ArchiveOptions) (*ArchiveResult, error) {
+	initial, err := m.LoadState(nameOrHost)
+	if err != nil {
+		return nil, err
+	}
+	name := initial.Name
+	grace := opts.GraceTimeout
+	if grace <= 0 {
+		grace = DefaultStopTimeout
+	}
+	level := opts.ZstdLevel
+	if level <= 0 {
+		level = DefaultZstdLevel
+	}
+
+	var res *ArchiveResult
+	err = withInstanceLock(m.lockFile(name), func() error {
+		st, err := m.loadStateByName(name)
+		if err != nil {
+			return err
+		}
+
+		if isArchivedState(st) {
+			if st.RootfsCopy != "" && st.RootfsCopy != st.RootfsArchive {
+				_ = os.Remove(st.RootfsCopy)
+			}
+			res = &ArchiveResult{
+				Instance:        st,
+				AlreadyArchived: true,
+				Stats: SparseArchiveStats{
+					LogicalBytes: st.LogicalDiskBytes,
+					ArchiveBytes: st.ArchiveBytes,
+				},
+			}
+			return nil
+		}
+
+		wasRunning := processAlive(st.CHPID)
+		if wasRunning {
+			if !opts.StopIfRunning {
+				return fmt.Errorf("sandbox %q (%s) is currently running; stop it first (`overstand stop`) or pass `--stop`", st.Name, st.WorkDir)
+			}
+			m.gracefulShutdownProcesses(ctx, st, grace)
+			if st.RuntimeDir != "" {
+				_ = os.RemoveAll(st.RuntimeDir)
+			}
+			st.CHPID = 0
+			st.VirtiofsdPID = 0
+			st.NetPID = 0
+			now := time.Now().UTC()
+			st.StoppedAt = &now
+			if err := m.saveState(st); err != nil {
+				return err
+			}
+		} else {
+			terminatePID(st.NetPID, 500*time.Millisecond)
+			terminatePID(st.VirtiofsdPID, 500*time.Millisecond)
+			if st.RuntimeDir != "" {
+				_ = os.RemoveAll(st.RuntimeDir)
+			}
+			st.CHPID = 0
+			st.VirtiofsdPID = 0
+			st.NetPID = 0
+		}
+
+		if st.RootfsCopy == "" || !fileExists(st.RootfsCopy) {
+			return fmt.Errorf("sandbox %q disk %s not found", st.Name, st.RootfsCopy)
+		}
+
+		archivePath := st.RootfsCopy + ".ost.zst"
+		stats, err := ArchiveSparseZstd(ctx, st.RootfsCopy, archivePath, level)
+		if err != nil {
+			return fmt.Errorf("archive sandbox %q disk: %w", st.Name, err)
+		}
+
+		now := time.Now().UTC()
+		if st.StoppedAt == nil {
+			st.StoppedAt = &now
+		}
+		st.RootfsArchive = archivePath
+		st.ArchivedAt = &now
+		st.ArchiveBytes = stats.ArchiveBytes
+		st.LogicalDiskBytes = stats.LogicalBytes
+		if err := m.saveState(st); err != nil {
+			_ = os.Remove(archivePath)
+			return err
+		}
+
+		_ = os.Remove(st.RootfsCopy)
+		res = &ArchiveResult{
+			Instance:   st,
+			WasRunning: wasRunning,
+			Stats:      *stats,
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
+// ArchiveAll compresses all stopped sandboxes (and running sandboxes when opts.StopIfRunning is true).
+func (m *Manager) ArchiveAll(ctx context.Context, opts ArchiveOptions) ([]*ArchiveResult, error) {
+	items, err := m.List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var results []*ArchiveResult
+	for _, it := range items {
+		if it.Status == "archived" {
+			continue
+		}
+		if it.Status == "running" && !opts.StopIfRunning {
+			continue
+		}
+		r, err := m.Archive(ctx, it.Name, opts)
+		if err != nil {
+			return results, err
+		}
+		if !r.AlreadyArchived {
+			results = append(results, r)
+		}
+	}
+	return results, nil
 }
 
 // gracefulShutdownProcesses triggers a clean guest OS poweroff while keeping virtiofsd
@@ -541,7 +743,7 @@ func (m *Manager) trySSHGuestPoweroff(ctx context.Context, st *InstanceState) {
 	sshCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	proxyCmd := fmt.Sprintf("%q dial %s --port %d --no-wake", exe, st.Name, st.SSHVsockPort)
-	remoteCmd := "sync; (sleep 0.05; systemctl poweroff --no-wall 2>/dev/null || poweroff 2>/dev/null || poweroff -f) >/dev/null 2>&1 &"
+	remoteCmd := "fstrim / 2>/dev/null || true; sync; (sleep 0.05; systemctl poweroff --no-wall 2>/dev/null || poweroff 2>/dev/null || poweroff -f) >/dev/null 2>&1 &"
 	_ = exec.CommandContext(
 		sshCtx,
 		"ssh",

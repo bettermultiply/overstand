@@ -12,7 +12,7 @@ This skill defines **how** to use `overstand` when you or the user choose to run
 ## Semantics & Usage Contract
 
 1. **Zero-name session routing**:
-   - Use bare `overstand up`, `ssh overstand "..."`, `overstand stop`, `overstand logs`, and `overstand down`.
+   - Use bare `overstand up`, `ssh overstand "..."`, `overstand stop`, `overstand archive`, `overstand logs`, and `overstand down`.
    - `overstand` automatically binds and routes your sandbox by agent session (`PI_SESSION_ID`, `CODEX_THREAD_ID`, `CLAUDE_CODE_SESSION_ID`, `OVERSTAND_SESSION`, or Linux process ancestry) and working directory — even when multiple agents run concurrently in the same repository.
    - Do not pass `--name` or invent `<name>.overstand` hostnames unless explicitly requested.
 2. **Standard SSH (`ssh overstand`)**:
@@ -21,9 +21,10 @@ This skill defines **how** to use `overstand` when you or the user choose to run
 3. **One-way filesystem isolation (`/workspace`)**:
    - The host working directory is mounted read-only via `virtio-fs` and layered with a writable guest `OverlayFS` at `/workspace`.
    - Writes or deletions inside `/workspace` stay inside the VM and never modify host files. Any edits intended to persist in the host repository must be written on the host.
-4. **Stop, auto-wake, and process reset notice**:
-   - `overstand stop` gracefully powers off the sandbox VM to free RAM while preserving its disk and `/workspace` OverlayFS edits (`overstand down` destroys the sandbox and deletes its disk).
-   - Connecting via `ssh overstand "..."` or running `overstand up` on a `stopped` sandbox automatically restarts it and prints an explicit notice (`[overstand] notice: sandbox ... restarted ...`) indicating that disk and `/workspace` changes were preserved, while previous in-memory processes and `/tmp` state are gone. Whenever you see this restart notice, re-start any required background processes or regenerate `/tmp` scratch files.
+4. **Stop, archive, auto-wake, and process reset notice**:
+   - `overstand stop` gracefully powers off the sandbox VM to free RAM while preserving its disk and `/workspace` OverlayFS edits.
+   - `overstand archive` gracefully stops (if running) and compresses the sandbox disk using sparse-preserving `zstd` (`overstand down` destroys the sandbox and deletes its disk).
+   - Connecting via `ssh overstand "..."` or running `overstand up` on a `stopped` or `archived` sandbox automatically decompresses/restarts it and prints an explicit notice (`[overstand] notice: sandbox ... restarted from stopped|archived state ...`) indicating that disk and `/workspace` changes were preserved, while previous in-memory processes and `/tmp` state are gone. Whenever you see this restart notice, re-start any required background processes or regenerate `/tmp` scratch files.
 5. **Setup error handling**:
    - If `overstand up` fails due to missing host prerequisites (`/dev/kvm`, `cloud-hypervisor`, `virtiofsd`, or base guest image), run `overstand doctor --json` **once** and report the failed checks and remediation commands to the user.
    - Do not loop-retry, and do not silently run a sandbox-intended command on the host without informing the user.
@@ -37,11 +38,12 @@ overstand up
 overstand up --image go -p 8080:8080
 overstand up --net none
 
-# 2. Run commands inside the sandbox (auto-wakes if stopped)
+# 2. Run commands inside the sandbox (auto-wakes if stopped or archived)
 ssh overstand "make test"
 
-# 3. Stop (free RAM, keep disk), inspect logs, or destroy when done
+# 3. Stop (free RAM), archive (sparse zstd disk compression), inspect logs, or destroy
 overstand stop
+overstand archive
 overstand logs
 overstand down
 ```

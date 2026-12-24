@@ -1,9 +1,11 @@
 package sandbox
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -259,5 +261,139 @@ func TestStoppedSandboxMultiSessionIsolation(t *testing.T) {
 	gotDisk1, _ := os.ReadFile(st1Woken.RootfsCopy)
 	if string(gotDisk1) != "agent-1-private-work" {
 		t.Fatalf("agent-1 disk corrupted: %q", string(gotDisk1))
+	}
+}
+
+func TestArchiveAndAutoWakePreservesSparsityAndReportsArchivedNotice(t *testing.T) {
+	tmp, kernel, rootfs, mockCH, mockVirtiofsd, mgr := setupMockHarness(t)
+
+	repo := filepath.Join(tmp, "proj-archive")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+
+	st, err := mgr.Up(ctx, UpOptions{
+		WorkDir:          repo,
+		KernelPath:       kernel,
+		BaseRootfsPath:   rootfs,
+		CloudHypervisor:  mockCH,
+		Virtiofsd:        mockVirtiofsd,
+		OverstandBin:     "/usr/local/bin/overstand",
+		WaitSSH:          true,
+		WaitTimeout:      5 * time.Second,
+		DisableNetDaemon: true,
+	})
+	if err != nil {
+		t.Fatalf("Up: %v", err)
+	}
+	defer func() { _, _ = mgr.DownAll(ctx) }()
+
+	// Replace RootfsCopy with a 32 MiB sparse disk containing 512 KiB non-zero payload
+	// and 4 MiB dense zero blocks to test end-to-end sparse archival & wake.
+	const logicalBytes = 32 * 1024 * 1024
+	f, err := os.OpenFile(st.RootfsCopy, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(logicalBytes); err != nil {
+		t.Fatal(err)
+	}
+	payload := bytes.Repeat([]byte("overstand-overlay-upper-file-content!"), 14000) // ~518 KiB
+	if _, err := f.WriteAt(payload, 8*1024*1024); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt(make([]byte, 4*1024*1024), 12*1024*1024); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	wantSHA := fileSHA256(t, st.RootfsCopy)
+
+	// 1. Archive directly from running state (StopIfRunning=true gracefully stops first).
+	archRes, err := mgr.Archive(ctx, st.Name, ArchiveOptions{
+		GraceTimeout:  5 * time.Second,
+		StopIfRunning: true,
+		ZstdLevel:     3,
+	})
+	if err != nil {
+		t.Fatalf("Archive: %v", err)
+	}
+	if !archRes.WasRunning || archRes.AlreadyArchived {
+		t.Fatalf("unexpected ArchiveResult: %+v", archRes)
+	}
+	if _, err := os.Stat(st.RootfsCopy); !os.IsNotExist(err) {
+		t.Fatalf("expected uncompressed RootfsCopy removed after Archive, err=%v", err)
+	}
+	if !fileExists(archRes.Instance.RootfsArchive) {
+		t.Fatalf("expected archive file at %s", archRes.Instance.RootfsArchive)
+	}
+
+	// List must report status="archived".
+	items, err := mgr.List(ctx)
+	if err != nil || len(items) != 1 || items[0].Status != "archived" {
+		t.Fatalf("expected status=\"archived\" in List, got %+v (err=%v)", items, err)
+	}
+
+	// Calling Stop on an archived sandbox must keep it in "archived" state.
+	stopRes, err := mgr.Stop(ctx, st.Name, StopOptions{GraceTimeout: 2 * time.Second})
+	if err != nil || !stopRes.AlreadyStopped {
+		t.Fatalf("expected Stop on archived sandbox to report AlreadyStopped, got %+v (err=%v)", stopRes, err)
+	}
+	itemsAfterStop, _ := mgr.List(ctx)
+	if len(itemsAfterStop) != 1 || itemsAfterStop[0].Status != "archived" {
+		t.Fatalf("expected archived status preserved after Stop, got %+v", itemsAfterStop)
+	}
+
+	// 2. Wake from archived via EnsureRunning -> decompresses sparsely, deletes archive, boots with preserve_overlay=1.
+	woken, err := mgr.EnsureRunning(ctx, st.Name, WakeOptions{
+		WaitSSH:          true,
+		WaitTimeout:      5 * time.Second,
+		DisableNetDaemon: true,
+	})
+	if err != nil {
+		t.Fatalf("EnsureRunning from archived: %v", err)
+	}
+	if woken.RestartedFrom != "archived" {
+		t.Fatalf("expected RestartedFrom=\"archived\", got %q", woken.RestartedFrom)
+	}
+	notice := RestartNoticeText(woken.Name, woken.RestartedFrom)
+	if !strings.Contains(notice, "restarted from archived state") {
+		t.Fatalf("expected archived restart notice, got %q", notice)
+	}
+	if fileExists(archRes.Instance.RootfsArchive) {
+		t.Fatalf("expected archive file removed after successful wake")
+	}
+
+	// Verify restored disk is bit-for-bit identical AND physically sparse on Linux.
+	if gotSHA := fileSHA256(t, woken.RootfsCopy); gotSHA != wantSHA {
+		t.Fatalf("restored disk SHA-256 mismatch after wake from archived")
+	}
+	if runtime.GOOS == "linux" {
+		info, err := os.Stat(woken.RootfsCopy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if alloc := fileAllocatedBytes(info); alloc > 2*1024*1024 {
+			t.Fatalf("expected restored 32 MiB disk to remain sparse (<2 MiB allocated), got %d bytes", alloc)
+		}
+	}
+
+	// 3. Archive again and verify SaveTemplate works directly from archived state!
+	if _, err := mgr.Archive(ctx, woken.Name, ArchiveOptions{StopIfRunning: true}); err != nil {
+		t.Fatalf("second Archive: %v", err)
+	}
+	tplMeta, err := mgr.SaveTemplate(ctx, SaveTemplateOptions{
+		InstanceName: woken.Name,
+		TemplateName: "from-archive",
+	})
+	if err != nil {
+		t.Fatalf("SaveTemplate from archived sandbox: %v", err)
+	}
+	if gotTplSHA := fileSHA256(t, tplMeta.RootfsPath); gotTplSHA != wantSHA {
+		t.Fatalf("template saved from archived sandbox had mismatched SHA-256")
 	}
 }

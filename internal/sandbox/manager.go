@@ -52,6 +52,9 @@ type InstanceState struct {
 	InstanceDir        string                 `json:"instance_dir"`
 	RuntimeDir         string                 `json:"runtime_dir"`
 	RootfsCopy         string                 `json:"rootfs_copy"`
+	RootfsArchive      string                 `json:"rootfs_archive,omitempty"`
+	ArchiveBytes       int64                  `json:"archive_bytes,omitempty"`
+	LogicalDiskBytes   int64                  `json:"logical_disk_bytes,omitempty"`
 	KernelPath         string                 `json:"kernel_path"`
 	InitramfsPath      string                 `json:"initramfs_path,omitempty"`
 	APISocket          string                 `json:"api_socket"`
@@ -66,6 +69,7 @@ type InstanceState struct {
 	NetPID             int                    `json:"net_pid,omitempty"`
 	CreatedAt          time.Time              `json:"created_at"`
 	StoppedAt          *time.Time             `json:"stopped_at,omitempty"`
+	ArchivedAt         *time.Time             `json:"archived_at,omitempty"`
 	ReusedExisting     bool                   `json:"-"`
 	RestartedFrom      string                 `json:"-"`
 }
@@ -73,7 +77,7 @@ type InstanceState struct {
 // InstanceStatus enriches InstanceState with live runtime status.
 type InstanceStatus struct {
 	InstanceState
-	Status  string `json:"status"` // running | stopped
+	Status  string `json:"status"` // running | stopped | archived
 	VMState string `json:"vm_state,omitempty"`
 }
 
@@ -292,8 +296,8 @@ func (m *Manager) LoadState(nameOrHost string) (*InstanceState, error) {
 // injects SSH access, and waits until ready.
 //   - If a healthy sandbox with the resolved name is already running for WorkDir and
 //     opts.Recreate is false, Up is idempotent and returns the existing instance.
-//   - If a stopped sandbox exists for WorkDir and opts.Recreate is false, Up wakes it
-//     from its preserved disk (`st.RestartedFrom = "stopped"`).
+//   - If a stopped or archived sandbox exists for WorkDir and opts.Recreate is false,
+//     Up wakes it from its preserved disk (`st.RestartedFrom = "stopped"` or `"archived"`).
 //   - Pass opts.Name or opts.NewInstance=true to run multiple parallel sandboxes for the same WorkDir.
 func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error) {
 	if opts.WorkDir == "" {
@@ -361,7 +365,7 @@ func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error
 		opts.WaitTimeout = 30 * time.Second
 	}
 
-	// Reuse running sandbox or wake stopped sandbox when bound to the same WorkDir and --recreate is false.
+	// Reuse running sandbox or wake stopped/archived sandbox when bound to the same WorkDir and --recreate is false.
 	if existing, err := m.LoadState(name); err == nil {
 		if !opts.Recreate && existing.WorkDir == absWorkDir {
 			_ = m.EnsureSSHConfig(opts.OverstandBin)
@@ -718,6 +722,8 @@ func (m *Manager) List(ctx context.Context) ([]InstanceStatus, error) {
 				status.VMState = info.State
 			}
 			cancel()
+		} else if isArchivedState(st) {
+			status.Status = "archived"
 		}
 		out = append(out, status)
 	}
@@ -989,14 +995,14 @@ func looksLikeImagePath(s string) bool {
 }
 
 // resolveUpInstanceName picks the sandbox name for an unnamed `overstand up`:
-//  1. If a running or stopped sandbox for absWorkDir belongs to callerSession, reuse/wake its name.
-//  2. If the default directory name is free, owned by the same session, or stopped with no live owner
+//  1. If a running, stopped, or archived sandbox for absWorkDir belongs to callerSession, reuse/wake its name.
+//  2. If the default directory name is free, owned by the same session, or inactive with no live owner
 //     and no conflicting explicit SessionKey, use it.
-//  3. If the default directory name is owned by another session (running or stopped),
+//  3. If the default directory name is owned by another session (running, stopped, or archived),
 //     allocate a fresh non-colliding name so parallel agent sessions never clobber each other's disk.
 func (m *Manager) resolveUpInstanceName(ctx context.Context, absWorkDir string, callerSession SessionContext) string {
 	if items, err := m.List(ctx); err == nil {
-		var stoppedMatch string
+		var inactiveMatch string
 		for _, it := range items {
 			wd := it.WorkDir
 			if canonWD, err := CanonicalDir(wd); err == nil {
@@ -1011,12 +1017,12 @@ func (m *Manager) resolveUpInstanceName(ctx context.Context, absWorkDir string, 
 			if it.Status == "running" {
 				return it.Name
 			}
-			if stoppedMatch == "" {
-				stoppedMatch = it.Name
+			if inactiveMatch == "" {
+				inactiveMatch = it.Name
 			}
 		}
-		if stoppedMatch != "" {
-			return stoppedMatch
+		if inactiveMatch != "" {
+			return inactiveMatch
 		}
 	}
 
@@ -1039,7 +1045,7 @@ func canClaimExistingDefault(caller SessionContext, existing *InstanceState) boo
 	if processAlive(existing.CHPID) {
 		return false
 	}
-	// Existing sandbox is stopped: never hijack a stopped disk bound to an explicit session key
+	// Existing sandbox is stopped or archived: never hijack a disk bound to an explicit session key
 	// (such as another `pi` / `codex` / `claude` session) or to a still-alive terminal/agent process.
 	if existing.SessionKey != "" && existing.SessionKey != caller.SessionKey {
 		return false

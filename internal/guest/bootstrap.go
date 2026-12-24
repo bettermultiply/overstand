@@ -255,12 +255,14 @@ func ServeLifecycleControl(ctrlPort uint32, triggerPoweroff func()) (io.Closer, 
 	return ln, nil
 }
 
-// TriggerGracefulPoweroff flushes filesystem buffers and initiates a clean OS shutdown
-// asynchronously so the control vsock reply reaches the host before teardown completes.
+// TriggerGracefulPoweroff trims unused guest blocks (best-effort), flushes filesystem
+// buffers, and initiates a clean OS shutdown asynchronously so the control vsock reply
+// reaches the host before teardown completes.
 func TriggerGracefulPoweroff() {
 	_ = exec.Command("sync").Run()
 	go func() {
 		time.Sleep(50 * time.Millisecond)
+		_ = exec.Command("fstrim", "/").Run()
 		_ = exec.Command("sync").Run()
 		if err := exec.Command("systemctl", "poweroff", "--no-wall").Run(); err == nil {
 			return
