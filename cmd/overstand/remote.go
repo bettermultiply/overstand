@@ -1260,6 +1260,7 @@ type parsedRemoteUpArgs struct {
 	localWorkDir string
 	noSync       bool
 	syncAll      bool
+	excludes     []string
 	passThrough  []string
 }
 
@@ -1280,6 +1281,25 @@ func parseRemoteUpArgs(args []string) parsedRemoteUpArgs {
 			out.noSync = true
 		case a == "--sync-all" || a == "-sync-all":
 			out.syncAll = true
+		case a == "-x" || a == "--exclude" || a == "-exclude":
+			if i+1 < len(args) {
+				i++
+				if v := strings.TrimSpace(args[i]); v != "" {
+					out.excludes = append(out.excludes, v)
+				}
+			}
+		case strings.HasPrefix(a, "-x="):
+			if v := strings.TrimSpace(strings.TrimPrefix(a, "-x=")); v != "" {
+				out.excludes = append(out.excludes, v)
+			}
+		case strings.HasPrefix(a, "--exclude="):
+			if v := strings.TrimSpace(strings.TrimPrefix(a, "--exclude=")); v != "" {
+				out.excludes = append(out.excludes, v)
+			}
+		case strings.HasPrefix(a, "-exclude="):
+			if v := strings.TrimSpace(strings.TrimPrefix(a, "-exclude=")); v != "" {
+				out.excludes = append(out.excludes, v)
+			}
 		case a == "--work-dir" || a == "-work-dir":
 			if i+1 < len(args) {
 				i++
@@ -1327,8 +1347,9 @@ func runRemoteUp(ctx context.Context, mgr *sandbox.Manager, target remote.Target
 			canonLocalDir = c
 		}
 		slot, revID, err := remote.SyncWorkspace(ctx, target, localDir, remote.SyncOptions{
-			NoSync:  parsed.noSync,
-			SyncAll: parsed.syncAll,
+			NoSync:   parsed.noSync,
+			SyncAll:  parsed.syncAll,
+			Excludes: parsed.excludes,
 		})
 		if err != nil {
 			return err

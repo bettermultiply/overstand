@@ -619,3 +619,63 @@ sys.exit(0)
 	}
 }
 
+func TestParseRemoteUpArgsAndExcludeHelp(t *testing.T) {
+	parsed := parseRemoteUpArgs([]string{
+		"./myrepo",
+		"-x", ".git",
+		"--exclude", "data/weights.bin",
+		"--exclude=tmp/",
+		"-x=*.iso",
+		"--sync-all",
+		"--image", "go",
+	})
+	if parsed.localWorkDir != "./myrepo" {
+		t.Fatalf("localWorkDir = %q, want ./myrepo", parsed.localWorkDir)
+	}
+	if !parsed.syncAll {
+		t.Fatal("expected syncAll=true")
+	}
+	wantExcludes := []string{".git", "data/weights.bin", "tmp/", "*.iso"}
+	if !reflect.DeepEqual(parsed.excludes, wantExcludes) {
+		t.Fatalf("excludes = %v, want %v", parsed.excludes, wantExcludes)
+	}
+	wantPass := []string{"--image", "go"}
+	if !reflect.DeepEqual(parsed.passThrough, wantPass) {
+		t.Fatalf("passThrough = %v, want %v", parsed.passThrough, wantPass)
+	}
+
+	captureStdout := func(fn func()) string {
+		r, w, _ := os.Pipe()
+		orig := os.Stdout
+		os.Stdout = w
+		fn()
+		_ = w.Close()
+		os.Stdout = orig
+		var buf bytes.Buffer
+		_, _ = buf.ReadFrom(r)
+		return buf.String()
+	}
+
+	upHelp := captureStdout(func() {
+		if err := runUp(context.Background(), []string{"--help"}); !errors.Is(err, flag.ErrHelp) {
+			t.Fatalf("expected flag.ErrHelp from up --help, got %v", err)
+		}
+	})
+	for _, want := range []string{"-x, --exclude", ".overstandignore"} {
+		if !strings.Contains(upHelp, want) {
+			t.Fatalf("expected up --help to mention %q, got:\n%s", want, upHelp)
+		}
+	}
+
+	agentHelp := captureStdout(func() {
+		if err := runAgentExec(context.Background(), []string{"--help"}); err != nil {
+			t.Fatalf("agent run --help returned error: %v", err)
+		}
+	})
+	for _, want := range []string{"-x, --exclude", ".overstandignore"} {
+		if !strings.Contains(agentHelp, want) {
+			t.Fatalf("expected agent run --help to mention %q, got:\n%s", want, agentHelp)
+		}
+	}
+}
+

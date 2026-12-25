@@ -462,3 +462,80 @@ func TestWorkspaceSnapshotsEqual(t *testing.T) {
 		t.Fatal("snapshot with modified file must not be equal")
 	}
 }
+
+func TestWorkspaceStagingResumeAndAutoCleanupOnCommit(t *testing.T) {
+	root := t.TempDir()
+	mgr := &Manager{
+		StateRoot:     filepath.Join(root, "state"),
+		SocketRoot:    filepath.Join(root, "run"),
+		SSHConfigPath: filepath.Join(root, "ssh_config"),
+	}
+
+	slot := DeriveWorkspaceSlot("c-resume", "/Users/dev/bigrepo")
+	slotDir := filepath.Join(mgr.WorkspacesRoot(), slot)
+	revsDir := filepath.Join(slotDir, "revs")
+	if err := os.MkdirAll(revsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Older non-empty abandoned staging dir (>5s old).
+	oldStaging := filepath.Join(revsDir, ".staging-rev-100-1")
+	if err := os.MkdirAll(oldStaging, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(oldStaging, "part.bin"), []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	oldTime := time.Now().Add(-30 * time.Second)
+	if err := os.Chtimes(oldStaging, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+
+	// Newer non-empty interrupted staging dir (>5s old, but newer than oldStaging).
+	recentStaging := filepath.Join(revsDir, ".staging-rev-200-1")
+	if err := os.MkdirAll(recentStaging, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(recentStaging, "part.bin"), []byte("recent"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	recentTime := time.Now().Add(-10 * time.Second)
+	if err := os.Chtimes(recentStaging, recentTime, recentTime); err != nil {
+		t.Fatal(err)
+	}
+
+	// Fresh empty staging dir (simulating concurrent prepare; must NOT be reused or cleaned up).
+	emptyFreshStaging := filepath.Join(revsDir, ".staging-rev-300-1")
+	if err := os.MkdirAll(emptyFreshStaging, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Prepare next staging dir with NO `current` symlink yet.
+	st, err := mgr.PrepareWorkspaceStaging(slot)
+	if err != nil {
+		t.Fatalf("PrepareWorkspaceStaging: %v", err)
+	}
+	if st.CurrentPath != "" {
+		t.Fatalf("expected empty CurrentPath, got %q", st.CurrentPath)
+	}
+	if len(st.LinkDestPaths) != 1 || filepath.Clean(st.LinkDestPaths[0]) != filepath.Clean(recentStaging) {
+		t.Fatalf("expected LinkDestPaths=[%q], got %v", recentStaging, st.LinkDestPaths)
+	}
+
+	// Commit succeeds and should remove oldStaging & recentStaging (>5s old) while preserving emptyFreshStaging (<5s old).
+	if err := os.WriteFile(filepath.Join(st.StagingPath, "done.txt"), []byte("ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.CommitWorkspaceStaging(slot, st.RevID); err != nil {
+		t.Fatalf("CommitWorkspaceStaging: %v", err)
+	}
+
+	for _, removed := range []string{oldStaging, recentStaging} {
+		if _, err := os.Stat(removed); !os.IsNotExist(err) {
+			t.Fatalf("expected abandoned staging %q to be removed on commit, err=%v", removed, err)
+		}
+	}
+	if _, err := os.Stat(emptyFreshStaging); err != nil {
+		t.Fatalf("expected fresh concurrent staging %q within 5s window to be preserved: %v", emptyFreshStaging, err)
+	}
+}

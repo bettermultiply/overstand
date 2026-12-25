@@ -52,7 +52,8 @@ Flags:
       --model <provider/id>   Optional model override passed to guest pi --model
       --work-dir <dir|none>   Local workspace directory to snapshot read-only into /workspace, or "none"
       --no-sync               Reuse the latest remote workspace snapshot without running rsync
-      --sync-all              Include gitignored files during remote workspace snapshot sync
+      --sync-all              Include .gitignore/.overstandignore-filtered files during remote workspace snapshot sync
+  -x, --exclude <pattern>     Remote mode: exclude matching files/dirs from rsync sync (repeatable; also respects .overstandignore)
       --no-auth               Skip injecting dedicated local credentials from ~/.config/overstand/credentials/pi
       --cpus <n>              Override sandbox vCPUs
       --memory <MiB>          Override sandbox RAM in MiB
@@ -100,25 +101,28 @@ func runAgentExec(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("agent run", flag.ContinueOnError)
 	fs.SetOutput(os.Stdout)
 	var (
-		taskName    = fs.String("task", "", "Task slot name for concurrent isolation & --continue")
-		cont        = fs.Bool("continue", false, "Continue existing pi session in this task sandbox")
-		contShort   = fs.Bool("c", false, "Shorthand for --continue")
-		image       = fs.String("image", "", "Sandbox template/image (default: OVERSTAND_AGENT_IMAGE or 'pi')")
-		imageShort  = fs.String("i", "", "Shorthand for --image")
-		model       = fs.String("model", "", "Optional model override passed to guest pi --model")
-		workDir     = fs.String("work-dir", "", "Local workspace directory or 'none'")
-		noSync      = fs.Bool("no-sync", false, "Reuse latest remote workspace snapshot without rsync")
-		syncAll     = fs.Bool("sync-all", false, "Include ignored files during remote snapshot sync")
-		noAuth      = fs.Bool("no-auth", false, "Skip injecting local overstand pi credentials")
-		cpus        = fs.Int("cpus", 0, "Virtual CPUs")
-		memoryMiB   = fs.Int64("memory", 0, "Guest RAM in MiB")
-		idleStop    = fs.String("idle-stop", "", "Idle stop duration or 'off'")
-		netMode     = fs.String("net", "", "Network mode override ('user' or 'none')")
-		idleArchive = fs.String("idle-archive", "", "Idle archive duration or 'off'")
-		timeout     = fs.Duration("timeout", 0, "Boot & SSH readiness timeout override (env: OVERSTAND_BOOT_TIMEOUT)")
-		recreate    = fs.Bool("recreate", false, "Destroy and recreate the task sandbox before running")
-		downAfter   = fs.Bool("down", false, "Destroy the task sandbox after pi exits")
+		taskName     = fs.String("task", "", "Task slot name for concurrent isolation & --continue")
+		cont         = fs.Bool("continue", false, "Continue existing pi session in this task sandbox")
+		contShort    = fs.Bool("c", false, "Shorthand for --continue")
+		image        = fs.String("image", "", "Sandbox template/image (default: OVERSTAND_AGENT_IMAGE or 'pi')")
+		imageShort   = fs.String("i", "", "Shorthand for --image")
+		model        = fs.String("model", "", "Optional model override passed to guest pi --model")
+		workDir      = fs.String("work-dir", "", "Local workspace directory or 'none'")
+		noSync       = fs.Bool("no-sync", false, "Reuse latest remote workspace snapshot without rsync")
+		syncAll      = fs.Bool("sync-all", false, "Include ignored files during remote snapshot sync")
+		noAuth       = fs.Bool("no-auth", false, "Skip injecting local overstand pi credentials")
+		cpus         = fs.Int("cpus", 0, "Virtual CPUs")
+		memoryMiB    = fs.Int64("memory", 0, "Guest RAM in MiB")
+		idleStop     = fs.String("idle-stop", "", "Idle stop duration or 'off'")
+		netMode      = fs.String("net", "", "Network mode override ('user' or 'none')")
+		idleArchive  = fs.String("idle-archive", "", "Idle archive duration or 'off'")
+		timeout      = fs.Duration("timeout", 0, "Boot & SSH readiness timeout override (env: OVERSTAND_BOOT_TIMEOUT)")
+		recreate     = fs.Bool("recreate", false, "Destroy and recreate the task sandbox before running")
+		downAfter    = fs.Bool("down", false, "Destroy the task sandbox after pi exits")
+		excludeFlags multiStringFlag
 	)
+	fs.Var(&excludeFlags, "x", "Remote mode: extra rsync --exclude pattern (repeatable)")
+	fs.Var(&excludeFlags, "exclude", "Remote mode: extra rsync --exclude pattern (repeatable)")
 	fs.Usage = func() { printAgentUsage(fs.Output()) }
 
 	boolFlags := map[string]bool{
@@ -218,6 +222,11 @@ func runAgentExec(ctx context.Context, args []string) error {
 	}
 	if *syncAll {
 		upArgs = append(upArgs, "--sync-all")
+	}
+	for _, pat := range excludeFlags {
+		if trimmed := strings.TrimSpace(pat); trimmed != "" {
+			upArgs = append(upArgs, "--exclude", trimmed)
+		}
 	}
 	if *cpus > 0 {
 		upArgs = append(upArgs, "--cpus", strconv.Itoa(*cpus))
