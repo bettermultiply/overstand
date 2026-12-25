@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 
@@ -1261,7 +1262,36 @@ type parsedRemoteUpArgs struct {
 	noSync       bool
 	syncAll      bool
 	excludes     []string
+	gitDepth     int
+	gitDepthSet  bool
+	gitDepthErr  error
 	passThrough  []string
+}
+
+func parseGitDepthValue(raw string) (int, error) {
+	n, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil {
+		return 0, fmt.Errorf("invalid --git-depth %q: must be a non-negative integer", raw)
+	}
+	if n < 0 {
+		return 0, fmt.Errorf("invalid --git-depth %d: must be >= 0 (0 disables shallow sync)", n)
+	}
+	return n, nil
+}
+
+func defaultGitDepthFromEnv() (int, error) {
+	raw := strings.TrimSpace(os.Getenv("OVERSTAND_GIT_DEPTH"))
+	if raw == "" {
+		return 0, nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, fmt.Errorf("invalid OVERSTAND_GIT_DEPTH %q: must be a non-negative integer", raw)
+	}
+	if n < 0 {
+		return 0, fmt.Errorf("invalid OVERSTAND_GIT_DEPTH %d: must be >= 0 (0 disables shallow sync)", n)
+	}
+	return n, nil
 }
 
 func parseRemoteUpArgs(args []string) parsedRemoteUpArgs {
@@ -1274,6 +1304,16 @@ func parseRemoteUpArgs(args []string) parsedRemoteUpArgs {
 		"-h": true, "--help": true,
 	}
 	var out parsedRemoteUpArgs
+	setGitDepth := func(raw string) {
+		out.gitDepthSet = true
+		n, err := parseGitDepthValue(raw)
+		if err != nil {
+			out.gitDepthErr = err
+			return
+		}
+		out.gitDepth = n
+		out.gitDepthErr = nil
+	}
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {
@@ -1281,6 +1321,18 @@ func parseRemoteUpArgs(args []string) parsedRemoteUpArgs {
 			out.noSync = true
 		case a == "--sync-all" || a == "-sync-all":
 			out.syncAll = true
+		case a == "--git-depth" || a == "-git-depth":
+			if i+1 >= len(args) {
+				out.gitDepthSet = true
+				out.gitDepthErr = fmt.Errorf("missing value for %s", a)
+			} else {
+				i++
+				setGitDepth(args[i])
+			}
+		case strings.HasPrefix(a, "--git-depth="):
+			setGitDepth(strings.TrimPrefix(a, "--git-depth="))
+		case strings.HasPrefix(a, "-git-depth="):
+			setGitDepth(strings.TrimPrefix(a, "-git-depth="))
 		case a == "-x" || a == "--exclude" || a == "-exclude":
 			if i+1 < len(args) {
 				i++
@@ -1333,6 +1385,16 @@ func runRemoteUp(ctx context.Context, mgr *sandbox.Manager, target remote.Target
 	}
 
 	parsed := parseRemoteUpArgs(args)
+	if parsed.gitDepthErr != nil {
+		return parsed.gitDepthErr
+	}
+	gitDepth := parsed.gitDepth
+	if !parsed.gitDepthSet {
+		gitDepth, err = defaultGitDepthFromEnv()
+		if err != nil {
+			return err
+		}
+	}
 	fwdArgs := append([]string{"up"}, parsed.passThrough...)
 
 	canonLocalDir := ""
@@ -1350,6 +1412,7 @@ func runRemoteUp(ctx context.Context, mgr *sandbox.Manager, target remote.Target
 			NoSync:   parsed.noSync,
 			SyncAll:  parsed.syncAll,
 			Excludes: parsed.excludes,
+			GitDepth: gitDepth,
 		})
 		if err != nil {
 			return err

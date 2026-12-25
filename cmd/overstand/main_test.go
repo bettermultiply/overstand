@@ -626,6 +626,7 @@ func TestParseRemoteUpArgsAndExcludeHelp(t *testing.T) {
 		"--exclude", "data/weights.bin",
 		"--exclude=tmp/",
 		"-x=*.iso",
+		"--git-depth", "2",
 		"--sync-all",
 		"--image", "go",
 	})
@@ -635,6 +636,9 @@ func TestParseRemoteUpArgsAndExcludeHelp(t *testing.T) {
 	if !parsed.syncAll {
 		t.Fatal("expected syncAll=true")
 	}
+	if !parsed.gitDepthSet || parsed.gitDepth != 2 || parsed.gitDepthErr != nil {
+		t.Fatalf("gitDepth=(%d, set=%v, err=%v), want (2, true, nil)", parsed.gitDepth, parsed.gitDepthSet, parsed.gitDepthErr)
+	}
 	wantExcludes := []string{".git", "data/weights.bin", "tmp/", "*.iso"}
 	if !reflect.DeepEqual(parsed.excludes, wantExcludes) {
 		t.Fatalf("excludes = %v, want %v", parsed.excludes, wantExcludes)
@@ -643,6 +647,22 @@ func TestParseRemoteUpArgsAndExcludeHelp(t *testing.T) {
 	if !reflect.DeepEqual(parsed.passThrough, wantPass) {
 		t.Fatalf("passThrough = %v, want %v", parsed.passThrough, wantPass)
 	}
+
+	if bad := parseRemoteUpArgs([]string{"--git-depth=-1"}); bad.gitDepthErr == nil {
+		t.Fatal("expected error for negative --git-depth")
+	}
+	if bad := parseRemoteUpArgs([]string{"--git-depth", "abc"}); bad.gitDepthErr == nil {
+		t.Fatal("expected error for non-integer --git-depth")
+	}
+	t.Setenv("OVERSTAND_GIT_DEPTH", "3")
+	if n, err := defaultGitDepthFromEnv(); err != nil || n != 3 {
+		t.Fatalf("defaultGitDepthFromEnv() = (%d, %v), want (3, nil)", n, err)
+	}
+	t.Setenv("OVERSTAND_GIT_DEPTH", "-2")
+	if _, err := defaultGitDepthFromEnv(); err == nil {
+		t.Fatal("expected error for negative OVERSTAND_GIT_DEPTH")
+	}
+	t.Setenv("OVERSTAND_GIT_DEPTH", "")
 
 	captureStdout := func(fn func()) string {
 		r, w, _ := os.Pipe()
@@ -661,10 +681,14 @@ func TestParseRemoteUpArgsAndExcludeHelp(t *testing.T) {
 			t.Fatalf("expected flag.ErrHelp from up --help, got %v", err)
 		}
 	})
-	for _, want := range []string{"-x, --exclude", ".overstandignore"} {
+	for _, want := range []string{"-x, --exclude", ".overstandignore", "--git-depth", "OVERSTAND_GIT_DEPTH"} {
 		if !strings.Contains(upHelp, want) {
 			t.Fatalf("expected up --help to mention %q, got:\n%s", want, upHelp)
 		}
+	}
+
+	if err := runUp(context.Background(), []string{"--git-depth", "-1"}); err == nil {
+		t.Fatal("expected error from runUp --git-depth -1")
 	}
 
 	agentHelp := captureStdout(func() {
@@ -672,10 +696,14 @@ func TestParseRemoteUpArgsAndExcludeHelp(t *testing.T) {
 			t.Fatalf("agent run --help returned error: %v", err)
 		}
 	})
-	for _, want := range []string{"-x, --exclude", ".overstandignore"} {
+	for _, want := range []string{"-x, --exclude", ".overstandignore", "--git-depth", "OVERSTAND_GIT_DEPTH"} {
 		if !strings.Contains(agentHelp, want) {
 			t.Fatalf("expected agent run --help to mention %q, got:\n%s", want, agentHelp)
 		}
+	}
+
+	if err := runAgentExec(context.Background(), []string{"--git-depth", "-1", "hi"}); err == nil {
+		t.Fatal("expected error from runAgentExec --git-depth -1")
 	}
 }
 

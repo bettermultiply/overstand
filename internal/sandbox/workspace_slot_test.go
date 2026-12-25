@@ -511,6 +511,7 @@ func TestWorkspaceStagingResumeAndAutoCleanupOnCommit(t *testing.T) {
 	}
 
 	// Prepare next staging dir with NO `current` symlink yet.
+	// recentStaging (10s old, idle) should be reused in-place, with oldStaging as LinkDestPaths.
 	st, err := mgr.PrepareWorkspaceStaging(slot)
 	if err != nil {
 		t.Fatalf("PrepareWorkspaceStaging: %v", err)
@@ -518,11 +519,55 @@ func TestWorkspaceStagingResumeAndAutoCleanupOnCommit(t *testing.T) {
 	if st.CurrentPath != "" {
 		t.Fatalf("expected empty CurrentPath, got %q", st.CurrentPath)
 	}
-	if len(st.LinkDestPaths) != 1 || filepath.Clean(st.LinkDestPaths[0]) != filepath.Clean(recentStaging) {
-		t.Fatalf("expected LinkDestPaths=[%q], got %v", recentStaging, st.LinkDestPaths)
+	if st.RevID != "rev-200-1" || filepath.Clean(st.StagingPath) != filepath.Clean(recentStaging) {
+		t.Fatalf("expected in-place reuse of %q (rev-200-1), got %q (%q)", recentStaging, st.StagingPath, st.RevID)
+	}
+	for _, ld := range st.LinkDestPaths {
+		if filepath.Clean(ld) == filepath.Clean(st.StagingPath) {
+			t.Fatalf("LinkDestPaths must not contain StagingPath itself: %v", st.LinkDestPaths)
+		}
+	}
+	if len(st.LinkDestPaths) != 1 || filepath.Clean(st.LinkDestPaths[0]) != filepath.Clean(oldStaging) {
+		t.Fatalf("expected LinkDestPaths=[%q], got %v", oldStaging, st.LinkDestPaths)
 	}
 
-	// Commit succeeds and should remove oldStaging & recentStaging (>5s old) while preserving emptyFreshStaging (<5s old).
+	// Because recentStaging's ModTime was refreshed to now (<2s), a concurrent prepare must NOT steal it;
+	// it claims the other idle dir (oldStaging) instead and refreshes its ModTime.
+	stConcurrent, err := mgr.PrepareWorkspaceStaging(slot)
+	if err != nil {
+		t.Fatalf("PrepareWorkspaceStaging(concurrent): %v", err)
+	}
+	if filepath.Clean(stConcurrent.StagingPath) == filepath.Clean(recentStaging) {
+		t.Fatalf("concurrent prepare must not reuse fresh staging dir %q", recentStaging)
+	}
+	if filepath.Clean(stConcurrent.StagingPath) != filepath.Clean(oldStaging) {
+		t.Fatalf("expected concurrent prepare to claim idle %q, got %q", oldStaging, stConcurrent.StagingPath)
+	}
+	if filepath.Clean(stConcurrent.StagingPath) == filepath.Clean(emptyFreshStaging) {
+		t.Fatalf("concurrent prepare must not reuse empty fresh staging dir %q", emptyFreshStaging)
+	}
+
+	// A third concurrent prepare with no idle dirs left must allocate a brand-new staging dir.
+	stThird, err := mgr.PrepareWorkspaceStaging(slot)
+	if err != nil {
+		t.Fatalf("PrepareWorkspaceStaging(third): %v", err)
+	}
+	for _, taken := range []string{recentStaging, oldStaging, emptyFreshStaging} {
+		if filepath.Clean(stThird.StagingPath) == filepath.Clean(taken) {
+			t.Fatalf("third prepare must allocate a new dir, not reuse %q", taken)
+		}
+	}
+
+	// Add a genuinely abandoned staging dir (>5s old) that is NOT claimed by any active prepare.
+	abandonedStaging := filepath.Join(revsDir, ".staging-rev-50-1")
+	if err := os.MkdirAll(abandonedStaging, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(abandonedStaging, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+
+	// Commit succeeds and should remove abandonedStaging (>5s old) while preserving all fresh/claimed dirs (<5s old).
 	if err := os.WriteFile(filepath.Join(st.StagingPath, "done.txt"), []byte("ok"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -530,12 +575,12 @@ func TestWorkspaceStagingResumeAndAutoCleanupOnCommit(t *testing.T) {
 		t.Fatalf("CommitWorkspaceStaging: %v", err)
 	}
 
-	for _, removed := range []string{oldStaging, recentStaging} {
-		if _, err := os.Stat(removed); !os.IsNotExist(err) {
-			t.Fatalf("expected abandoned staging %q to be removed on commit, err=%v", removed, err)
-		}
+	if _, err := os.Stat(abandonedStaging); !os.IsNotExist(err) {
+		t.Fatalf("expected abandoned staging %q to be removed on commit, err=%v", abandonedStaging, err)
 	}
-	if _, err := os.Stat(emptyFreshStaging); err != nil {
-		t.Fatalf("expected fresh concurrent staging %q within 5s window to be preserved: %v", emptyFreshStaging, err)
+	for _, keep := range []string{emptyFreshStaging, stConcurrent.StagingPath, stThird.StagingPath} {
+		if _, err := os.Stat(keep); err != nil {
+			t.Fatalf("expected fresh/concurrent staging %q within 5s window to be preserved: %v", keep, err)
+		}
 	}
 }
