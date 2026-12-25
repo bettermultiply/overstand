@@ -35,13 +35,14 @@ type LargeItem struct {
 
 // InspectOptions configures pure-Go pre-sync workspace size inspection.
 type InspectOptions struct {
-	SyncAll           bool
-	Excludes          []string
-	FileThreshold     int64
-	DirThreshold      int64
-	MaxEntries        int
-	Timeout           time.Duration
-	MaxItems          int
+	SyncAll       bool
+	Excludes      []string
+	SkipGit       bool
+	FileThreshold int64
+	DirThreshold  int64
+	MaxEntries    int
+	Timeout       time.Duration
+	MaxItems      int
 }
 
 type ignoreRule struct {
@@ -297,6 +298,13 @@ func InspectWorkspaceLargeItems(rootDir string, opts InspectOptions) []LargeItem
 		}
 
 		isDir := d.IsDir()
+		inGit := relSlash == ".git" || strings.HasPrefix(relSlash, ".git/")
+		if opts.SkipGit && inGit {
+			if isDir {
+				return filepath.SkipDir
+			}
+			return nil
+		}
 		if isExcludedByCLI(excludeRules, relSlash, isDir) {
 			if isDir {
 				return filepath.SkipDir
@@ -314,7 +322,7 @@ func InspectWorkspaceLargeItems(rootDir string, opts InspectOptions) []LargeItem
 		}
 
 		if isDir {
-			if !opts.SyncAll && d.Name() != ".git" && !strings.HasPrefix(relSlash, ".git/") {
+			if !opts.SyncAll && !inGit {
 				var subRules []ignoreRule
 				subRules = append(subRules, loadIgnoreFile(filepath.Join(p, ".gitignore"), relSlash)...)
 				subRules = append(subRules, loadIgnoreFile(filepath.Join(p, ".overstandignore"), relSlash)...)
@@ -334,7 +342,9 @@ func InspectWorkspaceLargeItems(rootDir string, opts InspectOptions) []LargeItem
 			topDir := relSlash[:idx]
 			dirTotals[topDir] += sz
 		}
-		if sz >= fileThreshold {
+		// Never report individual files inside .git/ (e.g. pack-*.pack) to avoid
+		// spamming users or suggesting destructive `-x .git/objects/...` excludes.
+		if !inGit && sz >= fileThreshold {
 			largeFiles = append(largeFiles, LargeItem{
 				Path:  relSlash,
 				IsDir: false,
@@ -395,19 +405,36 @@ func warnLargeWorkspaceItems(w io.Writer, items []LargeItem) {
 		return
 	}
 	fmt.Fprintln(w, "[sync] Large items included in workspace sync:")
+	hasGit := false
 	example := ""
+	firstNonGitDir := ""
 	for _, it := range items {
 		kind := "file"
 		if it.IsDir {
 			kind = "dir "
 		}
 		fmt.Fprintf(w, "  - %s %s (%s)\n", kind, it.Path, formatSyncBytes(it.Size))
-		if example == "" && !it.IsDir {
+		if it.IsDir && (it.Path == ".git/" || it.Path == ".git") {
+			hasGit = true
+			continue
+		}
+		if strings.HasPrefix(it.Path, ".git/") {
+			hasGit = true
+			continue
+		}
+		if !it.IsDir && example == "" {
 			example = it.Path
+		} else if it.IsDir && firstNonGitDir == "" {
+			firstNonGitDir = strings.TrimSuffix(it.Path, "/")
 		}
 	}
 	if example == "" {
-		example = strings.TrimSuffix(items[0].Path, "/")
+		example = firstNonGitDir
 	}
-	fmt.Fprintf(w, "  Tip: Exclude items one-off with `--exclude <pattern>` (e.g. `overstand up -x %s`) or add patterns to `.overstandignore`.\n", example)
+	if hasGit {
+		fmt.Fprintln(w, "  Tip: Large Git history detected; pass '--git-depth 1' (e.g. 'overstand up --git-depth 1') to sync shallow history fast.")
+	}
+	if example != "" {
+		fmt.Fprintf(w, "  Tip: Exclude items one-off with `--exclude <pattern>` (e.g. `overstand up -x %s`) or add patterns to `.overstandignore`.\n", example)
+	}
 }

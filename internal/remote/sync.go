@@ -22,6 +22,7 @@ type SyncOptions struct {
 	NoSync         bool      // skip rsync and reuse the slot's existing `current` snapshot
 	SyncAll        bool      // include .gitignore/.overstandignore-filtered files
 	Excludes       []string  // extra rsync --exclude patterns (always applied, even with SyncAll)
+	GitDepth       int       // shallow .git history depth (0 = full sync)
 	ProgressWriter io.Writer // destination for status/warning/progress output (default: os.Stderr)
 }
 
@@ -177,31 +178,56 @@ func SyncWorkspace(ctx context.Context, target Target, localDir string, opts Syn
 		return "", "", fmt.Errorf("parse remote workspace prepare output: %w (%s)", err, strings.TrimSpace(string(prepOut)))
 	}
 
+	// Optionally synthesize a standalone shallow .git directory without touching absDir.
+	var shallowGitDir string
+	shallowCleanup := func() {}
+	if opts.GitDepth > 0 && !isGitDirExcluded(opts.Excludes) {
+		sg, cleanup, sgErr := SynthesizeShallowGit(ctx, absDir, opts.GitDepth, outW)
+		if sgErr != nil {
+			return "", "", fmt.Errorf("prepare shallow git sync (--git-depth %d): %w", opts.GitDepth, sgErr)
+		}
+		shallowGitDir = sg
+		shallowCleanup = cleanup
+		defer shallowCleanup()
+	}
+
 	// Warn in pure Go about large files/top-level dirs included in the sync before invoking rsync.
 	largeItems := InspectWorkspaceLargeItems(absDir, InspectOptions{
 		SyncAll:  opts.SyncAll,
 		Excludes: opts.Excludes,
+		SkipGit:  opts.GitDepth > 0,
 	})
 	warnLargeWorkspaceItems(outW, largeItems)
 
+	sshRsyncCmd := SSHRsyncCommandForTarget(target)
+
+	// Collect --link-dest candidates.
+	var linkDests []string
+	if len(staging.LinkDestPaths) > 0 {
+		for _, p := range staging.LinkDestPaths {
+			if trimmed := strings.TrimSpace(p); trimmed != "" {
+				linkDests = append(linkDests, trimmed)
+			}
+		}
+	} else if strings.TrimSpace(staging.CurrentPath) != "" {
+		linkDests = append(linkDests, strings.TrimSpace(staging.CurrentPath))
+	}
+
 	// 2. Run one-way incremental rsync into the staging directory.
-	rsyncArgs := []string{"-az", "--delete", "-e", SSHRsyncCommandForTarget(target)}
+	rsyncArgs := []string{"-az", "--partial", "--delete", "-e", sshRsyncCmd}
 	if !opts.SyncAll {
 		rsyncArgs = append(rsyncArgs, "--filter=:- .gitignore", "--filter=:- .overstandignore")
+	}
+	if shallowGitDir != "" {
+		rsyncArgs = append(rsyncArgs, "--exclude=/.git")
 	}
 	for _, pat := range opts.Excludes {
 		if trimmed := strings.TrimSpace(pat); trimmed != "" {
 			rsyncArgs = append(rsyncArgs, "--exclude="+trimmed)
 		}
 	}
-	if len(staging.LinkDestPaths) > 0 {
-		for _, p := range staging.LinkDestPaths {
-			if trimmed := strings.TrimSpace(p); trimmed != "" {
-				rsyncArgs = append(rsyncArgs, "--link-dest="+trimmed)
-			}
-		}
-	} else if strings.TrimSpace(staging.CurrentPath) != "" {
-		rsyncArgs = append(rsyncArgs, "--link-dest="+staging.CurrentPath)
+	for _, p := range linkDests {
+		rsyncArgs = append(rsyncArgs, "--link-dest="+p)
 	}
 
 	interactive := isTTYWriter(outW)
@@ -232,6 +258,38 @@ func SyncWorkspace(ctx context.Context, target Target, localDir string, opts Syn
 			msg = err.Error()
 		}
 		return "", "", fmt.Errorf("rsync workspace sync failed: %s", msg)
+	}
+
+	// 2b. When --git-depth is active, sync the synthesized shallow .git directory separately.
+	if shallowGitDir != "" {
+		gitRsyncArgs := []string{"-az", "--partial", "--delete", "-e", sshRsyncCmd}
+		for _, p := range linkDests {
+			gitRsyncArgs = append(gitRsyncArgs, "--link-dest="+strings.TrimRight(p, "/")+"/.git")
+		}
+		if interactive {
+			if rsyncSupportsInfoProgress2(rsyncBin) {
+				gitRsyncArgs = append(gitRsyncArgs, "--info=progress2")
+			} else {
+				gitRsyncArgs = append(gitRsyncArgs, "--progress")
+			}
+		}
+		gitSrc := strings.TrimRight(shallowGitDir, string(os.PathSeparator)) + string(os.PathSeparator)
+		gitDst := fmt.Sprintf("%s:%s/.git/", target.Host, staging.StagingPath)
+		gitRsyncArgs = append(gitRsyncArgs, gitSrc, gitDst)
+
+		gitCmd := exec.CommandContext(ctx, rsyncBin, gitRsyncArgs...)
+		var gitStderr bytes.Buffer
+		if interactive {
+			gitCmd.Stdout = outW
+		}
+		gitCmd.Stderr = &gitStderr
+		if err := gitCmd.Run(); err != nil {
+			msg := strings.TrimSpace(gitStderr.String())
+			if msg == "" {
+				msg = err.Error()
+			}
+			return "", "", fmt.Errorf("rsync shallow .git sync failed: %s", msg)
+		}
 	}
 
 	// 3. Atomically promote staging dir to immutable rev-<id> and update `current`.

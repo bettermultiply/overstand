@@ -54,6 +54,7 @@ Flags:
       --no-sync               Reuse the latest remote workspace snapshot without running rsync
       --sync-all              Include .gitignore/.overstandignore-filtered files during remote workspace snapshot sync
   -x, --exclude <pattern>     Remote mode: exclude matching files/dirs from rsync sync (repeatable; also respects .overstandignore)
+      --git-depth <n>         Remote mode: sync shallow .git history of depth n (0 = full; env: OVERSTAND_GIT_DEPTH)
       --no-auth               Skip injecting dedicated local credentials from ~/.config/overstand/credentials/pi
       --cpus <n>              Override sandbox vCPUs
       --memory <MiB>          Override sandbox RAM in MiB
@@ -110,6 +111,7 @@ func runAgentExec(ctx context.Context, args []string) error {
 		workDir      = fs.String("work-dir", "", "Local workspace directory or 'none'")
 		noSync       = fs.Bool("no-sync", false, "Reuse latest remote workspace snapshot without rsync")
 		syncAll      = fs.Bool("sync-all", false, "Include ignored files during remote snapshot sync")
+		gitDepth     = fs.Int("git-depth", 0, "Remote mode: sync shallow .git history of depth N (0 = full; env: OVERSTAND_GIT_DEPTH)")
 		noAuth       = fs.Bool("no-auth", false, "Skip injecting local overstand pi credentials")
 		cpus         = fs.Int("cpus", 0, "Virtual CPUs")
 		memoryMiB    = fs.Int64("memory", 0, "Guest RAM in MiB")
@@ -136,6 +138,23 @@ func runAgentExec(ctx context.Context, args []string) error {
 	}
 	if err := fs.Parse(reorderFlagsFirst(sf.cleanedArgs, boolFlags)); err != nil {
 		return err
+	}
+
+	gitDepthSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "git-depth" {
+			gitDepthSet = true
+		}
+	})
+	effectiveGitDepth := *gitDepth
+	if !gitDepthSet {
+		effectiveGitDepth, err = defaultGitDepthFromEnv()
+		if err != nil {
+			return err
+		}
+	}
+	if effectiveGitDepth < 0 {
+		return fmt.Errorf("invalid --git-depth %d: must be >= 0 (0 disables shallow sync)", effectiveGitDepth)
 	}
 
 	doContinue := *cont || *contShort
@@ -222,6 +241,9 @@ func runAgentExec(ctx context.Context, args []string) error {
 	}
 	if *syncAll {
 		upArgs = append(upArgs, "--sync-all")
+	}
+	if effectiveGitDepth > 0 {
+		upArgs = append(upArgs, "--git-depth", strconv.Itoa(effectiveGitDepth))
 	}
 	for _, pat := range excludeFlags {
 		if trimmed := strings.TrimSpace(pat); trimmed != "" {

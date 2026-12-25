@@ -170,8 +170,8 @@ sys.exit(1)
 		t.Fatal(err)
 	}
 	argsStr := string(logged)
-	if strings.Contains(argsStr, "--filter=:- .gitignore") || strings.Contains(argsStr, "--filter=:- .overstandignore") {
-		t.Fatalf("expected ignore filters omitted with SyncAll, got:\n%s", argsStr)
+	if !strings.Contains(argsStr, "--partial") {
+		t.Fatalf("expected --partial in rsync args, got:\n%s", argsStr)
 	}
 	for _, want := range []string{
 		"--exclude=.git",
@@ -182,6 +182,82 @@ sys.exit(1)
 		if !strings.Contains(argsStr, want) {
 			t.Fatalf("expected %q in rsync args, got:\n%s", want, argsStr)
 		}
+	}
+}
+
+func TestSyncWorkspaceGitDepthTwoStepRsync(t *testing.T) {
+	tmp := t.TempDir()
+	localRepo := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(localRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, localRepo, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(localRepo, "hello.txt"), []byte("hi\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, localRepo, "add", ".")
+	runGitTest(t, localRepo, "commit", "-m", "init")
+
+	rsyncLog := filepath.Join(tmp, "rsync.calls")
+	mockRsync := filepath.Join(tmp, "mock-rsync.py")
+	rsyncScript := "#!/usr/bin/env python3\nimport json, sys\nwith open(" + reprString(rsyncLog) + ", 'a') as f:\n    f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+	if err := os.WriteFile(mockRsync, []byte(rsyncScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	mockSSH := filepath.Join(tmp, "mock-ssh.py")
+	sshScript := `#!/usr/bin/env python3
+import json, sys
+cmd = sys.argv[-1]
+if "workspace" in cmd and "prepare" in cmd:
+    print(json.dumps({
+        "slot": "repo-1234567890ab",
+        "rev_id": "rev-3000-3",
+        "staging_path": "/srv/overstand/workspaces/repo-1234567890ab/revs/.staging-rev-3000-3",
+        "link_dest_paths": ["/srv/overstand/workspaces/repo-1234567890ab/revs/rev-2000-2"]
+    }))
+    sys.exit(0)
+if "workspace" in cmd and "commit" in cmd:
+    print("/srv/overstand/workspaces/repo-1234567890ab/revs/rev-3000-3")
+    sys.exit(0)
+sys.stderr.write("unexpected ssh cmd: " + cmd + "\n")
+sys.exit(1)
+`
+	if err := os.WriteFile(mockSSH, []byte(sshScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("OVERSTAND_SSH_BIN", mockSSH)
+	t.Setenv("OVERSTAND_RSYNC_BIN", mockRsync)
+
+	var progressBuf bytes.Buffer
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	target := Target{Host: "dev@server", RemoteBin: "overstand", ClientID: "cid-test"}
+	_, revID, err := SyncWorkspace(ctx, target, localRepo, SyncOptions{
+		GitDepth:       1,
+		ProgressWriter: &progressBuf,
+	})
+	if err != nil {
+		t.Fatalf("SyncWorkspace(--git-depth 1): %v", err)
+	}
+	if revID != "rev-3000-3" {
+		t.Fatalf("revID = %q, want rev-3000-3", revID)
+	}
+
+	rawCalls, err := os.ReadFile(rsyncLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(rawCalls)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 rsync calls for --git-depth 1, got %d:\n%s", len(lines), string(rawCalls))
+	}
+	if !strings.Contains(lines[0], "--exclude=/.git") || !strings.Contains(lines[0], "--partial") {
+		t.Fatalf("first rsync call missing --exclude=/.git or --partial: %s", lines[0])
+	}
+	if !strings.Contains(lines[1], "--partial") || !strings.Contains(lines[1], "/.git/") || !strings.Contains(lines[1], "--link-dest=/srv/overstand/workspaces/repo-1234567890ab/revs/rev-2000-2/.git") {
+		t.Fatalf("second rsync call unexpected: %s", lines[1])
 	}
 }
 
@@ -229,14 +305,28 @@ func TestInspectWorkspaceLargeItems(t *testing.T) {
 		found[it.Path] = true
 	}
 
-	for _, forbidden := range []string{"node_modules/", "node_modules/pkg/index.js", "datasets/", "datasets/train.bin", "logs/debug.log", "excluded_dir/", "excluded_dir/blob.bin"} {
+	for _, forbidden := range []string{"node_modules/", "node_modules/pkg/index.js", "datasets/", "datasets/train.bin", "logs/debug.log", "excluded_dir/", "excluded_dir/blob.bin", ".git/objects/pack/pack-abc.pack"} {
 		if found[forbidden] {
-			t.Fatalf("expected %q to be ignored, got items: %+v", forbidden, items)
+			t.Fatalf("expected %q to be omitted, got items: %+v", forbidden, items)
 		}
 	}
-	for _, expected := range []string{".git/", ".git/objects/pack/pack-abc.pack", "data/", "data/weights.bin", "keep.log"} {
+	for _, expected := range []string{".git/", "data/", "data/weights.bin", "keep.log"} {
 		if !found[expected] {
 			t.Fatalf("expected %q to be reported, got items: %+v", expected, items)
+		}
+	}
+
+	// SkipGit (used when --git-depth > 0) hides .git/.
+	itemsSkipGit := InspectWorkspaceLargeItems(root, InspectOptions{
+		Excludes:      []string{"excluded_dir/"},
+		SkipGit:       true,
+		FileThreshold: 1024,
+		DirThreshold:  2048,
+		MaxItems:      10,
+	})
+	for _, it := range itemsSkipGit {
+		if strings.HasPrefix(it.Path, ".git") {
+			t.Fatalf("expected .git skipped when SkipGit=true, got %+v", itemsSkipGit)
 		}
 	}
 
@@ -256,8 +346,22 @@ func TestInspectWorkspaceLargeItems(t *testing.T) {
 	var warn bytes.Buffer
 	warnLargeWorkspaceItems(&warn, items)
 	out := warn.String()
-	if !strings.Contains(out, "[sync] Large items included in workspace sync:") || !strings.Contains(out, ".overstandignore") || !strings.Contains(out, "--exclude") {
+	if !strings.Contains(out, "[sync] Large items included in workspace sync:") || !strings.Contains(out, "--git-depth 1") || !strings.Contains(out, ".overstandignore") || !strings.Contains(out, "--exclude") {
 		t.Fatalf("unexpected warning output:\n%s", out)
+	}
+	if strings.Contains(out, "-x .git") {
+		t.Fatalf("warning must not suggest -x .git as example:\n%s", out)
+	}
+
+	// When only .git/ is large, only emit the --git-depth 1 tip (no -x .git tip).
+	var gitOnlyWarn bytes.Buffer
+	warnLargeWorkspaceItems(&gitOnlyWarn, []LargeItem{{Path: ".git/", IsDir: true, Size: 200 << 20}})
+	gitOnlyOut := gitOnlyWarn.String()
+	if !strings.Contains(gitOnlyOut, "--git-depth 1") {
+		t.Fatalf("expected --git-depth 1 tip for .git-only warning:\n%s", gitOnlyOut)
+	}
+	if strings.Contains(gitOnlyOut, "--exclude") {
+		t.Fatalf("did not expect --exclude tip for .git-only warning:\n%s", gitOnlyOut)
 	}
 }
 

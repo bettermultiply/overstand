@@ -201,6 +201,7 @@ func runUp(ctx context.Context, args []string) error {
 		noWait      = fs.Bool("no-wait", false, "Return immediately after vm.boot without waiting for SSH readiness")
 		_           = fs.Bool("no-sync", false, "Remote mode: reuse latest workspace snapshot without rsync")
 		_           = fs.Bool("sync-all", false, "Remote mode: include gitignored files during workspace snapshot sync")
+		gitDepth    = fs.Int("git-depth", 0, "Remote mode: sync shallow .git history of depth N (0 = full sync; env: OVERSTAND_GIT_DEPTH)")
 		timeout     = fs.Duration("timeout", defaultBootTimeout(25*time.Second), "Boot & SSH readiness timeout (env: OVERSTAND_BOOT_TIMEOUT)")
 		pubFlags     multiStringFlag
 		authKeys     multiStringFlag
@@ -236,6 +237,7 @@ Target Host & Workspace Sync Flags:
   -R, --remote [<alias>]      Start/wake on a configured remote Linux KVM host (binds this session to remote)
       --local                 Force local execution even when a --default remote host is configured
   -x, --exclude <pattern>     Remote mode: exclude matching files/dirs from rsync sync (repeatable; also respects .overstandignore)
+      --git-depth <n>         Remote mode: sync shallow .git history of depth n (0 = full; env: OVERSTAND_GIT_DEPTH)
       --no-sync               Remote mode: reuse latest workspace snapshot without rsync
       --sync-all              Remote mode: include .gitignore/.overstandignore-filtered files during sync
 
@@ -272,11 +274,26 @@ Examples:
 	}
 
 	netExplicit := false
+	gitDepthSet := false
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "net" {
+		switch f.Name {
+		case "net":
 			netExplicit = true
+		case "git-depth":
+			gitDepthSet = true
 		}
 	})
+	effectiveGitDepth := *gitDepth
+	if !gitDepthSet {
+		var err error
+		effectiveGitDepth, err = defaultGitDepthFromEnv()
+		if err != nil {
+			return err
+		}
+	}
+	if effectiveGitDepth < 0 {
+		return fmt.Errorf("invalid --git-depth %d: must be >= 0 (0 disables shallow sync)", effectiveGitDepth)
+	}
 
 	selectedImage := strings.TrimSpace(*image)
 	if s := strings.TrimSpace(*imageS); s != "" {
