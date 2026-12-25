@@ -189,6 +189,15 @@ func acquireDirLock(lockPath string, timeout time.Duration) func() {
 // EnsureKeypair ensures an Ed25519 SSH keypair exists in sshDir and returns
 // (privateKeyPath, publicKeyAuthorizedLine, error). It is safe for concurrent callers.
 func EnsureKeypair(sshDir string) (string, string, error) {
+	return EnsureKeypairWithComment(sshDir, "overstand")
+}
+
+// EnsureKeypairWithComment ensures an Ed25519 SSH keypair exists in sshDir using
+// the given SSH public key comment when generating a new keypair.
+func EnsureKeypairWithComment(sshDir, comment string) (string, string, error) {
+	if strings.TrimSpace(comment) == "" {
+		comment = "overstand"
+	}
 	if err := os.MkdirAll(sshDir, 0o700); err != nil {
 		return "", "", fmt.Errorf("create ssh key dir %s: %w", sshDir, err)
 	}
@@ -226,7 +235,7 @@ func EnsureKeypair(sshDir string) (string, string, error) {
 	tmpPriv := filepath.Join(tmpDir, "id_ed25519")
 	tmpPub := tmpPriv + ".pub"
 
-	cmd := exec.Command("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "overstand", "-f", tmpPriv)
+	cmd := exec.Command("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", strings.TrimSpace(comment), "-f", tmpPriv)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return "", "", fmt.Errorf("ssh-keygen failed: %w (%s)", err, strings.TrimSpace(string(out)))
 	}

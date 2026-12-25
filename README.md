@@ -94,10 +94,15 @@ overstand down
 ```bash
 # 1. 登记一台或多台远端 Linux KVM 服务器并体检（自动探测远端 ~/.local/bin 与 /usr/local/bin）
 overstand remote add lab dev@kvm-server
+# 若个人私钥带密码且未开 ssh-agent，可在自己终端一次性传入 -i（及可选 -p 端口）完成专用免密公钥引导：
+# （个人私钥路径与密码绝不写入 config.json，也不会暴露给 AI Agent）
+# overstand remote add lab dev@kvm-server -i ~/.ssh/id_ed25519 -p 22
 # 若本机是无 KVM 的 macOS，可加 --default 让无参 overstand up 默认落到该远端：
 # overstand remote add lab dev@kvm-server --default
 overstand remote show
 overstand remote doctor -H lab
+# 原子升级远端 overstand 二进制（规避后台 gc --watch 运行时 scp 报 ETXTBSY / Text file busy）：
+# overstand remote upgrade -H lab
 
 # 2. 管理远端模板（本地模板用 overstand template ...；远端模板用 overstand remote template ...）
 overstand remote template build -H lab -f templates/pi.Overstandfile --as pi

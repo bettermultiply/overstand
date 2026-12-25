@@ -32,6 +32,7 @@ This skill defines **how** to use `overstand` when you or the user choose to run
    - Connecting via `ssh overstand "..."` or `overstand up` / `overstand agent run --continue` on a `stopped` or `archived` sandbox automatically wakes it and prints `[overstand] notice: sandbox ... restarted from stopped|archived state ...` on `stderr` indicating disk changes were preserved while previous in-memory processes and `/tmp` state are gone.
 6. **Setup error handling**:
    - If `overstand up` or `overstand agent run` fails due to missing prerequisites, run `overstand doctor --json` (for local execution) or `overstand remote doctor [-H <alias>] --json` (for remote execution) — or `overstand auth status --json` for missing sub-agent auth — **once** and report the failed checks and remediation commands to the user.
+   - If remote SSH fails with a passphrase-protected private key, instruct the user to run `overstand remote set <alias> <host> [-p <port>] -i <key>` once in their own terminal to bootstrap a dedicated passwordless overstand key (`~/.config/overstand/ssh/id_ed25519`). **Never ask the user for their SSH passphrase.**
    - Do not loop-retry, and do not silently run a sandbox-intended command on the host without informing the user.
 
 ## Commands

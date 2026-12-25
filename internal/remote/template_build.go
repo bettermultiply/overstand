@@ -185,7 +185,11 @@ func RunRemoteTemplateBuild(ctx context.Context, target Target, env map[string]s
 	script := `set -e; tmp=$(mktemp -d "${TMPDIR:-/tmp}/overstand-tpl-XXXXXX"); trap 'rm -rf "$tmp"' EXIT; tar -xf - -C "$tmp"; ` + cmdLine
 	remoteCmd := "sh -c " + ShellQuote(script)
 
-	cmd := exec.CommandContext(ctx, SSHBinary(), "-T", target.Host, remoteCmd)
+	sshArgs := []string{"-T"}
+	sshArgs = append(sshArgs, SSHTargetArgs(target)...)
+	sshArgs = append(sshArgs, SSHMuxArgsForTarget(target)...)
+	sshArgs = append(sshArgs, target.Host, remoteCmd)
+	cmd := exec.CommandContext(ctx, SSHBinary(), sshArgs...)
 	cmd.Stdin = bytes.NewReader(tarData)
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr

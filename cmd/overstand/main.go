@@ -1269,6 +1269,24 @@ Flags:
 		Template: *template,
 	})
 
+	var remoteAliases []string
+	if cfgPath, err := remote.DefaultConfigPath(); err == nil {
+		if cfg, err := remote.LoadConfig(cfgPath); err == nil && len(cfg.Hosts) > 0 {
+			remoteAliases = cfg.Aliases()
+		}
+	}
+	if len(remoteAliases) > 0 {
+		example := remoteAliases[0]
+		for i := range report.Checks {
+			if report.Checks[i].ID == "kvm" && report.Checks[i].Status == "fail" {
+				report.Checks[i].Remediation += fmt.Sprintf(
+					" Configured remote host(s) detected (%s): run `overstand up -R %s` or `overstand remote use %s`.",
+					strings.Join(remoteAliases, ", "), example, example,
+				)
+			}
+		}
+	}
+
 	if *asJSON {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
@@ -1277,12 +1295,9 @@ Flags:
 		fmt.Print(sandbox.FormatDoctorReport(report))
 	}
 	if !report.OK {
-		if !*asJSON {
-			if cfgPath, err := remote.DefaultConfigPath(); err == nil {
-				if cfg, err := remote.LoadConfig(cfgPath); err == nil && len(cfg.Hosts) > 0 {
-					fmt.Println("Tip: remote KVM host(s) are configured — run `overstand remote doctor` to verify remote readiness.")
-				}
-			}
+		if !*asJSON && len(remoteAliases) > 0 {
+			fmt.Printf("Tip: remote KVM host(s) are configured (%s) — run `overstand remote doctor -H %s` to verify remote readiness.\n",
+				strings.Join(remoteAliases, ", "), remoteAliases[0])
 		}
 		os.Exit(1)
 	}

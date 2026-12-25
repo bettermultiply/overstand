@@ -12,7 +12,7 @@
    - 沙箱启动后自动在 `~/.ssh/config` 注入 `Host overstand *.overstand`（底层通过 `ProxyCommand overstand dial %h` 走 `virtio-vsock`），Agent 直接通过 `ssh overstand` 进入沙箱工作，无需配置虚拟网卡、DHCP 或端口映射。
 
 2. **单向物理防手滑隔离（Read-Only `virtio-fs` + Guest `OverlayFS`）**
-   - 宿主机侧：`virtiofsd` 强制以 `--readonly` 模式暴露指定的工作目录（或通过 `--work-dir none` 启动完全无挂载的独立磁盘沙箱）。
+   - 宿主机侧：当 `virtiofsd --help` 支持 `--readonly`（`>= 1.13`）时，`virtiofsd` 强制以 `--readonly` 模式暴露指定的工作目录；针对 Ubuntu 24.04 等老版本 `virtiofsd 1.10–1.12`，自动省略不支持的 `--readonly`（`overstand doctor` 如实标为 `WARN` 并提示升级至 `>= 1.13`，绝不修改源目录权限位），由 Guest `OverlayFS` 只读挂载兜底。亦可通过 `--work-dir none` 启动完全无挂载的独立磁盘沙箱。
    - 沙箱侧：Guest 守护进程 `standd` 在启动时将 `virtio-fs` 只读挂载到 `/mnt/host-ro`，并在其上叠加一层 Linux 原生 `OverlayFS` 挂载为 `/workspace`：
      ```text
      /mnt/host-ro (virtio-fs, ro)  +  /var/lib/overstand/overlay/upper (tmp/ext4, rw)

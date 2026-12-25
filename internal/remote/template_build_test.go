@@ -116,10 +116,8 @@ echo "built ok"
 	fakeSSH := filepath.Join(dir, "fake-ssh")
 	fakeSSHScript := `#!/usr/bin/env bash
 set -euo pipefail
-# args: -T <host> <remoteCmd>
-shift # -T
-shift # host
-eval "$1"
+# Execute the final argument (<remoteCmd>), tolerating optional -p / -o flags before <host>.
+eval "${!#}"
 `
 	if err := os.WriteFile(fakeSSH, []byte(fakeSSHScript), 0o755); err != nil {
 		t.Fatal(err)
