@@ -5,17 +5,85 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
+	"regexp"
+	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/bettermultiply/overstand/internal/sandbox"
 )
 
 // SyncOptions controls one-way local-to-remote workspace snapshot synchronization.
 type SyncOptions struct {
-	NoSync  bool // skip rsync and reuse the slot's existing `current` snapshot
-	SyncAll bool // include .gitignore-filtered files
+	NoSync         bool      // skip rsync and reuse the slot's existing `current` snapshot
+	SyncAll        bool      // include .gitignore/.overstandignore-filtered files
+	Excludes       []string  // extra rsync --exclude patterns (always applied, even with SyncAll)
+	ProgressWriter io.Writer // destination for status/warning/progress output (default: os.Stderr)
+}
+
+var (
+	rsyncProgress2Mu    sync.Mutex
+	rsyncProgress2Cache = make(map[string]bool)
+	rsyncVersionRe      = regexp.MustCompile(`version\s+(\d+)\.(\d+)`)
+)
+
+func progressWriter(opts SyncOptions) io.Writer {
+	if opts.ProgressWriter != nil {
+		return opts.ProgressWriter
+	}
+	return os.Stderr
+}
+
+func isTTYWriter(w io.Writer) bool {
+	f, ok := w.(*os.File)
+	if !ok || f == nil {
+		return false
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	return (fi.Mode() & os.ModeCharDevice) != 0
+}
+
+func rsyncSupportsInfoProgress2(rsyncBin string) bool {
+	rsyncProgress2Mu.Lock()
+	if cached, ok := rsyncProgress2Cache[rsyncBin]; ok {
+		rsyncProgress2Mu.Unlock()
+		return cached
+	}
+	rsyncProgress2Mu.Unlock()
+
+	supported := false
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, rsyncBin, "--version").Output()
+	if err == nil {
+		s := string(out)
+		if m := rsyncVersionRe.FindStringSubmatch(s); len(m) == 3 {
+			major, err1 := strconv.Atoi(m[1])
+			minor, err2 := strconv.Atoi(m[2])
+			if err1 == nil && err2 == nil {
+				supported = major > 3 || (major == 3 && minor >= 1)
+			}
+		}
+	}
+
+	rsyncProgress2Mu.Lock()
+	rsyncProgress2Cache[rsyncBin] = supported
+	rsyncProgress2Mu.Unlock()
+	return supported
+}
+
+func formatSyncDuration(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	return fmt.Sprintf("%.1fs", d.Seconds())
 }
 
 // RsyncBinary returns the local rsync executable (overrideable via OVERSTAND_RSYNC_BIN for tests).
@@ -89,7 +157,9 @@ func SyncWorkspace(ctx context.Context, target Target, localDir string, opts Syn
 		}
 	}
 
-	// 1. Allocate staging dir on remote server and discover current snapshot for --link-dest.
+	outW := progressWriter(opts)
+
+	// 1. Allocate staging dir on remote server and discover snapshot/staging dirs for --link-dest.
 	prepOut, prepErrBuf, err := RunCommandCapture(ctx, ExecOptions{
 		Target: target,
 		Env:    sEnv,
@@ -107,20 +177,54 @@ func SyncWorkspace(ctx context.Context, target Target, localDir string, opts Syn
 		return "", "", fmt.Errorf("parse remote workspace prepare output: %w (%s)", err, strings.TrimSpace(string(prepOut)))
 	}
 
+	// Warn in pure Go about large files/top-level dirs included in the sync before invoking rsync.
+	largeItems := InspectWorkspaceLargeItems(absDir, InspectOptions{
+		SyncAll:  opts.SyncAll,
+		Excludes: opts.Excludes,
+	})
+	warnLargeWorkspaceItems(outW, largeItems)
+
 	// 2. Run one-way incremental rsync into the staging directory.
 	rsyncArgs := []string{"-az", "--delete", "-e", SSHRsyncCommandForTarget(target)}
 	if !opts.SyncAll {
-		rsyncArgs = append(rsyncArgs, "--filter=:- .gitignore")
+		rsyncArgs = append(rsyncArgs, "--filter=:- .gitignore", "--filter=:- .overstandignore")
 	}
-	if strings.TrimSpace(staging.CurrentPath) != "" {
+	for _, pat := range opts.Excludes {
+		if trimmed := strings.TrimSpace(pat); trimmed != "" {
+			rsyncArgs = append(rsyncArgs, "--exclude="+trimmed)
+		}
+	}
+	if len(staging.LinkDestPaths) > 0 {
+		for _, p := range staging.LinkDestPaths {
+			if trimmed := strings.TrimSpace(p); trimmed != "" {
+				rsyncArgs = append(rsyncArgs, "--link-dest="+trimmed)
+			}
+		}
+	} else if strings.TrimSpace(staging.CurrentPath) != "" {
 		rsyncArgs = append(rsyncArgs, "--link-dest="+staging.CurrentPath)
 	}
+
+	interactive := isTTYWriter(outW)
+	if interactive {
+		if rsyncSupportsInfoProgress2(rsyncBin) {
+			rsyncArgs = append(rsyncArgs, "--info=progress2")
+		} else {
+			rsyncArgs = append(rsyncArgs, "--progress")
+		}
+	}
+
 	src := strings.TrimRight(absDir, string(os.PathSeparator)) + string(os.PathSeparator)
 	dst := fmt.Sprintf("%s:%s/", target.Host, staging.StagingPath)
 	rsyncArgs = append(rsyncArgs, src, dst)
 
+	fmt.Fprintf(outW, "Syncing workspace %s -> %s...\n", absDir, target.Host)
+	syncStart := time.Now()
+
 	cmd := exec.CommandContext(ctx, rsyncBin, rsyncArgs...)
 	var rsyncStderr bytes.Buffer
+	if interactive {
+		cmd.Stdout = outW // never write rsync progress to os.Stdout
+	}
 	cmd.Stderr = &rsyncStderr
 	if err := cmd.Run(); err != nil {
 		msg := strings.TrimSpace(rsyncStderr.String())
@@ -144,5 +248,6 @@ func SyncWorkspace(ctx context.Context, target Target, localDir string, opts Syn
 		return "", "", fmt.Errorf("remote workspace commit failed: %s", msg)
 	}
 
+	fmt.Fprintf(outW, "Workspace synced to %s in %s.\n", target.Host, formatSyncDuration(time.Since(syncStart)))
 	return slot, staging.RevID, nil
 }

@@ -24,10 +24,11 @@ var (
 // WorkspaceStaging describes a newly prepared staging directory under a confined
 // remote workspace slot, ready to receive a one-way `rsync --link-dest` upload.
 type WorkspaceStaging struct {
-	Slot        string `json:"slot"`
-	RevID       string `json:"rev_id"`
-	StagingPath string `json:"staging_path"`
-	CurrentPath string `json:"current_path,omitempty"`
+	Slot          string   `json:"slot"`
+	RevID         string   `json:"rev_id"`
+	StagingPath   string   `json:"staging_path"`
+	CurrentPath   string   `json:"current_path,omitempty"`
+	LinkDestPaths []string `json:"link_dest_paths,omitempty"`
 }
 
 // WorkspaceSlotMeta persists origin metadata for a confined workspace snapshot slot.
@@ -317,8 +318,145 @@ func slotAllocatedBytes(revsDir string) int64 {
 	return total
 }
 
+const stagingCleanupMinAge = 5 * time.Second
+
+func isDirNonEmpty(dir string) bool {
+	f, err := os.Open(dir)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	names, err := f.Readdirnames(1)
+	return err == nil && len(names) > 0
+}
+
+func latestReusableStagingDir(revsDir, excludeStagingPath string) string {
+	entries, err := os.ReadDir(revsDir)
+	if err != nil {
+		return ""
+	}
+	cleanExclude := filepath.Clean(excludeStagingPath)
+	var bestPath string
+	var bestMod time.Time
+	for _, entry := range entries {
+		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), ".staging-rev-") {
+			continue
+		}
+		candidate := filepath.Clean(filepath.Join(revsDir, entry.Name()))
+		if candidate == cleanExclude {
+			continue
+		}
+		info, infoErr := entry.Info()
+		if infoErr != nil {
+			continue
+		}
+		if !isDirNonEmpty(candidate) {
+			continue
+		}
+		if bestPath == "" || info.ModTime().After(bestMod) {
+			bestPath = candidate
+			bestMod = info.ModTime()
+		}
+	}
+	if bestPath == "" {
+		return ""
+	}
+	if abs, err := filepath.Abs(bestPath); err == nil {
+		return filepath.Clean(abs)
+	}
+	return bestPath
+}
+
+func activeProcessCWDs() []string {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return nil
+	}
+	seen := make(map[string]bool)
+	var cwds []string
+	add := func(p string) {
+		p = filepath.Clean(strings.TrimSpace(p))
+		if p == "" || seen[p] {
+			return
+		}
+		seen[p] = true
+		cwds = append(cwds, p)
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if len(name) == 0 {
+			continue
+		}
+		numeric := true
+		for i := 0; i < len(name); i++ {
+			if name[i] < '0' || name[i] > '9' {
+				numeric = false
+				break
+			}
+		}
+		if !numeric {
+			continue
+		}
+		target, err := os.Readlink(filepath.Join("/proc", name, "cwd"))
+		if err != nil {
+			continue
+		}
+		// Strip Linux " (deleted)" suffix if present.
+		target = strings.TrimSuffix(target, " (deleted)")
+		add(target)
+		if canon, err := CanonicalDir(target); err == nil {
+			add(canon)
+		}
+	}
+	return cwds
+}
+
+func isStagingDirInUse(fullPath string, cwds []string) bool {
+	if len(cwds) == 0 {
+		return false
+	}
+	clean := filepath.Clean(fullPath)
+	canon := clean
+	if c, err := CanonicalDir(fullPath); err == nil {
+		canon = c
+	}
+	for _, cwd := range cwds {
+		if isPathWithin(cwd, clean) || isPathWithin(cwd, canon) {
+			return true
+		}
+	}
+	return false
+}
+
+func cleanupAbandonedStagingDirs(revsDir string, minAge time.Duration) {
+	entries, err := os.ReadDir(revsDir)
+	if err != nil {
+		return
+	}
+	now := time.Now()
+	cwds := activeProcessCWDs()
+	for _, entry := range entries {
+		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), ".staging-rev-") {
+			continue
+		}
+		fullPath := filepath.Join(revsDir, entry.Name())
+		info, infoErr := entry.Info()
+		if infoErr != nil {
+			continue
+		}
+		if now.Sub(info.ModTime()) < minAge {
+			continue
+		}
+		if isStagingDirInUse(fullPath, cwds) {
+			continue
+		}
+		_ = os.RemoveAll(fullPath)
+	}
+}
+
 // PrepareWorkspaceStaging allocates a fresh staging directory under `$OVERSTAND_HOME/workspaces/<slot>/revs/`
-// and reports the current immutable snapshot path (if any) for `rsync --link-dest`.
+// and reports the current immutable snapshot path (and latest non-empty interrupted `.staging-rev-*` dir,
+// if any) for `rsync --link-dest`.
 func (m *Manager) PrepareWorkspaceStaging(slot string) (*WorkspaceStaging, error) {
 	slotDir, err := m.workspaceSlotDir(slot)
 	if err != nil {
@@ -337,16 +475,26 @@ func (m *Manager) PrepareWorkspaceStaging(slot string) (*WorkspaceStaging, error
 	}
 
 	currentPath, _ := m.CurrentWorkspaceSnapshot(slot)
+	var linkDestPaths []string
+	if currentPath != "" {
+		linkDestPaths = append(linkDestPaths, currentPath)
+	}
+	if prevStaging := latestReusableStagingDir(revsDir, stagingPath); prevStaging != "" && prevStaging != currentPath {
+		linkDestPaths = append(linkDestPaths, prevStaging)
+	}
+
 	return &WorkspaceStaging{
-		Slot:        slot,
-		RevID:       revID,
-		StagingPath: stagingPath,
-		CurrentPath: currentPath,
+		Slot:          slot,
+		RevID:         revID,
+		StagingPath:   stagingPath,
+		CurrentPath:   currentPath,
+		LinkDestPaths: linkDestPaths,
 	}, nil
 }
 
-// CommitWorkspaceStaging atomically promotes `revs/.staging-<revID>` to `revs/<revID>`
-// and atomically updates the slot's `current` symlink.
+// CommitWorkspaceStaging atomically promotes `revs/.staging-<revID>` to `revs/<revID>`,
+// atomically updates the slot's `current` symlink, and cleans up abandoned `.staging-rev-*`
+// directories that are older than the grace window and not in use by active processes.
 func (m *Manager) CommitWorkspaceStaging(slot, revID string) (string, error) {
 	slotDir, err := m.workspaceSlotDir(slot)
 	if err != nil {
@@ -381,6 +529,7 @@ func (m *Manager) CommitWorkspaceStaging(slot, revID string) (string, error) {
 		return "", fmt.Errorf("update current symlink: %w", err)
 	}
 	recordSlotMetadata(slotDir, slot, os.Getenv("OVERSTAND_CLIENT_ID"), os.Getenv("OVERSTAND_SOURCE_DIR"))
+	cleanupAbandonedStagingDirs(revsDir, stagingCleanupMinAge)
 
 	canon, err := CanonicalDir(finalPath)
 	if err != nil {

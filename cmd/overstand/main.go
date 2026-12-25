@@ -202,12 +202,15 @@ func runUp(ctx context.Context, args []string) error {
 		_           = fs.Bool("no-sync", false, "Remote mode: reuse latest workspace snapshot without rsync")
 		_           = fs.Bool("sync-all", false, "Remote mode: include gitignored files during workspace snapshot sync")
 		timeout     = fs.Duration("timeout", defaultBootTimeout(25*time.Second), "Boot & SSH readiness timeout (env: OVERSTAND_BOOT_TIMEOUT)")
-		pubFlags    multiStringFlag
-		authKeys    multiStringFlag
+		pubFlags     multiStringFlag
+		authKeys     multiStringFlag
+		excludeFlags multiStringFlag
 	)
 	fs.Var(&pubFlags, "p", "Publish guest port to host: [hostIP:]hostPort:guestPort (repeatable)")
 	fs.Var(&pubFlags, "publish", "Publish guest port to host: [hostIP:]hostPort:guestPort (repeatable)")
 	fs.Var(&authKeys, "authorized-key", "Additional SSH public key line authorized in guest /root/.ssh/authorized_keys (repeatable)")
+	fs.Var(&excludeFlags, "x", "Remote mode: extra rsync --exclude pattern (repeatable)")
+	fs.Var(&excludeFlags, "exclude", "Remote mode: extra rsync --exclude pattern (repeatable)")
 
 	fs.Usage = func() {
 		fmt.Fprintf(fs.Output(), `Usage:
@@ -229,9 +232,12 @@ Resources & Networking Flags:
       --net <mode>            Network mode: "user" (default, rootless internet) or "none" (offline)
   -p, --publish <spec>        Forward port [hostIP:]hostPort:guestPort (repeatable)
 
-Target Host Flags:
+Target Host & Workspace Sync Flags:
   -R, --remote [<alias>]      Start/wake on a configured remote Linux KVM host (binds this session to remote)
       --local                 Force local execution even when a --default remote host is configured
+  -x, --exclude <pattern>     Remote mode: exclude matching files/dirs from rsync sync (repeatable; also respects .overstandignore)
+      --no-sync               Remote mode: reuse latest workspace snapshot without rsync
+      --sync-all              Remote mode: include .gitignore/.overstandignore-filtered files during sync
 
 Lifecycle & Naming Flags:
       --idle-stop <dur|off>   Gracefully stop after inactivity (default: 30m, env: OVERSTAND_IDLE_STOP)
@@ -247,6 +253,7 @@ Lifecycle & Naming Flags:
 Examples:
   overstand up
   overstand up --image go -p 8080:8080
+  overstand up --remote -x data/weights.bin -x .git
   overstand up --idle-stop 15m --idle-archive 1h
   overstand up --idle-stop off
 `)
