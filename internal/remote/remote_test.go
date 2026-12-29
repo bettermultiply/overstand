@@ -944,3 +944,306 @@ sys.exit(0)
 		t.Fatalf("expected timeout hint after large stderr")
 	}
 }
+
+func TestStrictDirectoryFirstFailClosedRoutingRemote(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	cfgPath := filepath.Join(root, "config.json")
+	stateRoot := filepath.Join(root, "state")
+	repoA := filepath.Join(root, "repoA")
+	repoB := filepath.Join(root, "repoB")
+	for _, d := range []string{stateRoot, repoA, repoB} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	canonA, _ := sandbox.CanonicalDir(repoA)
+	canonB, _ := sandbox.CanonicalDir(repoB)
+	t.Setenv("OVERSTAND_HOST", "")
+
+	cfg := &Config{ClientID: "cid-me"}
+	_ = cfg.AddOrUpdateHost("lab", "dev@lab", "", true) // even with --default set!
+	if err := SaveConfig(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	mgr := &sandbox.Manager{
+		StateRoot:     stateRoot,
+		SocketRoot:    filepath.Join(root, "run"),
+		SSHConfigPath: filepath.Join(root, "ssh_config"),
+	}
+
+	sessA := &sandbox.SessionContext{
+		SessionKey:    "T3CODE_THREAD_ID=thread-a",
+		SessionSource: "T3CODE_THREAD_ID",
+		Ancestors:     []sandbox.ProcessAnchor{{PID: 500, StartTime: 10, Comm: "t3code"}},
+	}
+	sessB := &sandbox.SessionContext{
+		SessionKey:    "T3CODE_THREAD_ID=thread-b",
+		SessionSource: "T3CODE_THREAD_ID",
+		Ancestors:     []sandbox.ProcessAnchor{{PID: 500, StartTime: 10, Comm: "t3code"}},
+	}
+
+	// Single remote route bound to repoA by sessA.
+	if err := UpsertSessionRoute(stateRoot, SessionRoute{
+		HostAlias:      "lab",
+		Host:           "dev@lab",
+		ClientID:       "cid-me",
+		RemoteInstance: "repoA-sb",
+		LocalWorkDir:   canonA,
+		RawSessionKey:  sessA.SessionKey,
+		NormSessionKey: sessA.SessionKey,
+		OwnerAncestors: sessA.Ancestors,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Unrelated repoB with only 1 remote sandbox in the entire machine -> Fail-Closed (no single-instance fallback).
+	_, err := ResolveExecutionTarget(ctx, mgr, cfgPath, RouteResolveOptions{
+		Cwd:     canonB,
+		Session: sessB,
+	})
+	if err == nil {
+		t.Fatal("expected Fail-Closed error for unrelated repoB with single remote sandbox in repoA")
+	}
+	for _, want := range []string{canonB, "overstand up", "repoA-sb", canonA, "repoA-sb.overstand", "--name repoA-sb"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("expected Fail-Closed error to contain %q, got:\n%v", want, err)
+		}
+	}
+
+	// 2. SAME session (sessA) switching from repoA to repoB -> MUST Fail-Closed (never cross-route back to repoA).
+	_, err = ResolveExecutionTarget(ctx, mgr, cfgPath, RouteResolveOptions{
+		Cwd:     canonB,
+		Session: sessA,
+	})
+	if err == nil {
+		t.Fatal("expected Fail-Closed error when same session switches from repoA to repoB")
+	}
+	if tgt, rErr := ResolveRemoteHostFromRoutes(ctx, mgr, cfgPath, RouteResolveOptions{
+		Cwd:     canonB,
+		Session: sessA,
+	}); rErr != nil || tgt != nil {
+		t.Fatalf("expected ResolveRemoteHostFromRoutes to return (nil, nil) across dirs for bound route, got %+v, err=%v", tgt, rErr)
+	}
+
+	// 3. Add a mountless (--work-dir none) remote sandbox owned by sessA.
+	if err := UpsertSessionRoute(stateRoot, SessionRoute{
+		HostAlias:      "lab",
+		Host:           "dev@lab",
+		ClientID:       "cid-me",
+		RemoteInstance: "standalone-a",
+		LocalWorkDir:   "",
+		RawSessionKey:  sessA.SessionKey,
+		NormSessionKey: sessA.SessionKey,
+		OwnerAncestors: sessA.Ancestors,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// sessA from repoB (no repoB sandbox) matches its own mountless sandbox.
+	tgt, err := ResolveExecutionTarget(ctx, mgr, cfgPath, RouteResolveOptions{
+		Cwd:     canonB,
+		Session: sessA,
+	})
+	if err != nil || tgt == nil || tgt.RemoteInstance != "standalone-a" {
+		t.Fatalf("expected sessA to match mountless standalone-a from repoB, got %+v, err=%v", tgt, err)
+	}
+	tgtFromRoutes, err := ResolveRemoteHostFromRoutes(ctx, mgr, cfgPath, RouteResolveOptions{
+		Cwd:     canonB,
+		Session: sessA,
+	})
+	if err != nil || tgtFromRoutes == nil || tgtFromRoutes.RemoteInstance != "standalone-a" {
+		t.Fatalf("expected ResolveRemoteHostFromRoutes to match standalone-a for sessA, got %+v, err=%v", tgtFromRoutes, err)
+	}
+
+	// sessB (different session under same parent PID 500) from repoB MUST NOT cross-match standalone-a!
+	if _, err := ResolveExecutionTarget(ctx, mgr, cfgPath, RouteResolveOptions{
+		Cwd:     canonB,
+		Session: sessB,
+	}); err == nil {
+		t.Fatal("expected sessB from repoB to Fail-Closed instead of matching sessA's mountless sandbox")
+	}
+
+	// 4. Same-directory disambiguation via T3CODE_THREAD_ID / ANTIGRAVITY_CONVERSATION_ID.
+	sessAgy := &sandbox.SessionContext{
+		SessionKey:    "ANTIGRAVITY_CONVERSATION_ID=conv-xyz",
+		SessionSource: "ANTIGRAVITY_CONVERSATION_ID",
+		Ancestors:     []sandbox.ProcessAnchor{{PID: 500, StartTime: 10, Comm: "t3code"}},
+	}
+	if err := UpsertSessionRoute(stateRoot, SessionRoute{
+		HostAlias:      "lab",
+		Host:           "dev@lab",
+		ClientID:       "cid-me",
+		RemoteInstance: "repoA-agy",
+		LocalWorkDir:   canonA,
+		RawSessionKey:  sessAgy.SessionKey,
+		NormSessionKey: sessAgy.SessionKey,
+		OwnerAncestors: sessAgy.Ancestors,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	tgtT3, err := ResolveExecutionTarget(ctx, mgr, cfgPath, RouteResolveOptions{
+		Cwd:     canonA,
+		Session: sessA,
+	})
+	if err != nil || tgtT3 == nil || tgtT3.RemoteInstance != "repoA-sb" {
+		t.Fatalf("expected T3CODE_THREAD_ID to select repoA-sb, got %+v, err=%v", tgtT3, err)
+	}
+	tgtAgy, err := ResolveExecutionTarget(ctx, mgr, cfgPath, RouteResolveOptions{
+		Cwd:     canonA,
+		Session: sessAgy,
+	})
+	if err != nil || tgtAgy == nil || tgtAgy.RemoteInstance != "repoA-agy" {
+		t.Fatalf("expected ANTIGRAVITY_CONVERSATION_ID to select repoA-agy, got %+v, err=%v", tgtAgy, err)
+	}
+	// Third unrelated session in repoA must Fail-Closed (not cross-match via shared parent PID 500).
+	if _, err := ResolveExecutionTarget(ctx, mgr, cfgPath, RouteResolveOptions{
+		Cwd:     canonA,
+		Session: sessB,
+		ProbeRemote: func(context.Context, Target) ([]string, bool) {
+			return []string{"repoA-sb", "repoA-agy"}, true
+		},
+	}); err == nil {
+		t.Fatal("expected Fail-Closed ambiguity error for unrelated session in repoA")
+	}
+}
+
+func TestStaleMissingWorkDirRouteIsolationAndPruning(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	cfgPath := filepath.Join(root, "config.json")
+	stateRoot := filepath.Join(root, "state")
+	liveRepo := filepath.Join(root, "live-repo")
+	staleRepo := filepath.Join(root, "stale-worktree")
+	for _, d := range []string{stateRoot, liveRepo, staleRepo} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	canonLive, _ := sandbox.CanonicalDir(liveRepo)
+	canonStale, _ := sandbox.CanonicalDir(staleRepo)
+	t.Setenv("OVERSTAND_HOST", "")
+
+	cfg := &Config{ClientID: "cid-me"}
+	_ = cfg.AddOrUpdateHost("mini", "user@mini", "", false)
+	_ = cfg.AddOrUpdateHost("lab", "dev@lab", "", false)
+	if err := SaveConfig(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	mgr := &sandbox.Manager{
+		StateRoot:     stateRoot,
+		SocketRoot:    filepath.Join(root, "run"),
+		SSHConfigPath: filepath.Join(root, "ssh_config"),
+	}
+
+	sess := &sandbox.SessionContext{SessionKey: "T3CODE_THREAD_ID=t-stale"}
+	_ = UpsertSessionRoute(stateRoot, SessionRoute{
+		HostAlias:      "lab",
+		Host:           "dev@lab",
+		ClientID:       "cid-me",
+		RemoteInstance: "stale-dead",
+		LocalWorkDir:   canonStale,
+		RawSessionKey:  sess.SessionKey,
+		NormSessionKey: sess.SessionKey,
+	})
+	_ = UpsertSessionRoute(stateRoot, SessionRoute{
+		HostAlias:      "mini",
+		Host:           "user@mini",
+		ClientID:       "cid-me",
+		RemoteInstance: "stale-alive",
+		LocalWorkDir:   canonStale,
+		RawSessionKey:  "T3CODE_THREAD_ID=t-other",
+		NormSessionKey: "T3CODE_THREAD_ID=t-other",
+	})
+	_ = UpsertSessionRoute(stateRoot, SessionRoute{
+		HostAlias:      "lab",
+		Host:           "dev@lab",
+		ClientID:       "cid-me",
+		RemoteInstance: "live-sb",
+		LocalWorkDir:   canonLive,
+		RawSessionKey:  sess.SessionKey,
+		NormSessionKey: sess.SessionKey,
+	})
+
+	// Delete staleRepo from local disk to simulate a removed worktree.
+	if err := os.RemoveAll(staleRepo); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. AnnotateRouteStatuses marks missing-workdir routes as stale.
+	routes, err := ListRoutes(stateRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	statuses := AnnotateRouteStatuses(routes)
+	staleByName := map[string]RouteStatus{}
+	for _, s := range statuses {
+		staleByName[s.RemoteInstance] = s
+	}
+	if !staleByName["stale-dead"].Stale || staleByName["stale-dead"].StaleReason != "missing workdir" {
+		t.Fatalf("expected stale-dead marked stale, got %+v", staleByName["stale-dead"])
+	}
+	if staleByName["live-sb"].Stale {
+		t.Fatalf("expected live-sb NOT marked stale, got %+v", staleByName["live-sb"])
+	}
+
+	// 2. Stale route is excluded from implicit cwd matching (even if caller passes canonStale).
+	_, err = ResolveExecutionTarget(ctx, mgr, cfgPath, RouteResolveOptions{
+		Cwd:     canonStale,
+		Session: sess,
+	})
+	if err == nil || !strings.Contains(err.Error(), "[stale: missing workdir]") {
+		t.Fatalf("expected Fail-Closed error annotating stale route for deleted cwd, got: %v", err)
+	}
+
+	// 3. Explicit instance name STILL locates the remote host for a stale route!
+	tgtExplicit, err := ResolveExecutionTarget(ctx, mgr, cfgPath, RouteResolveOptions{
+		ExplicitInstance: "stale-dead.overstand",
+		Cwd:              canonLive,
+		Session:          sess,
+	})
+	if err != nil || tgtExplicit == nil || tgtExplicit.Host != "dev@lab" || tgtExplicit.RemoteInstance != "stale-dead" {
+		t.Fatalf("expected explicit lookup of stale-dead to route to dev@lab, got %+v, err=%v", tgtExplicit, err)
+	}
+
+	// 4. PruneStaleLocalRoutes:
+	//    - network failure keeps all routes conservatively;
+	removed, err := PruneStaleLocalRoutes(ctx, stateRoot, "cid-me", func(context.Context, Target) ([]string, bool) {
+		return nil, false
+	})
+	if err != nil || removed != 0 {
+		t.Fatalf("expected 0 pruned on probe failure, got removed=%d, err=%v", removed, err)
+	}
+
+	//    - confirmed remote absence prunes stale-dead while preserving stale-alive (still running on mini) and live-sb!
+	removed, err = PruneStaleLocalRoutes(ctx, stateRoot, "cid-me", func(_ context.Context, target Target) ([]string, bool) {
+		if target.Host == "dev@lab" {
+			return []string{"live-sb"}, true
+		}
+		if target.Host == "user@mini" {
+			return []string{"stale-alive"}, true
+		}
+		return nil, false
+	})
+	if err != nil || removed != 1 {
+		t.Fatalf("expected 1 confirmed-dead stale route pruned, got removed=%d, err=%v", removed, err)
+	}
+	remaining, _ := ListRoutes(stateRoot)
+	names := map[string]bool{}
+	for _, r := range remaining {
+		names[r.RemoteInstance] = true
+	}
+	if names["stale-dead"] || !names["stale-alive"] || !names["live-sb"] {
+		t.Fatalf("unexpected remaining routes after PruneStaleLocalRoutes: %+v", remaining)
+	}
+
+	// 5. Explicit `not found` error evicts stale-alive immediately via EvictStaleRoute.
+	evicted, err := EvictStaleRoute(stateRoot, Target{Host: "user@mini"}, "stale-alive.overstand", "", canonLive)
+	if err != nil || evicted != 1 {
+		t.Fatalf("expected EvictStaleRoute to remove stale-alive, got evicted=%d, err=%v", evicted, err)
+	}
+	remaining2, _ := ListRoutes(stateRoot)
+	if len(remaining2) != 1 || remaining2[0].RemoteInstance != "live-sb" {
+		t.Fatalf("expected only live-sb remaining after eviction, got %+v", remaining2)
+	}
+}

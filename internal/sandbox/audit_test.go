@@ -154,9 +154,17 @@ func TestResolveInstanceScopesByClientID(t *testing.T) {
 	if err := os.MkdirAll(instDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	repoDir := filepath.Join(root, "repo")
+	otherDir := filepath.Join(root, "other")
+	for _, d := range []string{repoDir, otherDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
 	now := time.Now().UTC()
 	st := InstanceState{
 		Name:        "server-local-sb",
+		WorkDir:     repoDir,
 		InstanceDir: instDir,
 		RuntimeDir:  filepath.Join(mgr.SocketRoot, "server-local-sb"),
 		StoppedAt:   &now,
@@ -166,16 +174,19 @@ func TestResolveInstanceScopesByClientID(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Without OVERSTAND_CLIENT_ID, single-instance fallback finds server-local-sb.
+	// Without OVERSTAND_CLIENT_ID, matching cwd finds server-local-sb, while unrelated cwd fails closed.
 	t.Setenv("OVERSTAND_CLIENT_ID", "")
-	got, err := mgr.ResolveInstance(context.Background(), ResolveOptions{Cwd: root})
+	got, err := mgr.ResolveInstance(context.Background(), ResolveOptions{Cwd: repoDir})
 	if err != nil || got.Name != "server-local-sb" {
-		t.Fatalf("expected local single-instance fallback to succeed, got %+v, err=%v", got, err)
+		t.Fatalf("expected cwd match to find server-local-sb, got %+v, err=%v", got, err)
+	}
+	if _, err := mgr.ResolveInstance(context.Background(), ResolveOptions{Cwd: otherDir}); err == nil {
+		t.Fatal("expected unrelated cwd to fail closed without single-instance fallback")
 	}
 
 	// With OVERSTAND_CLIENT_ID set, implicit lookup must never bleed into another client's or host-local sandbox.
 	t.Setenv("OVERSTAND_CLIENT_ID", "clienta12345")
-	if _, err := mgr.ResolveInstance(context.Background(), ResolveOptions{Cwd: root}); err == nil {
-		t.Fatal("expected ResolveInstance with OVERSTAND_CLIENT_ID to refuse falling back to server-local sandbox")
+	if _, err := mgr.ResolveInstance(context.Background(), ResolveOptions{Cwd: repoDir}); err == nil {
+		t.Fatal("expected ResolveInstance with OVERSTAND_CLIENT_ID to refuse matching server-local sandbox")
 	}
 }

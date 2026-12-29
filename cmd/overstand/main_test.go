@@ -803,3 +803,86 @@ func TestParseRemoteUpArgsWithMountsAndAgentPreValidation(t *testing.T) {
 	}
 }
 
+func TestRemoteShowAnnotatesStaleMissingWorkDirRoutes(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "config.json")
+	stateRoot := filepath.Join(tmp, "state")
+	liveDir := filepath.Join(tmp, "live-dir")
+	staleDir := filepath.Join(tmp, "stale-dir")
+	for _, d := range []string{stateRoot, liveDir, staleDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	canonLive, _ := sandbox.CanonicalDir(liveDir)
+	canonStale, _ := sandbox.CanonicalDir(staleDir)
+
+	cfg := &remote.Config{ClientID: "cid-show"}
+	if err := cfg.AddOrUpdateHost("lab", "dev@lab", "overstand", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := remote.SaveConfig(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := remote.UpsertSessionRoute(stateRoot, remote.SessionRoute{
+		HostAlias:      "lab",
+		Host:           "dev@lab",
+		ClientID:       "cid-show",
+		RemoteInstance: "sb-live",
+		LocalWorkDir:   canonLive,
+		NormSessionKey: "T3CODE_THREAD_ID=t1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := remote.UpsertSessionRoute(stateRoot, remote.SessionRoute{
+		HostAlias:      "lab",
+		Host:           "dev@lab",
+		ClientID:       "cid-show",
+		RemoteInstance: "sb-stale",
+		LocalWorkDir:   canonStale,
+		NormSessionKey: "T3CODE_THREAD_ID=t2",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(staleDir); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("OVERSTAND_HOME", stateRoot)
+	t.Setenv("OVERSTAND_CONFIG", cfgPath)
+	t.Setenv("OVERSTAND_HOST", "")
+
+	captureStdout := func(fn func()) string {
+		r, w, _ := os.Pipe()
+		orig := os.Stdout
+		os.Stdout = w
+		fn()
+		_ = w.Close()
+		os.Stdout = orig
+		var buf bytes.Buffer
+		_, _ = buf.ReadFrom(r)
+		return buf.String()
+	}
+
+	textOut := captureStdout(func() {
+		if err := runRemoteShow(cfgPath, nil); err != nil {
+			t.Fatalf("runRemoteShow text: %v", err)
+		}
+	})
+	if !strings.Contains(textOut, canonStale+" [stale: missing workdir]") {
+		t.Fatalf("expected stale tag in text output, got:\n%s", textOut)
+	}
+	if strings.Contains(textOut, canonLive+" [stale: missing workdir]") {
+		t.Fatalf("did not expect live route to be marked stale, got:\n%s", textOut)
+	}
+
+	jsonOut := captureStdout(func() {
+		if err := runRemoteShow(cfgPath, []string{"--json"}); err != nil {
+			t.Fatalf("runRemoteShow json: %v", err)
+		}
+	})
+	if !strings.Contains(jsonOut, `"stale": true`) || !strings.Contains(jsonOut, `"stale_reason": "missing workdir"`) || !strings.Contains(jsonOut, `"stale": false`) {
+		t.Fatalf("expected stale booleans and stale_reason in JSON output, got:\n%s", jsonOut)
+	}
+}
+

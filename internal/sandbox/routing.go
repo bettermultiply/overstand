@@ -95,18 +95,30 @@ type ResolveOptions struct {
 	Cwd            string          // caller working directory (defaults to os.Getwd())
 	EnvInstance    string          // optional OVERSTAND_INSTANCE override
 	Session        *SessionContext // optional caller session context (defaults to CurrentSessionContext())
-	RunningOnly           bool            // if true, only consider live running instances
-	DisableSingleFallback bool            // if true, do not fall back to an unrelated single sandbox outside cwd/session
+	RunningOnly    bool            // if true, only consider live running instances
 }
 
-// ResolveInstance transparently maps a caller context to a sandbox instance:
-//  1. Explicit target name or `<name>.overstand` (if provided and not generic "overstand")
-//  2. OVERSTAND_INSTANCE environment variable
-//  3. Longest-prefix match of caller cwd against each candidate's WorkDir
-//     (when multiple sandboxes share the same WorkDir, narrows by caller SessionKey /
-//     Linux process ancestry before falling back to a Fail-Closed disambiguation error)
-//  4. Single-instance fallback when exactly one candidate exists
-//  5. Session match across all candidates when outside all bound workspaces
+// IsMissingWorkDir reports whether a bound workspace path (non-empty and not "none")
+// no longer exists on the local filesystem.
+func IsMissingWorkDir(workDir string) bool {
+	wd := strings.TrimSpace(workDir)
+	if wd == "" || IsWorkDirNone(wd) {
+		return false
+	}
+	_, err := os.Stat(wd)
+	return err != nil && os.IsNotExist(err)
+}
+
+// ResolveInstance transparently maps a caller context to a sandbox instance
+// using strict directory-first Fail-Closed routing:
+//  1. Explicit target name (`<name>.overstand`, `--name`) or `OVERSTAND_INSTANCE`:
+//     exact match only; fails immediately if not found without falling back.
+//  2. Longest-prefix match of caller cwd against bound sandboxes whose WorkDir
+//     exists on disk (when multiple sandboxes share the same WorkDir, narrows by
+//     caller SessionKey / Linux process ancestry; Fail-Closed on ties).
+//  3. When cwd matches 0 bound sandboxes, only allows an exact session match
+//     against a mountless (`--work-dir none`) sandbox owned by the caller.
+//     Never falls back to an unrelated directory's sandbox (even if only one exists).
 func (m *Manager) ResolveInstance(ctx context.Context, opts ResolveOptions) (*InstanceState, error) {
 	explicit := strings.TrimSpace(opts.ExplicitTarget)
 	if explicit != "" && explicit != CanonicalSSHHost {
@@ -172,18 +184,18 @@ func (m *Manager) ResolveInstance(ctx context.Context, opts ResolveOptions) (*In
 
 	if len(candidates) == 0 {
 		if opts.RunningOnly {
-			return nil, fmt.Errorf("no running sandbox found for %s; run `overstand up` first", displayDir(cwd))
+			return nil, fmt.Errorf("no running sandbox is bound to current directory %s; run `overstand up` first", displayDir(cwd))
 		}
-		return nil, fmt.Errorf("no sandbox found; run `overstand up` first")
+		return nil, fmt.Errorf("no sandbox is bound to current directory %s; run `overstand up` first", displayDir(cwd))
 	}
 
-	// Longest-prefix match against each sandbox's bound WorkDir.
+	// Longest-prefix match against each sandbox's bound WorkDir (existing directories only).
 	if cwd != "" {
 		var matches []InstanceState
 		bestLen := -1
 		for i := range candidates {
 			wd := strings.TrimSpace(candidates[i].WorkDir)
-			if wd == "" || IsWorkDirNone(wd) {
+			if wd == "" || IsWorkDirNone(wd) || IsMissingWorkDir(wd) {
 				continue
 			}
 			if canonWD, err := CanonicalDir(wd); err == nil {
@@ -208,45 +220,38 @@ func (m *Manager) ResolveInstance(ctx context.Context, opts ResolveOptions) (*In
 			}
 			var lines []string
 			for _, m := range matches {
-				lines = append(lines, fmt.Sprintf("  - %-20s ssh %s   (or OVERSTAND_INSTANCE=%s)", m.Name, DirectSSHAlias(m.Name), m.Name))
+				lines = append(lines, fmt.Sprintf("  - local  %-22s %s   (ssh %s / --name %s)", m.Name, displayDir(m.WorkDir), DirectSSHAlias(m.Name), m.Name))
 			}
 			return nil, fmt.Errorf(
-				"multiple sandboxes are active for %s and could not be distinguished by session:\n%s\nConnect directly with `ssh <name>.overstand`, bind `export OVERSTAND_INSTANCE=<name>`, or isolate parallel agents via `OVERSTAND_SESSION` / `git worktree`.",
+				"multiple sandboxes are active for %s and could not be distinguished by session:\n%s\nConnect directly with `ssh <name>.overstand`, pass `--name <name>`, bind `export OVERSTAND_INSTANCE=<name>`, or isolate parallel agents via `OVERSTAND_SESSION` / `git worktree`.",
 				displayDir(cwd),
 				strings.Join(lines, "\n"),
 			)
 		}
 	}
 
-	// Single-instance fallback when no cwd match occurred (skipped for destructive actions like `down`).
-	if !opts.DisableSingleFallback && len(candidates) == 1 {
-		st := candidates[0].InstanceState
-		return &st, nil
-	}
-
-	// Try session reverse-lookup across all active candidates even when cwd is outside workspaces.
+	// No cwd match: only allow exact session ownership of a mountless (--work-dir none) sandbox.
+	// Never fall back to a sandbox bound to another directory, even when only one sandbox exists.
 	allStates := make([]InstanceState, len(candidates))
 	for i := range candidates {
 		allStates[i] = candidates[i].InstanceState
 	}
-	if matched, ok := selectBySession(allStates, callerSession); ok {
+	if matched, ok := selectMountlessBySession(allStates, callerSession); ok {
 		return matched, nil
 	}
 
-	// Outside all workspaces with no session match (Fail-Closed).
+	// Outside all bound workspaces with no owned mountless sandbox (Fail-Closed).
 	var lines []string
+	lines = append(lines, "  HOST   INSTANCE                WORK DIR")
 	for _, c := range candidates {
-		lines = append(lines, fmt.Sprintf("  - %-20s %s   (ssh %s)", c.Name, c.WorkDir, DirectSSHAlias(c.Name)))
-	}
-	if len(candidates) == 1 {
-		return nil, fmt.Errorf(
-			"current directory %s is outside the bound workspace of the only sandbox:\n%s\nChange into its workspace, pass the sandbox name explicitly, or use `--all`.",
-			displayDir(cwd),
-			strings.Join(lines, "\n"),
-		)
+		wd := displayDir(c.WorkDir)
+		if IsMissingWorkDir(c.WorkDir) {
+			wd += " [stale: missing workdir]"
+		}
+		lines = append(lines, fmt.Sprintf("  local  %-22s  %s   (ssh %s / --name %s)", c.Name, wd, DirectSSHAlias(c.Name), c.Name))
 	}
 	return nil, fmt.Errorf(
-		"multiple sandboxes are active and current directory %s is outside all bound workspaces:\n%s\nChange into a workspace, use `ssh <name>.overstand`, or set OVERSTAND_SESSION / OVERSTAND_INSTANCE.",
+		"no sandbox is bound to current directory %s; run `overstand up` first.\nKnown sandboxes:\n%s\nTo target one explicitly, use `ssh <name>.overstand`, pass `--name <name>`, or set `OVERSTAND_INSTANCE=<name>`.",
 		displayDir(cwd),
 		strings.Join(lines, "\n"),
 	)

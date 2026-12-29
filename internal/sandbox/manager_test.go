@@ -302,19 +302,22 @@ func TestManagerFullLifecycleAndTransparentRouting(t *testing.T) {
 		t.Fatalf("mgr.Down stA: %v", err)
 	}
 
-	// With only 1 sandbox left, connect-path (`outside`) falls back to repoB,
-	// but destructive `DisableSingleFallback` fails closed when outside all workspaces.
-	gotFallback, err := mgr.ResolveInstance(ctx, ResolveOptions{Cwd: outside, RunningOnly: true})
-	if err != nil || gotFallback.Name != stB.Name {
-		t.Fatalf("expected single-instance fallback to repoB, got %+v (err=%v)", gotFallback, err)
-	}
-	if _, err := mgr.ResolveInstance(ctx, ResolveOptions{
-		Cwd:                   outside,
-		Session:               &SessionContext{SessionKey: "other-session"},
-		RunningOnly:           false,
-		DisableSingleFallback: true,
-	}); err == nil {
-		t.Fatal("expected DisableSingleFallback to fail closed outside all workspaces")
+	// With only 1 sandbox left (bound to repoB), resolving from `outside` MUST Fail-Closed
+	// for both connect-path (RunningOnly: true) and lifecycle-path (RunningOnly: false).
+	for _, runningOnly := range []bool{true, false} {
+		_, err := mgr.ResolveInstance(ctx, ResolveOptions{
+			Cwd:         outside,
+			RunningOnly: runningOnly,
+		})
+		if err == nil {
+			t.Fatalf("expected Fail-Closed error outside all workspaces (runningOnly=%v), got nil", runningOnly)
+		}
+		msg := err.Error()
+		for _, want := range []string{outside, "overstand up", stB.Name, stB.WorkDir, DirectSSHAlias(stB.Name), "--name " + stB.Name} {
+			if !strings.Contains(msg, want) {
+				t.Fatalf("expected Fail-Closed error (runningOnly=%v) to contain %q, got:\n%s", runningOnly, want, msg)
+			}
+		}
 	}
 
 	// Destroying the last sandbox keeps `Host overstand` in ssh_config so `ssh overstand`
