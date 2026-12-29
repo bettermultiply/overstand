@@ -8,7 +8,7 @@
 
 - **通用极简底座 + `--image` 镜像参数 + `Overstandfile` 模板**：基础镜像只包含最小 Linux、`openssh-server` 和 `standd`。支持通过 `overstand up --image <模板名或本地 .raw 路径>`（或 `--template` / `--rootfs` / `--kernel` / `--initramfs`）按需指定镜像；也可通过 `overstand template build -f templates/ebpf.Overstandfile --as ebpf` 分层构建只读模板，后续经 `cp --reflink=auto` 秒级克隆。
 - **本地与远端清晰分层、多主机支持与无感默认远端（`overstand remote`）**：未配置 `--default` 时，顶层命令（`overstand template`、`overstand list`、`overstand doctor`、`overstand uninstall`）严格只管理本机，绝不隐式劫持本地操作；远端管理统一归入 `overstand remote <subcommand>`。在无 KVM 笔记本上显式设置 `--default` 后，`overstand up`、`list`、`doctor`、`template` 自动默认路由至该远端（传 `--local` 仍可查本机，`overstand uninstall` 始终只卸载本机）。外层客户端到远端服务器默认启用隔离短路径 OpenSSH `ControlMaster` 复用（可通过 `OVERSTAND_SSH_MUX=0` 关闭）、短连接超时（`ConnectTimeout=8`，可通过 `OVERSTAND_SSH_CONNECT_TIMEOUT` 覆盖正整数秒数）及连接保活（外层与内层均启用 `ServerAliveInterval=15`、`ServerAliveCountMax=3`，外层同时启用 `TCPKeepAlive=yes`），大幅降低 Agent 高频 `ssh overstand` 延迟并避免断网长挂起、长跑测试 `Broken pipe` 与僵尸复用 socket；常规远端命令与 `dial` 遇到 SSH 传输/认证失败时会在 `stderr` 附加 `[overstand] hint:` 诊断提示（不污染 `stdout`）。远端工作区为每个槽位维护唯一基线目录（`$OVERSTAND_HOME/workspaces/<slot>/mirror`），本机未改动时直接跳过网络 `rsync`，有改动时单向增量更新 `mirror`；新建沙箱经 `cp -a --reflink=auto` 克隆独立只读工作区并以 `virtiofsd --readonly --cache always` + Guest `OverlayFS` 挂载。再次对运行中沙箱执行 `overstand up` 时，不再重启 VM，直接经远端本地 `vsock` 将变化文件热更新写入 Guest `/workspace`（`upperdir`），保留后台进程与被忽略的构建产物（`target/`、`node_modules/` 等）；若沙箱内有已跟踪源码被修改/删除或新增冲突，默认 **Fail-Closed 中止并列出冲突路径**，显式传入 `--force` 方可覆盖冲突文件（仍保留构建产物）。默认尊重 `.gitignore` 与 `.overstandignore`，并支持 `--work-dir none`、`--no-sync`、`--force`、`--recreate`、`--sync-all` 与可重复的 `-x`/`--exclude <pattern>`（即便 `--sync-all` 也生效）；同步前自动进行纯 Go 大文件/大目录检测提醒，人类交互终端实时显示 `rsync` 进度（非 TTY，或 `TERM=dumb`、`CI` 非空且非 `0`/`false`、`OVERSTAND_NO_PROGRESS=1`/`true` 时仅输出简洁耗时）。
-- **并行沙箱内 `pi` 子 Agent 与独立凭证 `tmpfs` 注入（`overstand agent` / `overstand auth`）**：主 `pi` Agent 可通过 `overstand agent run --task <name> "<prompt>"` 并发拉起多个隔离沙箱子 Agent（按 `<parent>:task:<task-id>` 自动路由，支持 `--continue` 唤醒续跑），仅经 `stdout` 返回验证结论、不回写宿主机 diff。子 Agent 模型凭证独立存放在本机 `~/.config/overstand/credentials/pi`（与 `~/.pi/agent` 隔离），每次执行经端到端加密内层 SSH 流式注入 Guest `/run`（`tmpfs`，非 `tmpfs` 时 Fail-Closed），退出即由 `trap` 立即清除且绝不落盘。
+- **多 Profile 受管凭证、通用 `overstand exec` `tmpfs` 注入与并行 `pi` 子 Agent（`overstand auth` / `overstand exec` / `overstand agent`）**：本地受管凭证按 Profile 存放在本机 `~/.config/overstand/credentials/<profile>`（`0700`/`0600`，默认 `pi` 且兼容 `OVERSTAND_AGENT_AUTH_DIR`，与 `~/.pi/agent` 隔离），支持 `overstand auth set|put|login|status|clear [--profile <name>]` 管理任意凭据文件（`auth.json`、`token.json`、`.env` 等，打包自定义 profile 时拒绝符号链接与路径逃逸）。通过 `overstand exec [--name <inst>] [-R|--remote [<alias>]] [-H <alias>] [--local] [--auth <profile>[:<ENV_VAR>]] [--work-dir <guest-dir>] -- <command...>` 可将指定 profile 在本机内存中打包为 `tar`（零本机临时文件、零远端宿主机落盘），经端到端加密内层 SSH 直传 Guest `/run`（校验 `tmpfs`/`ramfs` 否则 Fail-Closed），导出环境变量（`pi` 默认导出 `PI_CODING_AGENT_DIR` 与 `OVERSTAND_AUTH_DIR`，其他 profile 默认导出 `OVERSTAND_AUTH_DIR`，支持 `<profile>:<ENV_VAR>` 自定义），退出即由 `trap` 立即清除且绝不落盘；不传 `--auth` 时可直接执行普通命令并透传 `stdin`。主 `pi` Agent 亦可通过 `overstand agent run --task <name> "<prompt>"`（底层复用同一套 `tmpfs` 注入脚本）并发拉起多个隔离沙箱子 Agent（按 `<parent>:task:<task-id>` 自动路由，支持 `--continue` 唤醒续跑），仅经 `stdout` 返回验证结论、不回写宿主机 diff。
 - **零记名自动会话路由（严格目录优先、可以失败绝不串台）**：`~/.ssh/config` 仅维护唯一一条受管规则 `Host overstand *.overstand`（内置 `ControlMaster no` 防止连接复用串会话）。多个 Agent 在同一仓库或不同仓库并行时，全员只需用 `overstand up`、`ssh overstand "..."`、`overstand stop`、`overstand archive` 和 `overstand down`——`overstand` 严格按以下三级 Fail-Closed 优先级路由，彻底杜绝跨仓库串台：
   1. **显式实例名（`<name>.overstand`、`--name`、`OVERSTAND_INSTANCE`）**：精确匹配，找不到立即报错不回退。
   2. **当前工作目录（`cwd`）最长前缀匹配**（仅匹配磁盘上真实存在的绑定目录）：命中唯一沙箱直接路由；同目录并发多沙箱时，再在这批候选内按**原生会话环境变量**（`OVERSTAND_SESSION`、`T3CODE_THREAD_ID`、`ANTIGRAVITY_CONVERSATION_ID`、`PI_SESSION_ID`、`CODEX_THREAD_ID` / `CODEX_SESSION_ID`、`CLAUDE_CODE_SESSION_ID`、`OPENCODE_SESSION_ID`、`GEMINI_SESSION_ID`、`TMUX_PANE` / `TERM_SESSION_ID` / `WT_SESSION`）或 **Linux 进程祖先链**（`(PID, starttime)`）消歧；无法唯一确定时 Fail-Closed。
@@ -122,8 +122,13 @@ ssh overstand "uname -a"
 overstand remote export list -H lab                    # 客户端仅支持只读查询允许导出的别名（禁止远程 allow/rm）
 overstand remote export -H lab /workspace/out results/run-01 --json  # 远端宿主机直连本地 vsock 拉取落盘，零绕道本机带宽，只增不改
 
-# 4. 在本机配置 overstand 专用的隔离模型凭证，并并发派发远端（或本地）沙箱内 pi 子 Agent
+# 4. 在本机配置多 Profile 隔离凭证，通用 tmpfs 注入执行或并发派发沙箱内 pi 子 Agent
 echo "$ANTHROPIC_API_KEY" | overstand auth set anthropic --key-stdin
+overstand auth put --profile codex ./auth.json
+overstand auth put --profile myapi ./secret.env --as .env
+overstand exec --auth codex:CODEX_HOME -- codex exec "Run unit tests"
+overstand exec -H lab --auth myapi --work-dir /workspace -- sh -c 'test -f "$OVERSTAND_AUTH_DIR/.env" && ./smoke.sh'
+
 overstand agent run -R lab --task tests "Run go test -race ./... and summarize any failures." &
 overstand agent run -R lab --task bench --work-dir none --mount corpus:/data/corpus "Analyze /data/corpus and summarize." &
 wait
@@ -147,6 +152,7 @@ overstand remote rm lab --purge                     # 清空本客户端在该�
 overstand --help
 overstand remote --help
 overstand auth --help
+overstand exec --help
 overstand agent --help
 ```
 
@@ -197,10 +203,10 @@ overstand skill list              # 查看安装状态
 ```text
 overstand/
 ├── cmd/
-│   ├── overstand/          # CLI (doctor / remote / mount / export / auth / agent / up / stop / archive / gc / list / env / down / logs / template / workspace / dial / net-daemon)
+│   ├── overstand/          # CLI (doctor / remote / mount / export / auth / exec / agent / up / stop / archive / gc / list / env / down / logs / template / workspace / dial / net-daemon)
 │   └── standd/             # 沙箱内静态守护进程 (OverlayFS/无挂载模式 + /data/... 纯只读数据挂载 + TUN 用户态网络 + 端口转发 + 生命周期控制 + 热更新 + 只读 Pull 导出 + AF_VSOCK SSH 桥接)
 ├── internal/
-│   ├── agentauth/          # overstand 专用 pi 凭证管理、内存 tar 打包、子任务会话键与 Guest tmpfs Fail-Closed 注入脚本
+│   ├── agentauth/          # 多 Profile 受管凭证管理、安全内存 tar 打包、子任务会话键与通用 Guest tmpfs Fail-Closed 注入脚本
 │   ├── chclient/           # Cloud Hypervisor Unix Socket REST API 客户端
 │   ├── exportproto/        # 主机 ↔ Guest vsock (2227) 只读 Pull 导出协议、双端内容净化与实时配额校验引擎
 │   ├── guest/              # Guest 内核参数解析、多公钥注入、时钟同步、TUN 网卡配置、eBPF 文件系统与 OverlayFS 初始化

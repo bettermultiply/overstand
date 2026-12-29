@@ -6,9 +6,9 @@
 
 ## 一、核心设计原则
 
-1. **对 Agent 零认知负担（Skill + 标准 SSH）**
-   - 大模型在预训练阶段已熟练掌握 `ssh`、`scp`、`rsync` 与标准 Shell，自定义复杂的 `exec`/`cp` 子命令反而增加幻觉率。
-   - `overstand` 通过一份极简的 `skills/overstand/SKILL.md` 暴露生命周期命令（`overstand up`、`overstand list`、`overstand stop`、`overstand archive`、`overstand down`）与并发子 Agent 委派命令（`overstand agent run`）。
+1. **对 Agent 零认知负担（Skill + 标准 SSH + 按需 `tmpfs` 注入）**
+   - 大模型在预训练阶段已熟练掌握 `ssh`、`scp`、`rsync` 与标准 Shell；常规沙箱命令直接走 `ssh overstand`，仅在需要零落盘 `tmpfs` 临时凭据注入（或受控命令执行）时提供精简的 `overstand exec --auth <profile>[:<ENV_VAR>] -- <command...>`。
+   - `overstand` 通过一份极简的 `skills/overstand/SKILL.md` 暴露生命周期命令（`overstand up`、`overstand list`、`overstand stop`、`overstand archive`、`overstand down`）、通用 `tmpfs` 凭据注入执行（`overstand exec`）与并发子 Agent 委派命令（`overstand agent run`）。
    - 沙箱启动后自动在 `~/.ssh/config` 注入 `Host overstand *.overstand`（底层通过 `ProxyCommand overstand dial %h` 走 `virtio-vsock`），Agent 直接通过 `ssh overstand` 进入沙箱工作，无需配置虚拟网卡、DHCP 或端口映射。
 
 2. **单向物理防手滑隔离（Read-Only `virtio-fs` + Guest `OverlayFS`）**
@@ -98,14 +98,14 @@
    - 单个主 `pi` 会话可通过 `overstand agent run --task <name> "<prompt>"` 并行派发 N 个隔离沙箱子 Agent。
    - 每个任务派生确定性子会话键 `OVERSTAND_SESSION=<parent-session>:task:<task-id>`，映射到独立 MicroVM 沙箱互不串扰；`pi` 会话历史持久化在 Guest 磁盘 `/var/lib/overstand/pi-sessions`，支持随时通过 `--task <name> --continue` 自动唤醒 `stopped`/`archived` 沙箱并续跑上下文。
 
-4. **专用凭证隔离与 `tmpfs` 临时注入（`cmd/overstand/auth.go`、`internal/agentauth`）**
-   - 沙箱模板（`templates/pi.Overstandfile`）保持完全干净、零凭证打包。
-   - 子 Agent 专用模型凭证独立存放在本机 `~/.config/overstand/credentials/pi`（`0700`/`0600`），与用户主 Agent 的 `~/.pi/agent` 物理隔离，由 `overstand auth set|login|status|clear` 管理。
-   - 每次 `overstand agent run` 在本机内存中将凭证打包为 `tar` 字节流（零临时文件），通过端到端加密的内层 SSH `stdin` 注入 Guest `/run/overstand/pi-agent-$$`：脚本先用 `stat -f -c %T /run` 校验必须为 `tmpfs`/`ramfs`（否则 Fail-Closed 拒绝注入），设置 `PI_CODING_AGENT_DIR` 指向该内存目录并注册 `trap 'rm -rf "$AUTH_DIR"' EXIT INT TERM HUP`，进程退出即清零且沙箱停机/归档时不会随磁盘持久化。
+4. **多 Profile 受管凭证隔离与通用 `tmpfs` 临时注入（`cmd/overstand/auth.go`、`cmd/overstand/exec.go`、`internal/agentauth`）**
+   - 沙箱模板（如 `templates/pi.Overstandfile`）保持完全干净、零凭证打包。
+   - 本地受管凭证按 Profile 存放在本机 `~/.config/overstand/credentials/<profile>`（`0700`/`0600`，严格校验 profile 名 `^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$` 防路径穿越）；默认 profile 为 `pi`（兼容 `OVERSTAND_AGENT_AUTH_DIR`，与用户主 Agent 的 `~/.pi/agent` 物理隔离），由 `overstand auth set|put|login|status|clear [--profile <name>]` 管理。`pi` profile 仅打包 `auth.json`、`models.json`、`settings.json`，自定义 profile 安全打包目录内普通文件与受控子目录（拒绝符号链接与路径逃逸，强制保持 `0600`/`0700` 权限）。
+   - `overstand exec [--name <inst>] [-R|--remote [<alias>]] [-H <alias>] [--local] [--auth <profile>[:<ENV_VAR>]] [--work-dir <guest-dir>] -- <command...>` 与 `overstand agent run` 复用同一套 `BuildGuestExecScript` 底层注入实现：仅从本机受管 profile 目录在内存中打包为 `tar` 字节流（零本机临时文件、零远端宿主机落盘），经端到端加密内层 SSH `stdin` 直传 Guest；Guest 脚本通过 `stat -f -c %T /run` 校验 `/run` 必须为 `tmpfs`/`ramfs`（不做 `swapon` 拦截，非内存盘时 Fail-Closed 退出 `78`），以 `umask 077` 创建 `0700` 目录 `/run/overstand/auth-<profile>-$$` 并注册 `trap 'rm -rf "$AUTH_DIR"' EXIT INT TERM HUP`，导出环境变量（`pi` 默认导出 `PI_CODING_AGENT_DIR` 与 `OVERSTAND_AUTH_DIR`，其他 profile 默认导出 `OVERSTAND_AUTH_DIR`，指定 `<profile>:<ENV_VAR>` 时校验合法环境变量名并导出指定变量），注入时将命令 `stdin` 重定向为 `</dev/null` 并透传 `stdout`/`stderr` 与退出码；进程退出即清零，停机或归档时绝不随磁盘持久化。
 
 ## 四、版本演进路线
 
 - **v0.1**：最小可用闭环（CoW 克隆、`virtiofsd --readonly` + `OverlayFS`、免密 `ssh overstand`、`standd` `AF_VSOCK` 转发）。
 - **v0.2 – v0.3**：免 root gVisor 用户态网络栈、零记名会话反查路由、`Overstandfile` 分层模板、`running -> stopped -> archived` 空闲分级回收与双端保稀疏 `zstd` 归档、`overstand doctor` 与内嵌 `SKILL.md`。
-- **v0.4（当前主干）**：`--work-dir none` 无挂载模式与多公钥注入、无守护进程 OpenSSH 远端 KVM 宿主机路由、受管单向 `rsync --link-dest` 工作区快照、`overstand auth` 隔离凭证与 `overstand agent run` 并行 `pi` 子 Agent `tmpfs` 注入。
+- **v0.4（当前主干）**：`--work-dir none` 无挂载模式与多公钥注入、无守护进程 OpenSSH 远端 KVM 宿主机路由、受管单向 `mirror` + Reflink 克隆 + `vsock` 热更新、多只读 `--mount` (`/data/...`)、严格目录优先 Fail-Closed 路由、多 Profile `overstand auth` 与通用 `overstand exec --auth` / `overstand agent run` `tmpfs` 临时注入。
 - **后续规划**：Cloud Hypervisor Snapshot/Restore 亚秒级状态重置、VFIO/GPU 直通可选参数。

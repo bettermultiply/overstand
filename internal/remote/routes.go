@@ -938,6 +938,104 @@ func pickMountlessBySession(cands []routeCandidate, caller sandbox.SessionContex
 	return routeCandidate{}, false
 }
 
+// ResolveInstanceOnHost uniquely resolves a sandbox instance name on a specific remote Target
+// from local routes.json using strict directory-first Fail-Closed routing:
+//  1. Longest-prefix cwd match among non-stale routes targeting host (disambiguated by session).
+//  2. Exact session match among mountless (--work-dir none) routes targeting host.
+//  3. Otherwise fails closed without falling back to another directory's sandbox.
+func ResolveInstanceOnHost(mgr *sandbox.Manager, target Target, cwd string, session *sandbox.SessionContext) (string, error) {
+	if mgr == nil {
+		return "", fmt.Errorf("cannot resolve remote sandbox on %s without local state manager; pass --name <instance>", target.Host)
+	}
+	routes, err := ListRoutes(mgr.StateRoot)
+	if err != nil {
+		return "", err
+	}
+	var hostRoutes []SessionRoute
+	for _, r := range routes {
+		if r.Host != target.Host {
+			continue
+		}
+		if target.Port > 0 && r.Port > 0 && r.Port != target.Port {
+			continue
+		}
+		if strings.TrimSpace(r.RemoteInstance) == "" {
+			continue
+		}
+		hostRoutes = append(hostRoutes, r)
+	}
+
+	caller := sandbox.CurrentSessionContext()
+	if session != nil {
+		caller = *session
+	}
+	cleanCwd := strings.TrimSpace(cwd)
+	if cleanCwd == "" {
+		cleanCwd, _ = os.Getwd()
+	}
+	if cleanCwd != "" && !sandbox.IsWorkDirNone(cleanCwd) {
+		if canon, err := sandbox.CanonicalDir(cleanCwd); err == nil {
+			cleanCwd = canon
+		}
+	} else {
+		cleanCwd = ""
+	}
+
+	hostLabel := target.Host
+	if target.Alias != "" {
+		hostLabel = fmt.Sprintf("%s (%s)", target.Alias, target.Host)
+	}
+
+	if len(hostRoutes) == 0 {
+		return "", fmt.Errorf("no sandbox on remote host %s is bound to current directory %s; run `overstand up --remote` first or pass `--name <instance>`", hostLabel, displayWorkDir(cleanCwd))
+	}
+
+	cands := buildUnifiedCandidates(nil, hostRoutes)
+	if cleanCwd != "" {
+		var matches []routeCandidate
+		bestLen := -1
+		for _, c := range cands {
+			wd := strings.TrimSpace(c.synth.WorkDir)
+			if wd == "" || sandbox.IsWorkDirNone(wd) || c.route.IsLocalWorkDirMissing() {
+				continue
+			}
+			if canon, err := sandbox.CanonicalDir(wd); err == nil {
+				wd = canon
+			}
+			if !sandbox.IsPathWithin(cleanCwd, wd) {
+				continue
+			}
+			if len(wd) > bestLen {
+				bestLen = len(wd)
+				matches = []routeCandidate{c}
+			} else if len(wd) == bestLen {
+				matches = append(matches, c)
+			}
+		}
+		if len(matches) == 1 {
+			return strings.TrimSpace(matches[0].route.RemoteInstance), nil
+		}
+		if len(matches) > 1 {
+			if picked, ok := pickBySession(matches, caller); ok {
+				return strings.TrimSpace(picked.route.RemoteInstance), nil
+			}
+			var lines []string
+			for _, m := range matches {
+				lines = append(lines, fmt.Sprintf("  - %s  %-22s %s   (--name %s)", m.route.hostLabel(), m.route.RemoteInstance, displayWorkDir(m.route.LocalWorkDir), m.route.RemoteInstance))
+			}
+			return "", fmt.Errorf(
+				"multiple sandboxes on remote host %s match %s and could not be distinguished by session:\n%s\nPass `--name <instance>` or set `OVERSTAND_INSTANCE=<instance>`.",
+				hostLabel, cleanCwd, strings.Join(lines, "\n"),
+			)
+		}
+	}
+
+	if picked, ok := pickMountlessBySession(cands, caller); ok {
+		return strings.TrimSpace(picked.route.RemoteInstance), nil
+	}
+	return "", formatNoBoundSandboxError(cleanCwd, cands)
+}
+
 // ResolveRemoteHostFromRoutes attempts to uniquely identify a remote Target from
 // local routes.json using an explicit instance name, the caller's cwd, or the
 // caller's session. It returns (target, nil) on a unique match, (nil, nil) when
