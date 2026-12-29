@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 
@@ -1505,6 +1506,9 @@ type parsedRemoteUpArgs struct {
 	localWorkDir string
 	noSync       bool
 	syncAll      bool
+	asJSON       bool
+	quiet        bool
+	parseErr     error
 	excludes     []string
 	mounts       []string
 	passThrough  []string
@@ -1518,6 +1522,9 @@ func parseRemoteUpArgs(args []string) parsedRemoteUpArgs {
 		"--no-sync": true, "-no-sync": true,
 		"--force": true, "-force": true,
 		"--sync-all": true, "-sync-all": true,
+		"--json": true, "-json": true,
+		"--quiet": true, "-quiet": true,
+		"-q": true,
 		"-h": true, "--help": true,
 	}
 	var out parsedRemoteUpArgs
@@ -1528,6 +1535,26 @@ func parseRemoteUpArgs(args []string) parsedRemoteUpArgs {
 			out.noSync = true
 		case a == "--sync-all" || a == "-sync-all":
 			out.syncAll = true
+		case a == "--json" || a == "-json":
+			out.asJSON = true
+		case strings.HasPrefix(a, "--json=") || strings.HasPrefix(a, "-json="):
+			v := a[strings.IndexByte(a, '=')+1:]
+			b, err := strconv.ParseBool(strings.TrimSpace(v))
+			if err != nil && out.parseErr == nil {
+				out.parseErr = fmt.Errorf("invalid boolean value %q for --json", v)
+			} else {
+				out.asJSON = b
+			}
+		case a == "-q" || a == "--quiet" || a == "-quiet":
+			out.quiet = true
+		case strings.HasPrefix(a, "-q=") || strings.HasPrefix(a, "--quiet=") || strings.HasPrefix(a, "-quiet="):
+			v := a[strings.IndexByte(a, '=')+1:]
+			b, err := strconv.ParseBool(strings.TrimSpace(v))
+			if err != nil && out.parseErr == nil {
+				out.parseErr = fmt.Errorf("invalid boolean value %q for %s", v, a[:strings.IndexByte(a, '=')])
+			} else {
+				out.quiet = b
+			}
 		case a == "-x" || a == "--exclude" || a == "-exclude":
 			if i+1 < len(args) {
 				i++
@@ -1590,8 +1617,79 @@ func parseRemoteUpArgs(args []string) parsedRemoteUpArgs {
 	return out
 }
 
+func isUnsupportedUpJSONFlag(stdout, stderr string) bool {
+	combined := strings.ToLower(stdout + "\n" + stderr)
+	return strings.Contains(combined, "flag provided but not defined: -json") ||
+		strings.Contains(combined, "unknown flag: --json")
+}
+
+// filteringLineWriter streams complete lines in real time to dst while recording
+// all bytes in buf and suppressing lines matching omitLine (used to avoid leaking
+// a transient legacy `flag provided but not defined: -json` error before fallback).
+type filteringLineWriter struct {
+	dst      io.Writer
+	buf      *bytes.Buffer
+	pending  bytes.Buffer
+	omitLine func(line string) bool
+}
+
+func (w *filteringLineWriter) Write(p []byte) (int, error) {
+	if w.buf != nil {
+		_, _ = w.buf.Write(p)
+	}
+	for _, b := range p {
+		w.pending.WriteByte(b)
+		if b == '\n' {
+			w.flushPending()
+		}
+	}
+	return len(p), nil
+}
+
+func (w *filteringLineWriter) flushPending() {
+	if w.pending.Len() == 0 {
+		return
+	}
+	line := w.pending.String()
+	w.pending.Reset()
+	if w.omitLine != nil && w.omitLine(line) {
+		return
+	}
+	if w.dst != nil {
+		_, _ = io.WriteString(w.dst, line)
+	}
+}
+
+func (w *filteringLineWriter) Flush() {
+	w.flushPending()
+}
+
+func extractLegacyRestartNotice(rawOut, instName string) string {
+	for _, line := range strings.Split(rawOut, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "Notice") {
+			if idx := strings.Index(trimmed, ":"); idx >= 0 {
+				msg := strings.TrimSpace(trimmed[idx+1:])
+				if msg != "" {
+					if instName != "" {
+						return fmt.Sprintf("sandbox %q: %s", instName, msg)
+					}
+					return msg
+				}
+			}
+		}
+	}
+	return ""
+}
+
 func runRemoteUp(ctx context.Context, mgr *sandbox.Manager, target remote.Target, args []string) error {
 	parsed := parseRemoteUpArgs(args)
+	if parsed.parseErr != nil {
+		return parsed.parseErr
+	}
+	if parsed.asJSON && parsed.quiet {
+		return fmt.Errorf("cannot specify both --json and -q/--quiet")
+	}
 	if len(parsed.mounts) > 0 {
 		if err := sandbox.PreValidateMountFlags(parsed.mounts, true); err != nil {
 			return err
@@ -1603,11 +1701,11 @@ func runRemoteUp(ctx context.Context, mgr *sandbox.Manager, target remote.Target
 		return fmt.Errorf("prepare local client SSH config/key: %w", err)
 	}
 
-	fwdArgs := append([]string{"up"}, parsed.passThrough...)
+	baseFwdArgs := append([]string{"up"}, parsed.passThrough...)
 
 	canonLocalDir := ""
 	if sandbox.IsWorkDirNone(parsed.localWorkDir) {
-		fwdArgs = append(fwdArgs, "--work-dir", sandbox.WorkDirNone)
+		baseFwdArgs = append(baseFwdArgs, "--work-dir", sandbox.WorkDirNone)
 	} else {
 		localDir := parsed.localWorkDir
 		if localDir == "" {
@@ -1624,32 +1722,92 @@ func runRemoteUp(ctx context.Context, mgr *sandbox.Manager, target remote.Target
 		if err != nil {
 			return err
 		}
-		fwdArgs = append(fwdArgs, "--workspace-slot", slot)
+		baseFwdArgs = append(baseFwdArgs, "--workspace-slot", slot)
 		if parsed.noSync {
-			fwdArgs = append(fwdArgs, "--no-sync")
+			baseFwdArgs = append(baseFwdArgs, "--no-sync")
 		}
 	}
 
 	if localPubKey != "" {
-		fwdArgs = append(fwdArgs, "--authorized-key", localPubKey)
+		baseFwdArgs = append(baseFwdArgs, "--authorized-key", localPubKey)
 	}
+
+	// Always request structured JSON from the remote host (never forward -q/--quiet)
+	// so the client parses UpResult cleanly, persists routes.json accurately, and renders
+	// stdout/stderr according to local CLI flags.
+	fwdArgs := append(append([]string(nil), baseFwdArgs...), "--json")
 
 	caller := sandbox.CurrentSessionContext()
 	env := remote.ForwardEnv(target.ClientID)
 
 	var capture bytes.Buffer
+	var stderrBuf bytes.Buffer
+	stderrStream := &filteringLineWriter{
+		dst: os.Stderr,
+		buf: &stderrBuf,
+		omitLine: func(line string) bool {
+			return isUnsupportedUpJSONFlag("", line)
+		},
+	}
 	err = remote.RunCommand(ctx, remote.ExecOptions{
 		Target: target,
 		Env:    env,
 		Args:   fwdArgs,
-		Stdout: io.MultiWriter(os.Stdout, &capture),
-		Stderr: os.Stderr,
+		Stdout: &capture,
+		Stderr: stderrStream,
 	})
+	stderrStream.Flush()
 	if err != nil {
-		return propagateExitErr(err)
+		// Backward compatibility: older remote binaries that reject `up --json`.
+		if isUnsupportedUpJSONFlag(capture.String(), stderrBuf.String()) {
+			if parsed.asJSON {
+				return fmt.Errorf("remote overstand on %s does not support `up --json`; upgrade it with `overstand remote upgrade`", target.Host)
+			}
+			capture.Reset()
+			err = remote.RunCommand(ctx, remote.ExecOptions{
+				Target: target,
+				Env:    env,
+				Args:   baseFwdArgs,
+				Stdout: &capture,
+				Stderr: os.Stderr,
+			})
+			if err != nil {
+				return propagateExitErr(err)
+			}
+		} else {
+			return propagateExitErr(err)
+		}
 	}
 
-	remoteInst := remote.ParseUpSandboxName(capture.String())
+	if res, ok := remote.ParseUpResult(capture.Bytes()); ok {
+		res.Host = target.Host
+		res.HostAlias = target.Alias
+		if strings.TrimSpace(res.SSHAlias) == "" {
+			res.SSHAlias = sandbox.CanonicalSSHHost
+		}
+		if strings.TrimSpace(res.DirectSSHAlias) == "" {
+			res.DirectSSHAlias = sandbox.DirectSSHAlias(res.Name)
+		}
+
+		_ = remote.UpsertSessionRoute(mgr.StateRoot, remote.SessionRoute{
+			HostAlias:      target.Alias,
+			Host:           target.Host,
+			Port:           target.Port,
+			RemoteBin:      target.RemoteBin,
+			ClientID:       target.ClientID,
+			RemoteInstance: res.Name,
+			LocalWorkDir:   canonLocalDir,
+			RawSessionKey:  caller.SessionKey,
+			NormSessionKey: remote.NormalizeClientSession(caller, target.ClientID),
+			OwnerAncestors: caller.Ancestors,
+		})
+
+		return emitUpOutput(os.Stdout, os.Stderr, res, parsed.asJSON, parsed.quiet)
+	}
+
+	// Backward-compatible fallback when an older remote binary returns plain text.
+	rawOut := capture.String()
+	remoteInst := remote.ParseUpSandboxName(rawOut)
 	_ = remote.UpsertSessionRoute(mgr.StateRoot, remote.SessionRoute{
 		HostAlias:      target.Alias,
 		Host:           target.Host,
@@ -1662,7 +1820,18 @@ func runRemoteUp(ctx context.Context, mgr *sandbox.Manager, target remote.Target
 		NormSessionKey: remote.NormalizeClientSession(caller, target.ClientID),
 		OwnerAncestors: caller.Ancestors,
 	})
-	return nil
+
+	if parsed.asJSON {
+		return fmt.Errorf("remote overstand on %s returned non-JSON output for `up --json`; upgrade it with `overstand remote upgrade`", target.Host)
+	}
+	if parsed.quiet {
+		if notice := extractLegacyRestartNotice(rawOut, remoteInst); notice != "" {
+			fmt.Fprintf(os.Stderr, "[overstand] notice: %s\n", notice)
+		}
+		return nil
+	}
+	_, err = io.WriteString(os.Stdout, rawOut)
+	return err
 }
 
 func runSessionRemoteDown(ctx context.Context, mgr *sandbox.Manager, target remote.Target, explicitInst string, cleanedArgs []string) error {

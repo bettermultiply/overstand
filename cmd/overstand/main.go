@@ -215,6 +215,9 @@ func runUp(ctx context.Context, args []string) error {
 		noSync      = fs.Bool("no-sync", false, "Remote mode: skip rsync and live vsock hot-sync; reuse existing sandbox/baseline as-is")
 		forceSync   = fs.Bool("force", false, "Remote mode: overwrite conflicting sandbox /workspace source files during live hot-sync")
 		_           = fs.Bool("sync-all", false, "Remote mode: include gitignored files during workspace baseline sync")
+		asJSON      = fs.Bool("json", false, "Output structured JSON result to stdout (mutually exclusive with -q/--quiet)")
+		quiet       = fs.Bool("quiet", false, "Suppress routine success summary on stdout (errors and critical notices still go to stderr)")
+		quietS      = fs.Bool("q", false, "Shorthand for --quiet")
 		timeout     = fs.Duration("timeout", defaultBootTimeout(25*time.Second), "Boot & SSH readiness timeout (env: OVERSTAND_BOOT_TIMEOUT)")
 		pubFlags     multiStringFlag
 		authKeys     multiStringFlag
@@ -268,8 +271,14 @@ Lifecycle & Naming Flags:
       --no-wait               Return immediately after vm.boot without waiting for SSH
       --timeout <dur>         Boot & SSH readiness timeout (default: 25s)
 
+Output Flags:
+      --json                  Output structured JSON result to stdout (mutually exclusive with -q/--quiet)
+  -q, --quiet                 Suppress routine success summary on stdout (errors & restart notices still go to stderr)
+
 Examples:
   overstand up
+  overstand up --json
+  overstand up -q
   overstand up --image go -p 8080:8080
   overstand up --mount corpus,logs
   overstand up --mount /local/datasets/corpus:/data/corpus --mount /local/logs:/data/logs
@@ -286,10 +295,18 @@ Examples:
 		"--no-sync": true, "-no-sync": true,
 		"--force": true, "-force": true,
 		"--sync-all": true, "-sync-all": true,
+		"--json": true, "-json": true,
+		"--quiet": true, "-quiet": true,
+		"-q": true,
 		"-h": true, "--help": true,
 	}
 	if err := fs.Parse(reorderFlagsFirst(args, boolFlags)); err != nil {
 		return err
+	}
+
+	isQuiet := *quiet || *quietS
+	if *asJSON && isQuiet {
+		return fmt.Errorf("cannot specify both --json and -q/--quiet")
 	}
 
 	netExplicit := false
@@ -359,22 +376,19 @@ Examples:
 		return err
 	}
 
-	directAlias := sandbox.DirectSSHAlias(st.Name)
-	wsDisplay := st.WorkDir
-	if strings.TrimSpace(wsDisplay) == "" {
-		wsDisplay = "(standalone disk)"
+	hasTemplates := false
+	if templates, _ := mgr.ListTemplates(); len(templates) > 0 {
+		hasTemplates = true
 	}
-	if st.ReusedExisting {
-		if st.HotSynced {
-			fmt.Printf("Sandbox %q hot-synced /workspace without restart (%d updated, %d deleted; connect via: ssh %s or ssh %s).\n",
-				st.Name, st.HotSyncUpdated, st.HotSyncDeleted, st.SSHAlias, directAlias)
-		} else {
-			fmt.Printf("Sandbox %q already running for %s (connect via: ssh %s or ssh %s; pass --recreate to reset).\n",
-				st.Name, wsDisplay, st.SSHAlias, directAlias)
-		}
-		return nil
-	}
+	res := buildUpResult(st, selectedImage, hasTemplates)
+	return emitUpOutput(os.Stdout, os.Stderr, res, *asJSON, isQuiet)
+}
 
+// UpResult and UpMount alias the shared structured `overstand up` result types.
+type UpResult = remote.UpResult
+type UpMount = remote.UpMount
+
+func buildUpResult(st *sandbox.InstanceState, selectedImage string, hasTemplates bool) UpResult {
 	sourceLabel := "base image"
 	if st.Template != "" {
 		sourceLabel = fmt.Sprintf("template %q", st.Template)
@@ -382,52 +396,167 @@ Examples:
 		sourceLabel = fmt.Sprintf("image %q", selectedImage)
 	}
 
-	if st.RestartedFrom == "workspace-refresh" {
-		fmt.Printf("Sandbox %q refreshed workspace snapshot and restarted!\n", st.Name)
-		fmt.Printf("  Notice   : Guest disk and caches were preserved; /workspace now reflects the latest snapshot (previous running processes and /tmp state are gone).\n")
-	} else if st.RestartedFrom != "" {
-		if st.WorkspaceRefreshed {
-			fmt.Printf("Sandbox %q restarted from %s state with refreshed workspace snapshot!\n", st.Name, st.RestartedFrom)
-			fmt.Printf("  Notice   : Guest disk and caches were preserved; /workspace now reflects the latest snapshot (previous running processes and /tmp state are gone).\n")
-		} else if st.HotSynced {
-			fmt.Printf("Sandbox %q restarted from %s state and hot-synced /workspace (%d updated, %d deleted)!\n", st.Name, st.RestartedFrom, st.HotSyncUpdated, st.HotSyncDeleted)
-			fmt.Printf("  Notice   : Guest disk, build artifacts, and /workspace edits were preserved, then updated from host; previous running processes and /tmp state are gone.\n")
-		} else {
-			fmt.Printf("Sandbox %q restarted from %s state!\n", st.Name, st.RestartedFrom)
-			fmt.Printf("  Notice   : Disk and /workspace changes were preserved, but previous running processes and /tmp state are gone.\n")
+	var mounts []UpMount
+	if len(st.ReadOnlyMounts) > 0 {
+		mounts = make([]UpMount, 0, len(st.ReadOnlyMounts))
+		for _, rm := range st.ReadOnlyMounts {
+			mounts = append(mounts, UpMount{
+				Source:   rm.Source,
+				HostPath: rm.HostPath,
+				Target:   rm.Target,
+			})
 		}
-	} else {
-		fmt.Printf("Sandbox %q is ready!\n", st.Name)
-	}
-	fmt.Printf("  Connect  : ssh %s   (direct: ssh %s)\n", st.SSHAlias, directAlias)
-	if st.SessionSource != "" {
-		fmt.Printf("  Session  : auto-bound via %s\n", st.SessionSource)
-	} else {
-		fmt.Printf("  Session  : auto-bound via process ancestry + workspace dir\n")
-	}
-	if strings.TrimSpace(st.WorkDir) == "" {
-		fmt.Printf("  Workspace: /workspace (standalone disk, no host virtio-fs mount)\n")
-	} else {
-		fmt.Printf("  Workspace: %s -> /workspace (virtio-fs ro + guest OverlayFS)\n", st.WorkDir)
-	}
-	for _, rm := range st.ReadOnlyMounts {
-		fmt.Printf("  Mount    : %s -> %s (virtio-fs ro)\n", rm.HostPath, rm.Target)
-	}
-	fmt.Printf("  Runtime  : %s (%d vCPU, %d MiB RAM, net=%s)\n", sourceLabel, st.CPUs, st.MemoryMiB, st.NetMode)
-	if len(st.Ports) > 0 {
-		var ps []string
-		for _, p := range st.Ports {
-			ps = append(ps, p.String())
-		}
-		fmt.Printf("  Ports    : %s\n", strings.Join(ps, ", "))
 	}
 
-	if st.RestartedFrom == "" {
-		if templates, _ := mgr.ListTemplates(); len(templates) == 0 {
-			fmt.Printf("  Tip      : Build reusable images with `overstand template build -f templates/go.Overstandfile --as go`, then run `overstand up --image go`.\n")
-		}
+	var ports []netstack.PortMapping
+	if len(st.Ports) > 0 {
+		ports = append([]netstack.PortMapping(nil), st.Ports...)
 	}
+
+	sshAlias := strings.TrimSpace(st.SSHAlias)
+	if sshAlias == "" {
+		sshAlias = sandbox.CanonicalSSHHost
+	}
+
+	return UpResult{
+		Name:               st.Name,
+		SSHAlias:           sshAlias,
+		DirectSSHAlias:     sandbox.DirectSSHAlias(st.Name),
+		WorkDir:            st.WorkDir,
+		Mounts:             mounts,
+		SessionSource:      st.SessionSource,
+		SourceLabel:        sourceLabel,
+		CPUs:               st.CPUs,
+		MemoryMiB:          st.MemoryMiB,
+		NetMode:            st.NetMode,
+		Ports:              ports,
+		Reused:             st.ReusedExisting,
+		RestartedFrom:      st.RestartedFrom,
+		WorkspaceRefreshed: st.WorkspaceRefreshed,
+		HotSynced:          st.HotSynced,
+		HotSyncUpdated:     st.HotSyncUpdated,
+		HotSyncDeleted:     st.HotSyncDeleted,
+		HasTemplates:       hasTemplates,
+	}
+}
+
+func formatUpRestartNotice(res UpResult) string {
+	switch {
+	case res.RestartedFrom == "workspace-refresh":
+		return fmt.Sprintf(
+			"sandbox %q refreshed workspace snapshot and restarted; guest disk and caches were preserved, but previous running processes and /tmp state are gone.",
+			res.Name,
+		)
+	case res.WorkspaceRefreshed:
+		return fmt.Sprintf(
+			"sandbox %q restarted from %s state with refreshed workspace snapshot; guest disk and caches were preserved, but previous running processes and /tmp state are gone.",
+			res.Name, res.RestartedFrom,
+		)
+	case res.HotSynced:
+		return fmt.Sprintf(
+			"sandbox %q restarted from %s state and hot-synced /workspace (%d updated, %d deleted); guest disk, build artifacts, and /workspace edits were preserved, then updated from host; previous running processes and /tmp state are gone.",
+			res.Name, res.RestartedFrom, res.HotSyncUpdated, res.HotSyncDeleted,
+		)
+	default:
+		return sandbox.RestartNoticeText(res.Name, res.RestartedFrom)
+	}
+}
+
+func emitUpOutput(outW, errW io.Writer, res UpResult, asJSON, quiet bool) error {
+	if asJSON {
+		enc := json.NewEncoder(outW)
+		enc.SetIndent("", "  ")
+		return enc.Encode(res)
+	}
+	if quiet {
+		if res.RestartedFrom != "" {
+			fmt.Fprintf(errW, "[overstand] notice: %s\n", formatUpRestartNotice(res))
+		}
+		return nil
+	}
+	renderUpHuman(outW, res)
 	return nil
+}
+
+func renderUpHuman(w io.Writer, res UpResult) {
+	sshAlias := strings.TrimSpace(res.SSHAlias)
+	if sshAlias == "" {
+		sshAlias = sandbox.CanonicalSSHHost
+	}
+	directAlias := strings.TrimSpace(res.DirectSSHAlias)
+	if directAlias == "" && strings.TrimSpace(res.Name) != "" {
+		directAlias = sandbox.DirectSSHAlias(res.Name)
+	}
+	wsDisplay := res.WorkDir
+	if strings.TrimSpace(wsDisplay) == "" {
+		wsDisplay = "(standalone disk)"
+	}
+	if res.Reused {
+		if res.HotSynced {
+			fmt.Fprintf(w, "Sandbox %q hot-synced /workspace without restart (%d updated, %d deleted; connect via: ssh %s or ssh %s).\n",
+				res.Name, res.HotSyncUpdated, res.HotSyncDeleted, sshAlias, directAlias)
+		} else {
+			fmt.Fprintf(w, "Sandbox %q already running for %s (connect via: ssh %s or ssh %s; pass --recreate to reset).\n",
+				res.Name, wsDisplay, sshAlias, directAlias)
+		}
+		return
+	}
+
+	sourceLabel := strings.TrimSpace(res.SourceLabel)
+	if sourceLabel == "" {
+		sourceLabel = "base image"
+	}
+
+	if res.RestartedFrom == "workspace-refresh" {
+		fmt.Fprintf(w, "Sandbox %q refreshed workspace snapshot and restarted!\n", res.Name)
+		fmt.Fprintf(w, "  Notice   : Guest disk and caches were preserved; /workspace now reflects the latest snapshot (previous running processes and /tmp state are gone).\n")
+	} else if res.RestartedFrom != "" {
+		if res.WorkspaceRefreshed {
+			fmt.Fprintf(w, "Sandbox %q restarted from %s state with refreshed workspace snapshot!\n", res.Name, res.RestartedFrom)
+			fmt.Fprintf(w, "  Notice   : Guest disk and caches were preserved; /workspace now reflects the latest snapshot (previous running processes and /tmp state are gone).\n")
+		} else if res.HotSynced {
+			fmt.Fprintf(w, "Sandbox %q restarted from %s state and hot-synced /workspace (%d updated, %d deleted)!\n", res.Name, res.RestartedFrom, res.HotSyncUpdated, res.HotSyncDeleted)
+			fmt.Fprintf(w, "  Notice   : Guest disk, build artifacts, and /workspace edits were preserved, then updated from host; previous running processes and /tmp state are gone.\n")
+		} else {
+			fmt.Fprintf(w, "Sandbox %q restarted from %s state!\n", res.Name, res.RestartedFrom)
+			fmt.Fprintf(w, "  Notice   : Disk and /workspace changes were preserved, but previous running processes and /tmp state are gone.\n")
+		}
+	} else {
+		fmt.Fprintf(w, "Sandbox %q is ready!\n", res.Name)
+	}
+	fmt.Fprintf(w, "  Connect  : ssh %s   (direct: ssh %s)\n", sshAlias, directAlias)
+	if strings.TrimSpace(res.Host) != "" {
+		hostLabel := res.Host
+		if strings.TrimSpace(res.HostAlias) != "" {
+			hostLabel = fmt.Sprintf("%s (%s)", res.HostAlias, res.Host)
+		}
+		fmt.Fprintf(w, "  Host     : %s\n", hostLabel)
+	}
+	if strings.TrimSpace(res.SessionSource) != "" {
+		fmt.Fprintf(w, "  Session  : auto-bound via %s\n", res.SessionSource)
+	} else {
+		fmt.Fprintf(w, "  Session  : auto-bound via process ancestry + workspace dir\n")
+	}
+	if strings.TrimSpace(res.WorkDir) == "" {
+		fmt.Fprintf(w, "  Workspace: /workspace (standalone disk, no host virtio-fs mount)\n")
+	} else {
+		fmt.Fprintf(w, "  Workspace: %s -> /workspace (virtio-fs ro + guest OverlayFS)\n", res.WorkDir)
+	}
+	for _, rm := range res.Mounts {
+		fmt.Fprintf(w, "  Mount    : %s -> %s (virtio-fs ro)\n", rm.HostPath, rm.Target)
+	}
+	fmt.Fprintf(w, "  Runtime  : %s (%d vCPU, %d MiB RAM, net=%s)\n", sourceLabel, res.CPUs, res.MemoryMiB, res.NetMode)
+	if len(res.Ports) > 0 {
+		ps := make([]string, 0, len(res.Ports))
+		for _, p := range res.Ports {
+			ps = append(ps, p.String())
+		}
+		fmt.Fprintf(w, "  Ports    : %s\n", strings.Join(ps, ", "))
+	}
+
+	if res.RestartedFrom == "" && !res.HasTemplates {
+		fmt.Fprintf(w, "  Tip      : Build reusable images with `overstand template build -f templates/go.Overstandfile --as go`, then run `overstand up --image go`.\n")
+	}
 }
 
 func runStop(ctx context.Context, args []string) error {

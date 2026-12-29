@@ -16,7 +16,7 @@
 - **空闲自动分级回收、双端保稀疏 `zstd` 归档与无感自动唤醒**：
   - **活跃会话内核锁保护**：`ssh overstand` 期间持有内核 `flock` 会话租约（即使进程被 `SIGKILL` 也不会残留假活跃计数），有活跃连接时绝不误停。
   - **两级自动回收（零配置自退出守护进程）**：沙箱空闲达到 `--idle-stop`（默认 `30m`，可通过 `OVERSTAND_IDLE_STOP` 或 `--idle-stop off` 配置）自动优雅关机释放内存（`running -> stopped`）；停机持续 `--idle-archive`（默认 `2h`，可通过 `OVERSTAND_IDLE_ARCHIVE` 配置）自动使用纯 Go `zstd` 做双端保稀疏压缩归档（`stopped -> archived`，压缩时经 `SEEK_DATA`/`SEEK_HOLE` + 4 KiB 零块扫描跳过空洞与零块，解压时按非零区间写回稀疏文件）。所有沙箱归档或销毁后后台回收进程自动退出，零常驻负担。
-  - **状态可观测与透明唤醒**：`overstand list`（及 `--json`）实时展示 `running` / `stopped` / `archived`、活跃连接数与空闲时长；再次执行 `ssh overstand` 或 `overstand up` 自动解压唤醒原盘，并向 Agent 明确提示沙箱已重启、先前内存中的进程与 `/tmp` 状态已消失（`ssh` 下走 `stderr`，不污染 `stdout`）。
+  - **状态可观测、结构化输出与透明唤醒**：`overstand up` 支持 `--json`（输出统一结构化 `UpResult`）与 `-q`/`--quiet`（两者互斥；`-q` 仅抑制终端 `stdout` 常规成功摘要，错误、冲突清单、大文件提醒及停机/归档唤醒后的进程与 `/tmp` 重置 Notice 仍输出至 `stderr`）；远端模式下客户端始终通过 `--json` 与远端控制面通信、精确写入 `routes.json` 并在客户端渲染最终输出。`overstand list`（及 `--json`）实时展示 `running` / `stopped` / `archived`、活跃连接数与空闲时长；再次执行 `ssh overstand` 或 `overstand up` 自动解压唤醒原盘，并向 Agent 明确提示沙箱已重启、先前内存中的进程与 `/tmp` 状态已消失（`ssh` 与 `up -q` 下走 `stderr`，不污染 `stdout`）。
 - **开箱即用的免 root 全功能网络**：内置纯 Go 用户态网络栈（基于 gVisor netstack，经 `virtio-vsock` + Guest `eth0` TUN 透传），无需宿主机 `sudo`、`TAP` 或 `iptables`，沙箱内直接 `apt`、`go get`、`npm`、`pip`、`git clone`、`curl`；支持 `-p 8080:80` 宿主机端口转发，也支持 `--net none` 一键物理断网。
 - **单向物理“防手滑”隔离、多只读数据目录挂载（`--mount`）与受限单向 Pull 导出（`overstand export`）**：代码工作区通过 `virtiofsd --readonly` 只读暴露并在沙箱内叠加 Linux `OverlayFS` 挂载到 `/workspace`（沙箱内 `rm -rf /workspace` 绝不伤宿主机源码）；额外只读数据集/语料/日志可通过 `--mount`（可重复或逗号分隔，省略目标默认挂到 `/data/<name>`）经独立 `virtiofsd --readonly` + Guest `mount -t virtiofs -o ro` 零拷贝直挂到 `/data/...`（不套 OverlayFS、Guest 完全不可写）。Guest 目标严格限定在 `/data/` 非空子路径且禁止重复或父子嵌套；远端 KVM 宿主机由管理员本机维护 `$OVERSTAND_HOME/mounts.json` 白名单（`overstand mount allow|list|rm`），客户端仅提供只读 `overstand remote mount list` 严防 Agent 越权读远端敏感目录或符号链接逃逸。沙箱运行期间绝不开可写 `virtio-fs rw`；如需将产物安全落盘到宿主机，通过外部显式单向 Pull 命令 `overstand export` / `overstand remote export` 经本地 `AF_VSOCK`（端口 `2227`，远端模式下零绕道本机带宽）流式拉取净化后的归档至独立白名单 `$OVERSTAND_HOME/exports.json`（管理员本机 `overstand export allow|list|rm` 管理，禁止远程修改，只增不改绝不覆盖，拒绝 symlink/hardlink/设备/FIFO/路径穿越，剥离 `setuid`/`setgid`/`sticky`，并严格执行单次大小 `--max-size 2GiB`、单次条目数 `--max-files 50000` 与目录累计上限 `--max-total-size 20GiB`）。
 - **UX 与 AX 友好的前置体检（`overstand doctor`）**：一次排查 `/dev/kvm`、VMM 二进制、SSH 路由与基础镜像状态并给出精确修复命令（支持 `--json` 供 Agent 单轮定位，远端模式下合并本机与远端体检结果）。
@@ -61,6 +61,10 @@ make deps
 # 1. 在项目目录下启动全功能联网沙箱（默认空闲 30m 自动停机，停机 2h 自动稀疏归档）
 cd /path/to/your-project
 overstand up -p 8080:8080
+
+# 可选：结构化 JSON 输出或静默成功摘要（--json 与 -q/--quiet 互斥；错误、冲突清单、大文件提醒与重启进程重置 Notice 仍走 stderr）
+overstand up --json
+overstand up -q
 
 # 可选：无挂载独立磁盘、额外只读数据目录挂载（/data/...）、自定义空闲阈值，或关闭自动停机
 overstand up --work-dir none
