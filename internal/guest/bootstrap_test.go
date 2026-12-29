@@ -2,10 +2,12 @@ package guest
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -206,5 +208,163 @@ func TestHandleControlConn(t *testing.T) {
 	}
 	if !poweredOff {
 		t.Fatalf("expected triggerPoweroff callback to run")
+	}
+}
+
+func TestParseKernelCmdlineReadOnlyMounts(t *testing.T) {
+	want := []ReadOnlyMountSpec{
+		{Tag: "rodata0", Target: "/data/corpus"},
+		{Tag: "rodata1", Target: "/data/nested/logs"},
+	}
+	rawJSON, err := json.Marshal(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b64 := base64.RawURLEncoding.EncodeToString(rawJSON)
+	cfg := ParseKernelCmdline("console=ttyS0 overstand.workspace_tag=none overstand.ro_mounts=" + b64)
+	if !reflect.DeepEqual(cfg.ReadOnlyMounts, want) {
+		t.Fatalf("ReadOnlyMounts = %+v, want %+v", cfg.ReadOnlyMounts, want)
+	}
+
+	// Malformed base64/json is ignored safely without panicking.
+	cfgBad := ParseKernelCmdline("overstand.ro_mounts=!!!not-base64!!!")
+	if len(cfgBad.ReadOnlyMounts) != 0 {
+		t.Fatalf("expected empty ReadOnlyMounts on malformed token, got %+v", cfgBad.ReadOnlyMounts)
+	}
+}
+
+func TestValidateGuestMountTargetAndOverlap(t *testing.T) {
+	validCases := map[string]string{
+		"/data/corpus":     "/data/corpus",
+		"/data/corpus/":    "/data/corpus",
+		"/data/a/b/c":      "/data/a/b/c",
+		"/data/corpus-2":   "/data/corpus-2",
+		"/data/foo_bar.v1": "/data/foo_bar.v1",
+	}
+	for raw, want := range validCases {
+		got, err := ValidateGuestMountTarget(raw)
+		if err != nil {
+			t.Fatalf("ValidateGuestMountTarget(%q) unexpected error: %v", raw, err)
+		}
+		if got != want {
+			t.Fatalf("ValidateGuestMountTarget(%q) = %q, want %q", raw, got, want)
+		}
+	}
+
+	invalidCases := []string{
+		"",
+		"   ",
+		"/",
+		"/data",
+		"/data/",
+		"/data/.",
+		"/data/..",
+		"/data/../etc",
+		"/data/corpus/../other",
+		"/data/corpus/..",
+		"/data/./corpus",
+		"/workspace",
+		"/workspace/data",
+		"/mnt/data",
+		"/tmp/data",
+		"/etc/passwd",
+		"/data2/corpus",
+		"data/corpus",
+		"./data/corpus",
+		"/data/a\\b",
+		"/data/a\x00b",
+	}
+	for _, raw := range invalidCases {
+		if got, err := ValidateGuestMountTarget(raw); err == nil {
+			t.Fatalf("ValidateGuestMountTarget(%q) succeeded with %q, want error", raw, got)
+		}
+	}
+
+	// Valid sibling prefixes (not nested)
+	if _, err := ValidateGuestReadOnlyMounts([]ReadOnlyMountSpec{
+		{Tag: "rodata0", Target: "/data/corpus"},
+		{Tag: "rodata1", Target: "/data/corpus-2"},
+	}); err != nil {
+		t.Fatalf("sibling /data/corpus and /data/corpus-2 should be valid: %v", err)
+	}
+
+	// Duplicate target
+	if _, err := ValidateGuestReadOnlyMounts([]ReadOnlyMountSpec{
+		{Tag: "rodata0", Target: "/data/corpus"},
+		{Tag: "rodata1", Target: "/data/corpus/"},
+	}); err == nil {
+		t.Fatal("expected duplicate target error")
+	}
+
+	// Nested parent -> child
+	if _, err := ValidateGuestReadOnlyMounts([]ReadOnlyMountSpec{
+		{Tag: "rodata0", Target: "/data/corpus"},
+		{Tag: "rodata1", Target: "/data/corpus/runs"},
+	}); err == nil {
+		t.Fatal("expected parent/child nested target error")
+	}
+
+	// Nested child -> parent (reversed order)
+	if _, err := ValidateGuestReadOnlyMounts([]ReadOnlyMountSpec{
+		{Tag: "rodata0", Target: "/data/corpus/runs"},
+		{Tag: "rodata1", Target: "/data/corpus"},
+	}); err == nil {
+		t.Fatal("expected child/parent nested target error")
+	}
+
+	// Duplicate tag
+	if _, err := ValidateGuestReadOnlyMounts([]ReadOnlyMountSpec{
+		{Tag: "rodata0", Target: "/data/a"},
+		{Tag: "rodata0", Target: "/data/b"},
+	}); err == nil {
+		t.Fatal("expected duplicate tag error")
+	}
+}
+
+func TestSetupReadOnlyMountsWith(t *testing.T) {
+	var createdDirs []string
+	var mounted []string
+	specs := []ReadOnlyMountSpec{
+		{Tag: "rodata0", Target: "/data/corpus"},
+		{Tag: "rodata1", Target: "/data/logs"},
+	}
+	err := setupReadOnlyMountsWith(
+		specs,
+		func(target string) bool { return target == "/data/logs" },
+		func(dir string) error {
+			createdDirs = append(createdDirs, dir)
+			return nil
+		},
+		func(tag, target string) error {
+			mounted = append(mounted, tag+"->"+target)
+			return nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("setupReadOnlyMountsWith: %v", err)
+	}
+	if !reflect.DeepEqual(createdDirs, []string{"/data/corpus"}) {
+		t.Fatalf("createdDirs = %v, want [/data/corpus]", createdDirs)
+	}
+	if !reflect.DeepEqual(mounted, []string{"rodata0->/data/corpus"}) {
+		t.Fatalf("mounted = %v, want [rodata0->/data/corpus]", mounted)
+	}
+
+	// Fail-closed: invalid target aborts before mkdir/mount is ever invoked.
+	called := false
+	badErr := setupReadOnlyMountsWith(
+		[]ReadOnlyMountSpec{
+			{Tag: "rodata0", Target: "/data/ok"},
+			{Tag: "rodata1", Target: "/etc/evil"},
+		},
+		func(string) bool { return false },
+		func(string) error { called = true; return nil },
+		func(string, string) error { called = true; return nil },
+	)
+	if badErr == nil {
+		t.Fatal("expected fail-closed error for /etc/evil")
+	}
+	if called {
+		t.Fatal("expected no mkdir or mount calls when validation fails")
 	}
 }

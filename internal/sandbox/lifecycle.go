@@ -3,6 +3,7 @@ package sandbox
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/bettermultiply/overstand/internal/chclient"
+	"github.com/bettermultiply/overstand/internal/guest"
 	"github.com/bettermultiply/overstand/internal/netstack"
 	"github.com/bettermultiply/overstand/internal/sshconfig"
 	"github.com/bettermultiply/overstand/internal/syncproto"
@@ -149,6 +151,10 @@ func (m *Manager) bootInstance(
 		}
 	}
 
+	if err := m.ValidatePersistedReadOnlyMounts(st); err != nil {
+		return err
+	}
+
 	runDir := m.runtimeDir(st.Name)
 	if err := os.MkdirAll(runDir, 0o700); err != nil {
 		return fmt.Errorf("create runtime dir: %w", err)
@@ -159,6 +165,13 @@ func (m *Manager) bootInstance(
 	st.VirtiofsSock = filepath.Join(runDir, "vfs.sock")
 	for _, s := range []string{st.APISocket, st.VsockSocket, st.VirtiofsSock} {
 		_ = os.Remove(s)
+	}
+	for i := range st.ReadOnlyMounts {
+		st.ReadOnlyMounts[i].Tag = fmt.Sprintf("%s%d", ReadOnlyMountTagPrefix, i)
+		st.ReadOnlyMounts[i].Socket = filepath.Join(runDir, fmt.Sprintf("virtiofs-m%d.sock", i))
+		st.ReadOnlyMounts[i].Log = filepath.Join(st.InstanceDir, fmt.Sprintf("virtiofs-m%d.log", i))
+		st.ReadOnlyMounts[i].PID = 0
+		_ = os.Remove(st.ReadOnlyMounts[i].Socket)
 	}
 
 	privKeyPath, pubKeyLine, err := sshconfig.EnsureKeypair(filepath.Join(m.StateRoot, "ssh"))
@@ -174,9 +187,11 @@ func (m *Manager) bootInstance(
 			st.CHPID = 0
 			st.VirtiofsdPID = 0
 			st.NetPID = 0
+			clearReadOnlyMountPIDs(st)
 		}
 	}()
 
+	sandboxMode := detectVirtiofsdSandboxMode()
 	mountless := strings.TrimSpace(st.WorkDir) == "" || IsWorkDirNone(st.WorkDir)
 	if mountless {
 		st.WorkDir = ""
@@ -185,7 +200,6 @@ func (m *Manager) bootInstance(
 	} else {
 		// 1. Launch virtiofsd strictly with --readonly so the guest can never mutate host files.
 		// Immutable confined workspace clones safely enable --cache always.
-		sandboxMode := detectVirtiofsdSandboxMode()
 		vfsArgs := buildVirtiofsdArgs(vfsdBin, st.VirtiofsSock, st.WorkDir, sandboxMode, isConfinedWorkspacePath(st.WorkDir))
 		vfsPID, err := startDetachedProcess(vfsdBin, vfsArgs, st.VirtiofsdLog)
 		if err != nil {
@@ -198,6 +212,24 @@ func (m *Manager) bootInstance(
 		cancelSock()
 		if err != nil {
 			return fmt.Errorf("virtiofsd socket did not appear: %w%s", err, formatLogTail("virtiofsd.log", st.VirtiofsdLog, 15))
+		}
+	}
+
+	// 1b. Launch an independent read-only virtiofsd process for each extra --mount directory.
+	for i := range st.ReadOnlyMounts {
+		rm := &st.ReadOnlyMounts[i]
+		vfsArgs := buildVirtiofsdArgs(vfsdBin, rm.Socket, rm.HostPath, sandboxMode, false)
+		vfsPID, err := startDetachedProcess(vfsdBin, vfsArgs, rm.Log)
+		if err != nil {
+			return fmt.Errorf("start virtiofsd for mount %s (%s): %w", rm.Target, vfsdBin, err)
+		}
+		rm.PID = vfsPID
+
+		sockCtx, cancelSock := context.WithTimeout(ctx, 5*time.Second)
+		err = waitForFile(sockCtx, rm.Socket)
+		cancelSock()
+		if err != nil {
+			return fmt.Errorf("virtiofsd socket for mount %s did not appear: %w%s", rm.Target, err, formatLogTail(filepath.Base(rm.Log), rm.Log, 15))
 		}
 	}
 
@@ -226,14 +258,25 @@ func (m *Manager) bootInstance(
 	if mountless {
 		wsTag = WorkDirNone
 	} else {
-		fsCfgs = []chclient.FsConfig{
-			{
-				Tag:       DefaultWorkspaceTag,
-				Socket:    st.VirtiofsSock,
-				NumQueues: 1,
-				QueueSize: 1024,
-			},
-		}
+		fsCfgs = append(fsCfgs, chclient.FsConfig{
+			Tag:       DefaultWorkspaceTag,
+			Socket:    st.VirtiofsSock,
+			NumQueues: 1,
+			QueueSize: 1024,
+		})
+	}
+	var roMountSpecs []guest.ReadOnlyMountSpec
+	for _, rm := range st.ReadOnlyMounts {
+		fsCfgs = append(fsCfgs, chclient.FsConfig{
+			Tag:       rm.Tag,
+			Socket:    rm.Socket,
+			NumQueues: 1,
+			QueueSize: 1024,
+		})
+		roMountSpecs = append(roMountSpecs, guest.ReadOnlyMountSpec{
+			Tag:    rm.Tag,
+			Target: rm.Target,
+		})
 	}
 	allKeys := NormalizeAuthorizedKeys(append([]string{pubKeyLine}, st.ExtraAuthorizedKeys...)...)
 	pubB64 := base64.RawURLEncoding.EncodeToString([]byte(strings.Join(allKeys, "\n")))
@@ -241,6 +284,13 @@ func (m *Manager) bootInstance(
 		"console=ttyS0 root=/dev/vda rw quiet overstand.workspace_tag=%s overstand.ssh_port=%d overstand.net=%s overstand.net_port=%d overstand.fwd_port=%d overstand.ctrl_port=%d overstand.sync_port=%d overstand.preserve_overlay=%d overstand.time=%d overstand.pubkey=%s",
 		wsTag, st.SSHVsockPort, st.NetMode, st.NetVsockPort, st.FwdVsockPort, st.CtrlVsockPort, st.SyncVsockPort, preserveFlag, time.Now().Unix(), pubB64,
 	)
+	if len(roMountSpecs) > 0 {
+		roJSON, err := json.Marshal(roMountSpecs)
+		if err != nil {
+			return fmt.Errorf("encode read-only mounts for kernel cmdline: %w", err)
+		}
+		cmdline += " overstand.ro_mounts=" + base64.RawURLEncoding.EncodeToString(roJSON)
+	}
 
 	vmCfg := chclient.VmConfig{
 		Cpus: &chclient.CpusConfig{
@@ -249,7 +299,7 @@ func (m *Manager) bootInstance(
 		},
 		Memory: &chclient.MemoryConfig{
 			Size:   st.MemoryMiB * 1024 * 1024,
-			Shared: !mountless, // required for vhost-user virtio-fs
+			Shared: !mountless || len(st.ReadOnlyMounts) > 0, // required for vhost-user virtio-fs
 		},
 		Payload: chclient.PayloadConfig{
 			Kernel:    st.KernelPath,
@@ -479,6 +529,7 @@ func (m *Manager) EnsureRunning(ctx context.Context, nameOrHost string, opts Wak
 		// Clean up any leftover helper daemons from an unexpected VM crash.
 		terminatePID(st.NetPID, 500*time.Millisecond)
 		terminatePID(st.VirtiofsdPID, 500*time.Millisecond)
+		terminateReadOnlyMountDaemons(st, 500*time.Millisecond)
 
 		if needsWorkspaceRefresh {
 			st.WorkDir = newWorkDir
@@ -545,11 +596,12 @@ func (m *Manager) EnsureRunning(ctx context.Context, nameOrHost string, opts Wak
 			preflightWD = WorkDirNone
 		}
 		if err := m.preflightUpError(UpOptions{
-			WorkDir:         preflightWD,
-			CloudHypervisor: chBin,
-			Virtiofsd:       vfsdBin,
-			KernelPath:      st.KernelPath,
-			BaseRootfsPath:  st.RootfsCopy,
+			WorkDir:          preflightWD,
+			RequireVirtiofsd: len(st.ReadOnlyMounts) > 0,
+			CloudHypervisor:  chBin,
+			Virtiofsd:        vfsdBin,
+			KernelPath:       st.KernelPath,
+			BaseRootfsPath:   st.RootfsCopy,
 		}); err != nil {
 			return err
 		}
@@ -627,6 +679,7 @@ func (m *Manager) Stop(ctx context.Context, nameOrHost string, opts StopOptions)
 		} else {
 			terminatePID(st.NetPID, 500*time.Millisecond)
 			terminatePID(st.VirtiofsdPID, 500*time.Millisecond)
+			terminateReadOnlyMountDaemons(st, 500*time.Millisecond)
 		}
 
 		if st.RuntimeDir != "" {
@@ -635,6 +688,7 @@ func (m *Manager) Stop(ctx context.Context, nameOrHost string, opts StopOptions)
 		st.CHPID = 0
 		st.VirtiofsdPID = 0
 		st.NetPID = 0
+		clearReadOnlyMountPIDs(st)
 		if !lastActive.IsZero() {
 			st.LastActiveAt = &lastActive
 		}
@@ -741,6 +795,7 @@ func (m *Manager) Archive(ctx context.Context, nameOrHost string, opts ArchiveOp
 			st.CHPID = 0
 			st.VirtiofsdPID = 0
 			st.NetPID = 0
+			clearReadOnlyMountPIDs(st)
 			now := time.Now().UTC()
 			st.StoppedAt = &now
 			if !lastActive.IsZero() {
@@ -752,12 +807,14 @@ func (m *Manager) Archive(ctx context.Context, nameOrHost string, opts ArchiveOp
 		} else {
 			terminatePID(st.NetPID, 500*time.Millisecond)
 			terminatePID(st.VirtiofsdPID, 500*time.Millisecond)
+			terminateReadOnlyMountDaemons(st, 500*time.Millisecond)
 			if st.RuntimeDir != "" {
 				_ = os.RemoveAll(st.RuntimeDir)
 			}
 			st.CHPID = 0
 			st.VirtiofsdPID = 0
 			st.NetPID = 0
+			clearReadOnlyMountPIDs(st)
 		}
 
 		if st.RootfsCopy == "" || !fileExists(st.RootfsCopy) {

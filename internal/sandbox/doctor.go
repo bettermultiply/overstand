@@ -355,7 +355,7 @@ func (m *Manager) preflightUpError(opts UpOptions) error {
 		opts.CloudHypervisor,
 		"Install with `./scripts/install-deps.sh` (or set OVERSTAND_CH_BIN).",
 	))
-	if !IsWorkDirNone(opts.WorkDir) {
+	if !IsWorkDirNone(opts.WorkDir) || len(opts.Mounts) > 0 || opts.RequireVirtiofsd {
 		check(checkVirtiofsd(opts.Virtiofsd))
 	}
 	if _, err := os.Stat(opts.KernelPath); err != nil {

@@ -90,6 +90,8 @@ func main() {
 		err = runUninstallCmd(ctx, args)
 	case "workspace", "ws":
 		err = runWorkspace(ctx, args)
+	case "mount":
+		err = runMount(args)
 	case "dial":
 		err = runDial(ctx, args)
 	case "net-daemon":
@@ -131,6 +133,7 @@ Commands (Local by default — use 'overstand remote ...' or 'up --remote' for r
   env       Print 'export OVERSTAND_INSTANCE=<name>' for manual shell binding
   template  Manage LOCAL image templates (build|save|list|rm)
   workspace Manage local confined workspace snapshots (list|rm|prune)
+  mount     Manage host-local read-only data mount allowlist (allow|list|rm)
   remote    Manage remote Linux KVM hosts, remote sandboxes, remote templates, & workspace snapshots
   auth      Manage isolated local model credentials for in-sandbox pi sub-agents (set|login|status|clear)
   agent     Run concurrent in-sandbox pi sub-agents with ephemeral tmpfs auth (run [--remote])
@@ -206,12 +209,14 @@ func runUp(ctx context.Context, args []string) error {
 		pubFlags     multiStringFlag
 		authKeys     multiStringFlag
 		excludeFlags multiStringFlag
+		mountFlags   multiStringFlag
 	)
 	fs.Var(&pubFlags, "p", "Publish guest port to host: [hostIP:]hostPort:guestPort (repeatable)")
 	fs.Var(&pubFlags, "publish", "Publish guest port to host: [hostIP:]hostPort:guestPort (repeatable)")
 	fs.Var(&authKeys, "authorized-key", "Additional SSH public key line authorized in guest /root/.ssh/authorized_keys (repeatable)")
 	fs.Var(&excludeFlags, "x", "Remote mode: extra rsync --exclude pattern (repeatable)")
 	fs.Var(&excludeFlags, "exclude", "Remote mode: extra rsync --exclude pattern (repeatable)")
+	fs.Var(&mountFlags, "mount", "Mount read-only data directory under /data/...: <src>[:/data/<dst>] (repeatable or comma-separated)")
 
 	fs.Usage = func() {
 		fmt.Fprintf(fs.Output(), `Usage:
@@ -245,6 +250,7 @@ Lifecycle & Naming Flags:
       --idle-stop <dur|off>   Gracefully stop after inactivity (default: 30m, env: OVERSTAND_IDLE_STOP)
       --idle-archive <dur|off> Sparse-zstd archive after stopped duration (default: 2h, env: OVERSTAND_IDLE_ARCHIVE)
       --work-dir <dir|none>   Host directory to mount read-only under /workspace (or "none" for standalone disk)
+      --mount <spec>          Read-only data mount under /data/...: <src>[:/data/<dst>] (repeatable or comma-separated)
       --authorized-key <key>  Extra SSH public key authorized inside the guest (repeatable)
       --recreate              Destroy and recreate the current session's sandbox from a clean image
       --name <name>           Optional explicit sandbox name (connect via: ssh <name>.overstand)
@@ -255,6 +261,8 @@ Lifecycle & Naming Flags:
 Examples:
   overstand up
   overstand up --image go -p 8080:8080
+  overstand up --mount corpus,logs
+  overstand up --mount /local/datasets/corpus:/data/corpus --mount /local/logs:/data/logs
   overstand up --remote -x data/weights.bin -x .git
   overstand up --idle-stop 15m --idle-archive 1h
   overstand up --idle-stop off
@@ -320,7 +328,8 @@ Examples:
 		ForceSync:           *forceSync,
 		NoSync:              *noSync,
 		ExtraAuthorizedKeys: authKeys,
-		Image:           selectedImage,
+		Mounts:              mountFlags,
+		Image:               selectedImage,
 		Template:        *template,
 		Recreate:        *recreate,
 		CPUs:            *cpus,
@@ -390,6 +399,9 @@ Examples:
 		fmt.Printf("  Workspace: /workspace (standalone disk, no host virtio-fs mount)\n")
 	} else {
 		fmt.Printf("  Workspace: %s -> /workspace (virtio-fs ro + guest OverlayFS)\n", st.WorkDir)
+	}
+	for _, rm := range st.ReadOnlyMounts {
+		fmt.Printf("  Mount    : %s -> %s (virtio-fs ro)\n", rm.HostPath, rm.Target)
 	}
 	fmt.Printf("  Runtime  : %s (%d vCPU, %d MiB RAM, net=%s)\n", sourceLabel, st.CPUs, st.MemoryMiB, st.NetMode)
 	if len(st.Ports) > 0 {

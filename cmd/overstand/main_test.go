@@ -375,8 +375,8 @@ func TestDefaultRemoteRoutesInspectionAndTemplateCommands(t *testing.T) {
 		}
 	}
 
-	// 3. uninstall and workspace always remain local even with DefaultHost set.
-	for _, cmd := range []string{"uninstall", "workspace"} {
+	// 3. uninstall, workspace, and mount always remain local even with DefaultHost set.
+	for _, cmd := range []string{"uninstall", "workspace", "mount"} {
 		handled, err := maybeForwardRemote(context.Background(), cmd, []string{"--dry-run"})
 		if handled || err != nil {
 			t.Fatalf("expected %s to remain strictly local (handled=%v, err=%v)", cmd, handled, err)
@@ -672,10 +672,134 @@ func TestParseRemoteUpArgsAndExcludeHelp(t *testing.T) {
 			t.Fatalf("agent run --help returned error: %v", err)
 		}
 	})
-	for _, want := range []string{"-x, --exclude", ".overstandignore"} {
+	for _, want := range []string{"-x, --exclude", ".overstandignore", "--mount"} {
 		if !strings.Contains(agentHelp, want) {
 			t.Fatalf("expected agent run --help to mention %q, got:\n%s", want, agentHelp)
 		}
+	}
+}
+
+func TestMountCLILocalAndRemoteSecurityBoundaries(t *testing.T) {
+	tmp := t.TempDir()
+	stateRoot := filepath.Join(tmp, "state")
+	dataDir := filepath.Join(tmp, "corpus")
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OVERSTAND_HOME", stateRoot)
+	t.Setenv("OVERSTAND_CLIENT_ID", "")
+
+	// 1. Local host admin allow / list / rm.
+	if err := runMount([]string{"allow", "corpus", dataDir}); err != nil {
+		t.Fatalf("runMount allow: %v", err)
+	}
+	if err := runMount([]string{"list", "--json"}); err != nil {
+		t.Fatalf("runMount list --json: %v", err)
+	}
+
+	// 2. Host-local mount allow/rm must reject --remote / -R / -H flags.
+	for _, badArgs := range [][]string{
+		{"allow", "--remote", "x", dataDir},
+		{"allow", "-R", "x", dataDir},
+		{"rm", "-H", "srv", "corpus"},
+		{"list", "--remote"},
+	} {
+		if err := runMount(badArgs); err == nil {
+			t.Fatalf("expected runMount(%v) to reject remote flag", badArgs)
+		}
+	}
+
+	// 3. Remote client env (OVERSTAND_CLIENT_ID) must block allow/rm while still allowing read-only list.
+	t.Setenv("OVERSTAND_CLIENT_ID", "cid-remote-agent")
+	if err := runMount([]string{"allow", "evil", dataDir}); err == nil {
+		t.Fatal("expected runMount allow to fail closed when OVERSTAND_CLIENT_ID is set")
+	}
+	if err := runMount([]string{"rm", "corpus"}); err == nil {
+		t.Fatal("expected runMount rm to fail closed when OVERSTAND_CLIENT_ID is set")
+	}
+	if err := runMount([]string{"list", "--json"}); err != nil {
+		t.Fatalf("expected read-only runMount list to succeed with OVERSTAND_CLIENT_ID: %v", err)
+	}
+	t.Setenv("OVERSTAND_CLIENT_ID", "")
+
+	// 4. `overstand remote mount allow/rm` MUST be rejected client-side; `remote mount list` forwards read-only query.
+	cfgPath := filepath.Join(tmp, "config.json")
+	cfg := &remote.Config{ClientID: "cid-laptop"}
+	if err := cfg.AddOrUpdateHost("srv", "dev@kvm-srv", "overstand", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := remote.SaveConfig(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	sshLog := filepath.Join(tmp, "ssh.log")
+	mockSSH := filepath.Join(tmp, "mock-ssh.py")
+	script := "#!/usr/bin/env python3\n" +
+		"import sys\n" +
+		"with open(" + fmt.Sprintf("%q", sshLog) + ", 'a') as f:\n" +
+		"    f.write(sys.argv[-1] + '\\n')\n" +
+		"print('[]')\n"
+	if err := os.WriteFile(mockSSH, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OVERSTAND_CONFIG", cfgPath)
+	t.Setenv("OVERSTAND_SSH_BIN", mockSSH)
+
+	for _, forbidden := range [][]string{
+		{"mount", "allow", "-H", "srv", "corpus", "/etc"},
+		{"mount", "rm", "-H", "srv", "corpus"},
+		{"mount", "delete", "corpus"},
+		{"mount", "add", "corpus", "/tmp"},
+	} {
+		if err := runRemote(context.Background(), forbidden); err == nil {
+			t.Fatalf("expected runRemote(%v) to fail closed", forbidden)
+		}
+	}
+	if _, err := os.Stat(sshLog); !os.IsNotExist(err) {
+		t.Fatalf("forbidden remote mount write commands must never invoke ssh")
+	}
+
+	if err := runRemote(context.Background(), []string{"mount", "list", "-H", "srv", "--json"}); err != nil {
+		t.Fatalf("runRemote mount list: %v", err)
+	}
+	logged, err := os.ReadFile(sshLog)
+	if err != nil {
+		t.Fatalf("read ssh log: %v", err)
+	}
+	if !strings.Contains(string(logged), "'mount' 'list' '--json'") {
+		t.Fatalf("expected forwarded read-only mount list --json, got:\n%s", string(logged))
+	}
+
+	// 5. Clean local rm.
+	if err := runMount([]string{"rm", "corpus"}); err != nil {
+		t.Fatalf("runMount rm: %v", err)
+	}
+}
+
+func TestParseRemoteUpArgsWithMountsAndAgentPreValidation(t *testing.T) {
+	parsed := parseRemoteUpArgs([]string{
+		"--mount", "corpus:/data/corpus,logs",
+		"--mount=bench:/data/bench",
+		"--work-dir", "none",
+	})
+	wantMounts := []string{"corpus:/data/corpus,logs", "bench:/data/bench"}
+	if !reflect.DeepEqual(parsed.mounts, wantMounts) {
+		t.Fatalf("parsed.mounts = %v, want %v", parsed.mounts, wantMounts)
+	}
+	wantPass := []string{"--mount", "corpus:/data/corpus,logs", "--mount=bench:/data/bench"}
+	if !reflect.DeepEqual(parsed.passThrough, wantPass) {
+		t.Fatalf("parsed.passThrough = %v, want %v", parsed.passThrough, wantPass)
+	}
+
+	// Agent run pre-validates --mount targets and fails fast before packing auth or launching up.
+	err := runAgentExec(context.Background(), []string{
+		"--local",
+		"--no-auth",
+		"--mount", "corpus:/etc/passwd",
+		"inspect files",
+	})
+	if err == nil || !strings.Contains(err.Error(), "/data/") {
+		t.Fatalf("expected fast /data/ validation error in agent run, got: %v", err)
 	}
 }
 

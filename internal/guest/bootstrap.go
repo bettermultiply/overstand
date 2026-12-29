@@ -3,12 +3,16 @@ package guest
 import (
 	"bufio"
 	"encoding/base64"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -21,6 +25,18 @@ import (
 // WorkspaceTagNone disables virtio-fs + OverlayFS mounting in the guest,
 // leaving /workspace as a regular writable directory on the guest rootfs.
 const WorkspaceTagNone = "none"
+
+// ReadOnlyMountPrefix is the strict guest mountpoint prefix for all extra --mount directories.
+const ReadOnlyMountPrefix = "/data/"
+
+var virtiofsTagRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,35}$`)
+
+// ReadOnlyMountSpec describes an extra host read-only virtio-fs mount passed from the
+// host to guest standd via kernel cmdline token `overstand.ro_mounts=<base64-json>`.
+type ReadOnlyMountSpec struct {
+	Tag    string `json:"tag"`
+	Target string `json:"target"`
+}
 
 // IsMountlessWorkspaceTag reports whether tag disables host virtio-fs workspace mounting.
 func IsMountlessWorkspaceTag(tag string) bool {
@@ -43,8 +59,9 @@ type Config struct {
 	OverlayRoot      string
 	WorkspaceDir     string
 	SyncManifestPath string
-	HostTime         int64 // Unix seconds passed via overstand.time= to seed RTC-less microVMs
-	PreserveOverlay  bool  // preserve /workspace OverlayFS upperdir across stop/restart boots
+	HostTime         int64               // Unix seconds passed via overstand.time= to seed RTC-less microVMs
+	PreserveOverlay  bool                // preserve /workspace OverlayFS upperdir across stop/restart boots
+	ReadOnlyMounts   []ReadOnlyMountSpec // extra read-only virtio-fs mounts under /data/...
 }
 
 // DefaultConfig returns standard guest defaults matching `overstand up`.
@@ -123,6 +140,14 @@ func ParseKernelCmdline(cmdline string) Config {
 		case strings.HasPrefix(token, "overstand.preserve_overlay="):
 			v := strings.ToLower(strings.TrimPrefix(token, "overstand.preserve_overlay="))
 			cfg.PreserveOverlay = (v == "1" || v == "true" || v == "yes")
+		case strings.HasPrefix(token, "overstand.ro_mounts="):
+			b64 := strings.TrimPrefix(token, "overstand.ro_mounts=")
+			if raw, err := decodeBase64Flexible(b64); err == nil {
+				var specs []ReadOnlyMountSpec
+				if jsonErr := json.Unmarshal(raw, &specs); jsonErr == nil {
+					cfg.ReadOnlyMounts = specs
+				}
+			}
 		}
 	}
 	return cfg
@@ -243,6 +268,125 @@ func SetupWorkspaceOverlay(cfg Config) error {
 	}
 
 	return nil
+}
+
+// ValidateGuestMountTarget enforces the hard Fail-Closed guest mountpoint boundary:
+// only non-empty absolute subpaths strictly under /data/ without '..' or '.' traversal
+// segments are permitted.
+func ValidateGuestMountTarget(rawTarget string) (string, error) {
+	if rawTarget == "" || strings.TrimSpace(rawTarget) != rawTarget {
+		return "", fmt.Errorf("invalid mount target %q: must be a clean absolute path under /data/", rawTarget)
+	}
+	if strings.ContainsRune(rawTarget, 0) || strings.ContainsRune(rawTarget, '\\') {
+		return "", fmt.Errorf("invalid mount target %q: contains forbidden characters", rawTarget)
+	}
+	if !strings.HasPrefix(rawTarget, "/") {
+		return "", fmt.Errorf("invalid mount target %q: must be an absolute path under /data/ (e.g. /data/corpus)", rawTarget)
+	}
+	for _, seg := range strings.Split(rawTarget, "/") {
+		if seg == ".." || seg == "." {
+			return "", fmt.Errorf("invalid mount target %q: path traversal segments ('.' / '..') are forbidden", rawTarget)
+		}
+	}
+	clean := path.Clean(rawTarget)
+	if clean == "/data" {
+		return "", fmt.Errorf("invalid mount target %q: mounting directly on /data root is forbidden (use a subpath like /data/corpus)", rawTarget)
+	}
+	if !strings.HasPrefix(clean, ReadOnlyMountPrefix) {
+		return "", fmt.Errorf("invalid mount target %q: only subpaths under /data/ are permitted (e.g. /data/corpus)", rawTarget)
+	}
+	sub := strings.TrimPrefix(clean, ReadOnlyMountPrefix)
+	if sub == "" || sub == "." || sub == ".." {
+		return "", fmt.Errorf("invalid mount target %q: must specify a non-empty subpath under /data/", rawTarget)
+	}
+	return clean, nil
+}
+
+// ValidateGuestReadOnlyMounts validates every tag and target in specs and rejects
+// duplicate tags, duplicate targets, and parent/child nested targets (fail-closed).
+func ValidateGuestReadOnlyMounts(specs []ReadOnlyMountSpec) ([]ReadOnlyMountSpec, error) {
+	if len(specs) == 0 {
+		return nil, nil
+	}
+	out := make([]ReadOnlyMountSpec, 0, len(specs))
+	seenTags := make(map[string]bool, len(specs))
+	for _, s := range specs {
+		tag := strings.TrimSpace(s.Tag)
+		if !virtiofsTagRe.MatchString(tag) {
+			return nil, fmt.Errorf("invalid virtio-fs mount tag %q", s.Tag)
+		}
+		if seenTags[tag] {
+			return nil, fmt.Errorf("duplicate virtio-fs mount tag %q", tag)
+		}
+		seenTags[tag] = true
+
+		target, err := ValidateGuestMountTarget(s.Target)
+		if err != nil {
+			return nil, err
+		}
+		for _, prev := range out {
+			if prev.Target == target {
+				return nil, fmt.Errorf("duplicate mount target %q", target)
+			}
+			if strings.HasPrefix(target, prev.Target+"/") || strings.HasPrefix(prev.Target, target+"/") {
+				return nil, fmt.Errorf("overlapping/nested mount targets %q and %q are forbidden", prev.Target, target)
+			}
+		}
+		out = append(out, ReadOnlyMountSpec{
+			Tag:    tag,
+			Target: target,
+		})
+	}
+	return out, nil
+}
+
+// SetupReadOnlyMounts validates and mounts all extra read-only virtio-fs exports directly
+// under /data/... using `mount -t virtiofs -o ro` without OverlayFS.
+func SetupReadOnlyMounts(cfg Config) error {
+	return setupReadOnlyMountsWith(
+		cfg.ReadOnlyMounts,
+		isMountPoint,
+		func(dir string) error { return os.MkdirAll(dir, 0o755) },
+		func(tag, target string) error {
+			out, err := exec.Command("mount", "-t", "virtiofs", "-o", "ro", tag, target).CombinedOutput()
+			if err != nil {
+				return fmt.Errorf("mount virtiofs (%s -> %s ro): %w (%s)",
+					tag, target, err, strings.TrimSpace(string(out)))
+			}
+			return nil
+		},
+	)
+}
+
+func setupReadOnlyMountsWith(
+	specs []ReadOnlyMountSpec,
+	isMounted func(string) bool,
+	mkdirFn func(string) error,
+	mountFn func(tag, target string) error,
+) error {
+	if len(specs) == 0 {
+		return nil
+	}
+	validated, err := ValidateGuestReadOnlyMounts(specs)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, m := range validated {
+		if isMounted != nil && isMounted(m.Target) {
+			continue
+		}
+		if mkdirFn != nil {
+			if err := mkdirFn(m.Target); err != nil {
+				errs = append(errs, fmt.Errorf("mkdir %s: %w", m.Target, err))
+				continue
+			}
+		}
+		if err := mountFn(m.Tag, m.Target); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // HandleControlConn processes a single lifecycle control command from the host over AF_VSOCK.

@@ -51,6 +51,7 @@ Flags:
   -i, --image <name>          Sandbox template/image (default: OVERSTAND_AGENT_IMAGE or "pi")
       --model <provider/id>   Optional model override passed to guest pi --model
       --work-dir <dir|none>   Local workspace directory to snapshot read-only into /workspace, or "none"
+      --mount <spec>          Read-only data mount under /data/...: <src>[:/data/<dst>] (repeatable or comma-separated)
       --no-sync               Reuse the latest remote workspace snapshot without running rsync
       --sync-all              Include .gitignore/.overstandignore-filtered files during remote workspace snapshot sync
   -x, --exclude <pattern>     Remote mode: exclude matching files/dirs from rsync sync (repeatable; also respects .overstandignore)
@@ -64,7 +65,7 @@ Flags:
 
 Examples:
   overstand agent run --task tests "Run go test -race ./... and report any failures."
-  overstand agent run --remote --task bench --work-dir none "Benchmark Redis vs Valkey in /tmp and summarize."
+  overstand agent run --remote --task bench --work-dir none --mount corpus,logs "Analyze /data/corpus and /data/logs."
   overstand agent run -R lab --task gpu-check "Inspect kernel modules and summarize."
   overstand agent run --task tests --continue "Re-check only the failing package with -v."
 `)
@@ -120,9 +121,11 @@ func runAgentExec(ctx context.Context, args []string) error {
 		recreate     = fs.Bool("recreate", false, "Destroy and recreate the task sandbox before running")
 		downAfter    = fs.Bool("down", false, "Destroy the task sandbox after pi exits")
 		excludeFlags multiStringFlag
+		mountFlags   multiStringFlag
 	)
 	fs.Var(&excludeFlags, "x", "Remote mode: extra rsync --exclude pattern (repeatable)")
 	fs.Var(&excludeFlags, "exclude", "Remote mode: extra rsync --exclude pattern (repeatable)")
+	fs.Var(&mountFlags, "mount", "Mount read-only data directory under /data/...: <src>[:/data/<dst>] (repeatable or comma-separated)")
 	fs.Usage = func() { printAgentUsage(fs.Output()) }
 
 	boolFlags := map[string]bool{
@@ -153,6 +156,14 @@ func runAgentExec(ctx context.Context, args []string) error {
 	if sf.explicitRemote {
 		resolvedRemote, err = remote.ResolveExplicitTarget(cfgPath, sf.remoteSelector)
 		if err != nil {
+			return err
+		}
+	}
+
+	if len(mountFlags) > 0 {
+		envHost := strings.TrimSpace(os.Getenv("OVERSTAND_HOST"))
+		remoteMode := resolvedRemote != nil || (!sf.explicitLocal && ((envHost != "" && !remote.IsLocalKeyword(envHost)) || (cfg != nil && cfg.DefaultHost != "")))
+		if err := sandbox.PreValidateMountFlags(mountFlags, remoteMode); err != nil {
 			return err
 		}
 	}
@@ -227,6 +238,9 @@ func runAgentExec(ctx context.Context, args []string) error {
 		if trimmed := strings.TrimSpace(pat); trimmed != "" {
 			upArgs = append(upArgs, "--exclude", trimmed)
 		}
+	}
+	for _, m := range mountFlags {
+		upArgs = append(upArgs, "--mount", m)
 	}
 	if *cpus > 0 {
 		upArgs = append(upArgs, "--cpus", strconv.Itoa(*cpus))
