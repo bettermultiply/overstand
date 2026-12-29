@@ -59,6 +59,7 @@ type InstanceState struct {
 	Name               string                 `json:"name"`
 	SSHAlias           string                 `json:"ssh_alias"`
 	WorkDir            string                 `json:"work_dir"`
+	WorkspaceSlot      string                 `json:"workspace_slot,omitempty"`
 	Template           string                 `json:"template,omitempty"`
 	ClientID           string                 `json:"client_id,omitempty"`
 	SessionKey         string                 `json:"session_key,omitempty"`
@@ -75,6 +76,7 @@ type InstanceState struct {
 	NetVsockPort       uint32                 `json:"net_vsock_port,omitempty"`
 	FwdVsockPort       uint32                 `json:"fwd_vsock_port,omitempty"`
 	CtrlVsockPort      uint32                 `json:"ctrl_vsock_port,omitempty"`
+	SyncVsockPort      uint32                 `json:"sync_vsock_port,omitempty"`
 	NetMode            string                 `json:"net_mode,omitempty"`
 	Ports              []netstack.PortMapping `json:"ports,omitempty"`
 	IdleStop           string                 `json:"idle_stop,omitempty"`
@@ -104,6 +106,9 @@ type InstanceState struct {
 	ReusedExisting     bool                   `json:"-"`
 	RestartedFrom      string                 `json:"-"`
 	WorkspaceRefreshed bool                   `json:"-"`
+	HotSynced          bool                   `json:"-"`
+	HotSyncUpdated     int                    `json:"-"`
+	HotSyncDeleted     int                    `json:"-"`
 }
 
 // InstanceStatus enriches InstanceState with live runtime status and activity metrics.
@@ -122,7 +127,9 @@ type UpOptions struct {
 	NewInstance      bool
 	WorkDir          string
 	WorkspaceSlot    string // confined remote workspace slot under $OVERSTAND_HOME/workspaces/<slot>
-	WorkspaceRev     string // optional immutable revision ID under the workspace slot
+	WorkspaceRev     string // optional legacy immutable revision ID under the workspace slot
+	ForceSync        bool   // overwrite conflicting sandbox source files during live vsock hot-sync
+	NoSync           bool   // skip live vsock hot-sync when reusing/waking an existing sandbox
 	Image            string // unified selector: local rootfs file path or saved template name
 	Template         string
 	ClientID            string          // optional remote client ID (defaults to OVERSTAND_CLIENT_ID)
@@ -344,6 +351,7 @@ func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error
 	slot := strings.TrimSpace(opts.WorkspaceSlot)
 	mountless := slot == "" && IsWorkDirNone(opts.WorkDir)
 	absWorkDir := ""
+	mirrorDir := ""
 	if slot != "" {
 		if strings.TrimSpace(opts.WorkDir) != "" && opts.WorkDir != "." {
 			return nil, fmt.Errorf("--workspace-slot cannot be combined with an explicit --work-dir")
@@ -352,6 +360,9 @@ func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error
 		absWorkDir, err = m.ResolveWorkspaceSlotPath(slot, opts.WorkspaceRev)
 		if err != nil {
 			return nil, err
+		}
+		if strings.TrimSpace(opts.WorkspaceRev) == "" && isWorkspaceMirrorPath(absWorkDir) {
+			mirrorDir = absWorkDir
 		}
 	} else if !mountless {
 		if opts.WorkDir == "" {
@@ -442,8 +453,17 @@ func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error
 	if existing, err := m.LoadState(name); err == nil {
 		if !opts.Recreate && SameLogicalWorkspace(existing.WorkDir, absWorkDir) {
 			_ = m.EnsureSSHConfig(opts.OverstandBin)
+			wakeWorkDir := absWorkDir
+			if mirrorDir != "" {
+				// Mirror mode hot-syncs over vsock into OverlayFS upperdir without replacing lowerdir.
+				wakeWorkDir = existing.WorkDir
+			}
 			return m.EnsureRunning(ctx, name, WakeOptions{
-				WorkDir:             absWorkDir,
+				WorkDir:             wakeWorkDir,
+				WorkspaceSlot:       slot,
+				MirrorDir:           mirrorDir,
+				ForceSync:           opts.ForceSync,
+				NoSync:              opts.NoSync,
 				ClientID:            clientID,
 				Session:             &callerSession,
 				UpdateSession:       true,
@@ -545,11 +565,23 @@ func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error
 		}
 		_ = os.Chmod(rootfsCopy, 0o600)
 
+		sandboxWorkDir := absWorkDir
+		if mirrorDir != "" {
+			cloneDir, cloneErr := m.CloneWorkspaceMirrorForSandbox(slot, name)
+			if cloneErr != nil {
+				_ = os.RemoveAll(instDir)
+				_ = os.RemoveAll(runDir)
+				return cloneErr
+			}
+			sandboxWorkDir = cloneDir
+		}
+
 		now := time.Now().UTC()
 		st := &InstanceState{
 			Name:               name,
 			SSHAlias:           CanonicalSSHHost,
-			WorkDir:            absWorkDir,
+			WorkDir:            sandboxWorkDir,
+			WorkspaceSlot:      slot,
 			Template:           usedTemplate,
 			ClientID:           clientID,
 			SessionKey:          callerSession.SessionKey,
@@ -566,6 +598,7 @@ func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error
 			NetVsockPort:       vsock.DefaultNetVsockPort,
 			FwdVsockPort:       vsock.DefaultFwdVsockPort,
 			CtrlVsockPort:      vsock.DefaultCtrlVsockPort,
+			SyncVsockPort:      vsock.DefaultSyncVsockPort,
 			NetMode:            netMode,
 			Ports:              opts.Ports,
 			IdleStop:           idleStopNorm,
@@ -678,7 +711,11 @@ func virtiofsdSupportsReadonly(helpText string) bool {
 	return strings.Contains(helpText, "--readonly")
 }
 
-func buildVirtiofsdArgs(binPath, sockPath, sharedDir, sandboxMode string) []string {
+func buildVirtiofsdArgs(binPath, sockPath, sharedDir, sandboxMode string, cacheAlways bool) []string {
+	cacheMode := "auto"
+	if cacheAlways {
+		cacheMode = "always"
+	}
 	out, _ := exec.Command(binPath, "--help").CombinedOutput()
 	helpText := string(out)
 	if strings.Contains(helpText, "--shared-dir") {
@@ -690,12 +727,12 @@ func buildVirtiofsdArgs(binPath, sockPath, sharedDir, sandboxMode string) []stri
 			args = append(args, "--readonly")
 		}
 		args = append(args,
-			"--cache", "auto",
+			"--cache", cacheMode,
 			"--sandbox", sandboxMode,
 		)
 		return args
 	}
-	opts := fmt.Sprintf("source=%s,cache=auto", sharedDir)
+	opts := fmt.Sprintf("source=%s,cache=%s", sharedDir, cacheMode)
 	if sandboxMode == "none" || sandboxMode == "chroot" {
 		opts += ",sandbox=chroot"
 	} else {
@@ -799,6 +836,18 @@ func (m *Manager) teardownState(ctx context.Context, st *InstanceState, cleanSSH
 	}
 	if st.InstanceDir != "" {
 		_ = os.RemoveAll(st.InstanceDir)
+	}
+	if slot, _, ok := ParseWorkspaceSandboxClonePath(st.WorkDir); ok {
+		if isPathWithin(filepath.Clean(st.WorkDir), filepath.Clean(m.WorkspacesRoot())) {
+			_ = os.RemoveAll(st.WorkDir)
+		}
+		if slotDir, err := m.workspaceSlotDir(slot); err == nil {
+			if matches, err := filepath.Glob(filepath.Join(slotDir, "sandboxes", ".tmp-"+st.Name+"-*")); err == nil {
+				for _, p := range matches {
+					_ = os.RemoveAll(p)
+				}
+			}
+		}
 	}
 
 	if st.SSHAlias != "" && st.SSHAlias != CanonicalSSHHost {

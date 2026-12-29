@@ -199,8 +199,9 @@ func runUp(ctx context.Context, args []string) error {
 		newInst     = fs.Bool("new", false, "Force creating a fresh parallel sandbox with an auto-generated name")
 		recreate    = fs.Bool("recreate", false, "Destroy and recreate the sandbox if already running, stopped, or archived")
 		noWait      = fs.Bool("no-wait", false, "Return immediately after vm.boot without waiting for SSH readiness")
-		_           = fs.Bool("no-sync", false, "Remote mode: reuse latest workspace snapshot without rsync")
-		_           = fs.Bool("sync-all", false, "Remote mode: include gitignored files during workspace snapshot sync")
+		noSync      = fs.Bool("no-sync", false, "Remote mode: skip rsync and live vsock hot-sync; reuse existing sandbox/baseline as-is")
+		forceSync   = fs.Bool("force", false, "Remote mode: overwrite conflicting sandbox /workspace source files during live hot-sync")
+		_           = fs.Bool("sync-all", false, "Remote mode: include gitignored files during workspace baseline sync")
 		timeout     = fs.Duration("timeout", defaultBootTimeout(25*time.Second), "Boot & SSH readiness timeout (env: OVERSTAND_BOOT_TIMEOUT)")
 		pubFlags     multiStringFlag
 		authKeys     multiStringFlag
@@ -236,8 +237,9 @@ Target Host & Workspace Sync Flags:
   -R, --remote [<alias>]      Start/wake on a configured remote Linux KVM host (binds this session to remote)
       --local                 Force local execution even when a --default remote host is configured
   -x, --exclude <pattern>     Remote mode: exclude matching files/dirs from rsync sync (repeatable; also respects .overstandignore)
-      --no-sync               Remote mode: reuse latest workspace snapshot without rsync
-      --sync-all              Remote mode: include .gitignore/.overstandignore-filtered files during sync
+      --no-sync               Remote mode: skip baseline rsync and live vsock hot-sync; reuse sandbox as-is
+      --force                 Remote mode: overwrite conflicting sandbox source files during live hot-sync (keeps build artifacts)
+      --sync-all              Remote mode: include .gitignore/.overstandignore-filtered files during baseline sync
 
 Lifecycle & Naming Flags:
       --idle-stop <dur|off>   Gracefully stop after inactivity (default: 30m, env: OVERSTAND_IDLE_STOP)
@@ -264,6 +266,7 @@ Examples:
 		"--recreate": true, "-recreate": true,
 		"--new": true, "-new": true,
 		"--no-sync": true, "-no-sync": true,
+		"--force": true, "-force": true,
 		"--sync-all": true, "-sync-all": true,
 		"-h": true, "--help": true,
 	}
@@ -314,6 +317,8 @@ Examples:
 		WorkDir:             targetDir,
 		WorkspaceSlot:       *wsSlot,
 		WorkspaceRev:        *wsRev,
+		ForceSync:           *forceSync,
+		NoSync:              *noSync,
 		ExtraAuthorizedKeys: authKeys,
 		Image:           selectedImage,
 		Template:        *template,
@@ -341,8 +346,13 @@ Examples:
 		wsDisplay = "(standalone disk)"
 	}
 	if st.ReusedExisting {
-		fmt.Printf("Sandbox %q already running for %s (connect via: ssh %s or ssh %s; pass --recreate to reset).\n",
-			st.Name, wsDisplay, st.SSHAlias, directAlias)
+		if st.HotSynced {
+			fmt.Printf("Sandbox %q hot-synced /workspace without restart (%d updated, %d deleted; connect via: ssh %s or ssh %s).\n",
+				st.Name, st.HotSyncUpdated, st.HotSyncDeleted, st.SSHAlias, directAlias)
+		} else {
+			fmt.Printf("Sandbox %q already running for %s (connect via: ssh %s or ssh %s; pass --recreate to reset).\n",
+				st.Name, wsDisplay, st.SSHAlias, directAlias)
+		}
 		return nil
 	}
 
@@ -360,6 +370,9 @@ Examples:
 		if st.WorkspaceRefreshed {
 			fmt.Printf("Sandbox %q restarted from %s state with refreshed workspace snapshot!\n", st.Name, st.RestartedFrom)
 			fmt.Printf("  Notice   : Guest disk and caches were preserved; /workspace now reflects the latest snapshot (previous running processes and /tmp state are gone).\n")
+		} else if st.HotSynced {
+			fmt.Printf("Sandbox %q restarted from %s state and hot-synced /workspace (%d updated, %d deleted)!\n", st.Name, st.RestartedFrom, st.HotSyncUpdated, st.HotSyncDeleted)
+			fmt.Printf("  Notice   : Guest disk, build artifacts, and /workspace edits were preserved, then updated from host; previous running processes and /tmp state are gone.\n")
 		} else {
 			fmt.Printf("Sandbox %q restarted from %s state!\n", st.Name, st.RestartedFrom)
 			fmt.Printf("  Notice   : Disk and /workspace changes were preserved, but previous running processes and /tmp state are gone.\n")

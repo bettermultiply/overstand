@@ -17,12 +17,21 @@ func TestBuildVirtiofsdArgsAdaptiveReadonly(t *testing.T) {
 	if err := os.WriteFile(modern, []byte(modernScript), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	argsModern := buildVirtiofsdArgs(modern, "/tmp/v.sock", "/tmp/ws", "none")
+	argsModern := buildVirtiofsdArgs(modern, "/tmp/v.sock", "/tmp/ws", "none", false)
 	if !slices.Contains(argsModern, "--shared-dir") {
 		t.Fatalf("expected --shared-dir for modern virtiofsd, got %v", argsModern)
 	}
 	if !slices.Contains(argsModern, "--readonly") {
 		t.Fatalf("expected --readonly when supported, got %v", argsModern)
+	}
+	if !slices.Contains(argsModern, "auto") {
+		t.Fatalf("expected --cache auto for local mutable workdir, got %v", argsModern)
+	}
+
+	// Confined immutable workspace clone enables --cache always + --readonly
+	argsImmutable := buildVirtiofsdArgs(modern, "/tmp/v.sock", "/tmp/ws", "none", true)
+	if !slices.Contains(argsImmutable, "--readonly") || !slices.Contains(argsImmutable, "always") {
+		t.Fatalf("expected --readonly and --cache always for immutable clone, got %v", argsImmutable)
 	}
 
 	// Rust virtiofsd 1.10.x (Ubuntu 24.04) without --readonly
@@ -31,7 +40,7 @@ func TestBuildVirtiofsdArgsAdaptiveReadonly(t *testing.T) {
 	if err := os.WriteFile(ubuntu2404, []byte(ubuntuScript), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	argsOld := buildVirtiofsdArgs(ubuntu2404, "/tmp/v.sock", "/tmp/ws", "none")
+	argsOld := buildVirtiofsdArgs(ubuntu2404, "/tmp/v.sock", "/tmp/ws", "none", false)
 	if !slices.Contains(argsOld, "--shared-dir") {
 		t.Fatalf("expected --shared-dir for virtiofsd 1.10, got %v", argsOld)
 	}

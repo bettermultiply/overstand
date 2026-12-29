@@ -19,6 +19,8 @@ const (
 	DefaultFwdVsockPort uint32 = 2224
 	// DefaultCtrlVsockPort is the guest AF_VSOCK port handling standd lifecycle control (graceful poweroff).
 	DefaultCtrlVsockPort uint32 = 2225
+	// DefaultSyncVsockPort is the guest AF_VSOCK port handling live workspace hot-sync into OverlayFS upperdir.
+	DefaultSyncVsockPort uint32 = 2226
 )
 
 type closeWriter interface {

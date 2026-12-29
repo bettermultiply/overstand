@@ -13,6 +13,7 @@ import (
 	"github.com/bettermultiply/overstand/internal/chclient"
 	"github.com/bettermultiply/overstand/internal/netstack"
 	"github.com/bettermultiply/overstand/internal/sshconfig"
+	"github.com/bettermultiply/overstand/internal/syncproto"
 	"github.com/bettermultiply/overstand/internal/vsock"
 )
 
@@ -54,6 +55,10 @@ type ArchiveResult struct {
 // WakeOptions configures restarting a stopped or archived sandbox instance from its preserved disk.
 type WakeOptions struct {
 	WorkDir             string
+	WorkspaceSlot       string
+	MirrorDir           string
+	ForceSync           bool
+	NoSync              bool
 	ClientID            string
 	Session             *SessionContext
 	UpdateSession       bool
@@ -108,6 +113,9 @@ func (m *Manager) bootInstance(
 	}
 	if st.CtrlVsockPort == 0 {
 		st.CtrlVsockPort = vsock.DefaultCtrlVsockPort
+	}
+	if st.SyncVsockPort == 0 {
+		st.SyncVsockPort = vsock.DefaultSyncVsockPort
 	}
 	if st.SSHVsockPort == 0 {
 		st.SSHVsockPort = vsock.DefaultSSHVsockPort
@@ -176,8 +184,9 @@ func (m *Manager) bootInstance(
 		st.VirtiofsSock = ""
 	} else {
 		// 1. Launch virtiofsd strictly with --readonly so the guest can never mutate host files.
+		// Immutable confined workspace clones safely enable --cache always.
 		sandboxMode := detectVirtiofsdSandboxMode()
-		vfsArgs := buildVirtiofsdArgs(vfsdBin, st.VirtiofsSock, st.WorkDir, sandboxMode)
+		vfsArgs := buildVirtiofsdArgs(vfsdBin, st.VirtiofsSock, st.WorkDir, sandboxMode, isConfinedWorkspacePath(st.WorkDir))
 		vfsPID, err := startDetachedProcess(vfsdBin, vfsArgs, st.VirtiofsdLog)
 		if err != nil {
 			return fmt.Errorf("start virtiofsd (%s): %w", vfsdBin, err)
@@ -229,8 +238,8 @@ func (m *Manager) bootInstance(
 	allKeys := NormalizeAuthorizedKeys(append([]string{pubKeyLine}, st.ExtraAuthorizedKeys...)...)
 	pubB64 := base64.RawURLEncoding.EncodeToString([]byte(strings.Join(allKeys, "\n")))
 	cmdline := fmt.Sprintf(
-		"console=ttyS0 root=/dev/vda rw quiet overstand.workspace_tag=%s overstand.ssh_port=%d overstand.net=%s overstand.net_port=%d overstand.fwd_port=%d overstand.ctrl_port=%d overstand.preserve_overlay=%d overstand.time=%d overstand.pubkey=%s",
-		wsTag, st.SSHVsockPort, st.NetMode, st.NetVsockPort, st.FwdVsockPort, st.CtrlVsockPort, preserveFlag, time.Now().Unix(), pubB64,
+		"console=ttyS0 root=/dev/vda rw quiet overstand.workspace_tag=%s overstand.ssh_port=%d overstand.net=%s overstand.net_port=%d overstand.fwd_port=%d overstand.ctrl_port=%d overstand.sync_port=%d overstand.preserve_overlay=%d overstand.time=%d overstand.pubkey=%s",
+		wsTag, st.SSHVsockPort, st.NetMode, st.NetVsockPort, st.FwdVsockPort, st.CtrlVsockPort, st.SyncVsockPort, preserveFlag, time.Now().Unix(), pubB64,
 	)
 
 	vmCfg := chclient.VmConfig{
@@ -325,6 +334,28 @@ func (m *Manager) bootInstance(
 	return nil
 }
 
+// HotSyncInstance streams changed files from mirrorDir into a running sandbox's /workspace
+// (OverlayFS upperdir) over local AF_VSOCK without restarting the VM or clearing build artifacts.
+func (m *Manager) HotSyncInstance(ctx context.Context, st *InstanceState, mirrorDir string, force bool) (*syncproto.ResultResponse, error) {
+	if st == nil {
+		return nil, fmt.Errorf("hot-sync requires a valid instance state")
+	}
+	if strings.TrimSpace(mirrorDir) == "" {
+		return nil, fmt.Errorf("hot-sync requires a non-empty mirror directory")
+	}
+	syncPort := st.SyncVsockPort
+	if syncPort == 0 {
+		syncPort = vsock.DefaultSyncVsockPort
+	}
+	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	conn, err := vsock.DialCloudHypervisor(dialCtx, st.VsockSocket, syncPort)
+	cancel()
+	if err != nil {
+		return nil, fmt.Errorf("connect to guest workspace hot-sync vsock port %d: %w (guest standd may be outdated; rebuild the guest image or pass --recreate)", syncPort, err)
+	}
+	return syncproto.SyncToConn(conn, mirrorDir, force)
+}
+
 // EnsureRunning guarantees that the named sandbox instance is booted and SSH-ready.
 //   - If the sandbox was archived, EnsureRunning sparsely decompresses RootfsArchive -> RootfsCopy,
 //     boots with `overstand.preserve_overlay=1`, and sets `st.RestartedFrom = "archived"`.
@@ -352,11 +383,13 @@ func (m *Manager) EnsureRunning(ctx context.Context, nameOrHost string, opts Wak
 		}
 	}
 	newWorkDir := strings.TrimSpace(opts.WorkDir)
-	wantsWorkspaceRefresh := newWorkDir != "" &&
+	mirrorDir := strings.TrimSpace(opts.MirrorDir)
+	wantsHotSync := mirrorDir != "" && !opts.NoSync
+	wantsWorkspaceRefresh := mirrorDir == "" && newWorkDir != "" &&
 		filepath.Clean(newWorkDir) != filepath.Clean(initial.WorkDir) &&
 		!WorkspaceSnapshotsEqual(initial.WorkDir, newWorkDir)
 	newClientID := strings.TrimSpace(opts.ClientID) != "" && initial.ClientID == ""
-	hasOverrides := wantsWorkspaceRefresh || newClientID || opts.UpdateSession || hasNewKey || opts.CPUs > 0 || opts.MemoryMiB > 0 || opts.NetModeExplicit || len(opts.Ports) > 0 || opts.IdleStop != "" || opts.IdleArchive != ""
+	hasOverrides := wantsHotSync || wantsWorkspaceRefresh || newClientID || opts.UpdateSession || hasNewKey || opts.CPUs > 0 || opts.MemoryMiB > 0 || opts.NetModeExplicit || len(opts.Ports) > 0 || opts.IdleStop != "" || opts.IdleArchive != ""
 
 	// Fast unlocked check when already running and healthy.
 	if processAlive(initial.CHPID) && !hasOverrides {
@@ -399,7 +432,7 @@ func (m *Manager) EnsureRunning(ctx context.Context, nameOrHost string, opts Wak
 			st.ExtraAuthorizedKeys = NormalizeAuthorizedKeys(append(st.ExtraAuthorizedKeys, extraKeys...)...)
 		}
 
-		needsWorkspaceRefresh := newWorkDir != "" &&
+		needsWorkspaceRefresh := mirrorDir == "" && newWorkDir != "" &&
 			filepath.Clean(newWorkDir) != filepath.Clean(st.WorkDir) &&
 			!WorkspaceSnapshotsEqual(st.WorkDir, newWorkDir)
 
@@ -407,7 +440,7 @@ func (m *Manager) EnsureRunning(ctx context.Context, nameOrHost string, opts Wak
 		// Re-check inside lock in case a concurrent caller already woke this sandbox.
 		if processAlive(st.CHPID) {
 			if needsWorkspaceRefresh {
-				// Smoothly restart the running VM onto the updated workspace snapshot while
+				// Smoothly restart the running VM onto the updated legacy snapshot while
 				// preserving the guest disk and caches (resetting only the OverlayFS upper layer).
 				m.gracefulShutdownProcesses(ctx, st, DefaultStopTimeout)
 				wakeSource = "workspace-refresh"
@@ -416,17 +449,23 @@ func (m *Manager) EnsureRunning(ctx context.Context, nameOrHost string, opts Wak
 					_ = m.saveState(st)
 				}
 				m.ensureIdleWatchdog(st, opts.DisableNetDaemon)
+				ready := true
 				if opts.WaitSSH {
 					probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 					probeErr := vsock.ProbeSSHReady(probeCtx, st.VsockSocket, st.SSHVsockPort)
 					cancel()
-					if probeErr == nil {
-						m.TouchActivity(name)
-						st.ReusedExisting = true
-						result = st
-						return nil
+					ready = (probeErr == nil)
+				}
+				if ready {
+					if wantsHotSync {
+						res, syncErr := m.HotSyncInstance(ctx, st, mirrorDir, opts.ForceSync)
+						if syncErr != nil {
+							return syncErr
+						}
+						st.HotSynced = (res.Updated > 0 || res.Deleted > 0)
+						st.HotSyncUpdated = res.Updated
+						st.HotSyncDeleted = res.Deleted
 					}
-				} else {
 					m.TouchActivity(name)
 					st.ReusedExisting = true
 					result = st
@@ -518,6 +557,15 @@ func (m *Manager) EnsureRunning(ctx context.Context, nameOrHost string, opts Wak
 		preserveOverlay := !needsWorkspaceRefresh
 		if err := m.bootInstance(ctx, st, preserveOverlay, opts.WaitSSH, opts.WaitTimeout, opts.DisableNetDaemon); err != nil {
 			return err
+		}
+		if wantsHotSync {
+			res, syncErr := m.HotSyncInstance(ctx, st, mirrorDir, opts.ForceSync)
+			if syncErr != nil {
+				return syncErr
+			}
+			st.HotSynced = (res.Updated > 0 || res.Deleted > 0)
+			st.HotSyncUpdated = res.Updated
+			st.HotSyncDeleted = res.Deleted
 		}
 		st.RestartedFrom = wakeSource
 		st.WorkspaceRefreshed = needsWorkspaceRefresh

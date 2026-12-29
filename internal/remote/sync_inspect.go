@@ -2,6 +2,8 @@ package remote
 
 import (
 	"bufio"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"io/fs"
@@ -9,6 +11,7 @@ import (
 	"path"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -410,4 +413,190 @@ func warnLargeWorkspaceItems(w io.Writer, items []LargeItem) {
 		example = strings.TrimSuffix(items[0].Path, "/")
 	}
 	fmt.Fprintf(w, "  Tip: Exclude items one-off with `--exclude <pattern>` (e.g. `overstand up -x %s`) or add patterns to `.overstandignore`.\n", example)
+}
+
+const (
+	defaultFingerprintMaxFileHashBytes int64 = 1 << 20  // hash contents up to 1 MiB per file
+	defaultFingerprintMaxTotalHash     int64 = 32 << 20 // cap total content hashing at 32 MiB
+)
+
+// ComputeWorkspaceFingerprint computes a deterministic digest of rootDir under the
+// exact ignore/exclude options used by rsync so repeated syncs with no local edits can
+// skip network transfer completely. If scanning hits bounded entry/time limits, it returns
+// ("", false) so the caller falls back to normal incremental rsync.
+func ComputeWorkspaceFingerprint(rootDir string, opts InspectOptions) (string, bool) {
+	maxEntries := opts.MaxEntries
+	if maxEntries <= 0 {
+		maxEntries = DefaultInspectMaxEntries
+	}
+	timeout := opts.Timeout
+	if timeout <= 0 {
+		timeout = 800 * time.Millisecond
+	}
+
+	excludeRules := buildExcludeRules(opts.Excludes)
+	dirRules := make(map[string][]ignoreRule)
+	if !opts.SyncAll {
+		var rootRules []ignoreRule
+		rootRules = append(rootRules, loadIgnoreFile(filepath.Join(rootDir, ".gitignore"), "")...)
+		rootRules = append(rootRules, loadIgnoreFile(filepath.Join(rootDir, ".overstandignore"), "")...)
+		dirRules[""] = rootRules
+	}
+	collectRules := func(relDir string) []ignoreRule {
+		if opts.SyncAll {
+			return nil
+		}
+		var out []ignoreRule
+		out = append(out, dirRules[""]...)
+		if relDir == "" {
+			return out
+		}
+		parts := strings.Split(relDir, "/")
+		cur := ""
+		for _, p := range parts {
+			if cur == "" {
+				cur = p
+			} else {
+				cur = cur + "/" + p
+			}
+			if rs, ok := dirRules[cur]; ok {
+				out = append(out, rs...)
+			}
+		}
+		return out
+	}
+
+	type fpRecord struct {
+		rel  string
+		line string
+	}
+
+	deadline := time.Now().Add(timeout)
+	entries := 0
+	var hashedBytes int64
+	truncated := false
+	var records []fpRecord
+
+	err := filepath.WalkDir(rootDir, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			truncated = true
+			return filepath.SkipAll
+		}
+		if p == rootDir {
+			return nil
+		}
+		entries++
+		if entries > maxEntries {
+			truncated = true
+			return filepath.SkipAll
+		}
+		if entries&127 == 0 && time.Now().After(deadline) {
+			truncated = true
+			return filepath.SkipAll
+		}
+
+		rel, relErr := filepath.Rel(rootDir, p)
+		if relErr != nil {
+			truncated = true
+			return filepath.SkipAll
+		}
+		relSlash := filepath.ToSlash(rel)
+		parentRel := path.Dir(relSlash)
+		if parentRel == "." {
+			parentRel = ""
+		}
+
+		isSymlink := d.Type()&os.ModeSymlink != 0
+		isDir := d.IsDir() && !isSymlink
+		if isExcludedByCLI(excludeRules, relSlash, isDir) {
+			if isDir {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !opts.SyncAll {
+			rules := collectRules(parentRel)
+			if isIgnoredByRules(rules, relSlash, isDir) {
+				if isDir {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+		}
+
+		info, infoErr := os.Lstat(p)
+		if infoErr != nil {
+			truncated = true
+			return filepath.SkipAll
+		}
+
+		switch {
+		case isSymlink:
+			target, err := os.Readlink(p)
+			if err != nil {
+				truncated = true
+				return filepath.SkipAll
+			}
+			records = append(records, fpRecord{
+				rel:  relSlash,
+				line: "L\t" + relSlash + "\t" + target + "\n",
+			})
+		case isDir:
+			if !opts.SyncAll && d.Name() != ".git" && !strings.HasPrefix(relSlash, ".git/") {
+				var subRules []ignoreRule
+				subRules = append(subRules, loadIgnoreFile(filepath.Join(p, ".gitignore"), relSlash)...)
+				subRules = append(subRules, loadIgnoreFile(filepath.Join(p, ".overstandignore"), relSlash)...)
+				if len(subRules) > 0 {
+					dirRules[relSlash] = subRules
+				}
+			}
+			records = append(records, fpRecord{
+				rel:  relSlash,
+				line: "D\t" + relSlash + "\t" + strconv.FormatUint(uint64(info.Mode().Perm()), 8) + "\n",
+			})
+		case info.Mode().IsRegular():
+			contentTag := ""
+			if info.Size() <= defaultFingerprintMaxFileHashBytes && hashedBytes+info.Size() <= defaultFingerprintMaxTotalHash {
+				if f, err := os.Open(p); err == nil {
+					fh := sha256.New()
+					n, copyErr := io.Copy(fh, f)
+					_ = f.Close()
+					if copyErr == nil {
+						hashedBytes += n
+						contentTag = hex.EncodeToString(fh.Sum(nil))
+					}
+				}
+			}
+			records = append(records, fpRecord{
+				rel: relSlash,
+				line: fmt.Sprintf("F\t%s\t%o\t%d\t%d\t%s\n",
+					relSlash, info.Mode().Perm(), info.Size(), info.ModTime().UnixNano(), contentTag),
+			})
+		}
+		return nil
+	})
+	if err != nil || truncated {
+		return "", false
+	}
+
+	sort.Slice(records, func(i, j int) bool {
+		return records[i].rel < records[j].rel
+	})
+
+	h := sha256.New()
+	fmt.Fprintf(h, "v1\tsync_all=%v\n", opts.SyncAll)
+	sortedExcludes := make([]string, 0, len(opts.Excludes))
+	for _, ex := range opts.Excludes {
+		if t := strings.TrimSpace(ex); t != "" {
+			sortedExcludes = append(sortedExcludes, t)
+		}
+	}
+	sort.Strings(sortedExcludes)
+	for _, ex := range sortedExcludes {
+		fmt.Fprintf(h, "X\t%s\n", ex)
+	}
+	for _, rec := range records {
+		_, _ = io.WriteString(h, rec.line)
+	}
+	return hex.EncodeToString(h.Sum(nil)), true
 }
