@@ -3,6 +3,7 @@ package sandbox
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -365,5 +366,59 @@ func TestRunningSandboxLiveVsockHotSyncAndConflicts(t *testing.T) {
 	}
 	if _, err := os.Stat(buildArtifact); err != nil {
 		t.Fatalf("expected build artifact preserved even under --force: %v", err)
+	}
+}
+
+func TestGCDoesNotPruneFreshlyPreparedMirrorBeforeUp(t *testing.T) {
+	_, _, _, _, _, mgr := setupMockHarness(t)
+	ctx := context.Background()
+
+	slot := DeriveWorkspaceSlot("client-gc-race", "/Users/dev/fresh-worktree")
+	mirror, err := mgr.PrepareWorkspaceMirror(slot)
+	if err != nil {
+		t.Fatalf("PrepareWorkspaceMirror: %v", err)
+	}
+	slotDir := filepath.Dir(mirror.MirrorPath)
+
+	// 1. Background RunGC right after prepare-mirror (zero sandboxes exist yet) MUST preserve mirror/.
+	if _, err := mgr.GC(ctx, GCOptions{}); err != nil {
+		t.Fatalf("RunGC (fresh prepared mirror): %v", err)
+	}
+	if _, err := os.Stat(mirror.MirrorPath); err != nil {
+		t.Fatalf("expected freshly prepared mirror %s to survive RunGC: %v", mirror.MirrorPath, err)
+	}
+
+	// 2. Even after CommitWorkspaceMirror (before `up` creates a sandbox), RunGC MUST preserve mirror/ within grace window.
+	if err := os.WriteFile(filepath.Join(mirror.MirrorPath, "main.go"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.CommitWorkspaceMirror(slot, "fp-fresh"); err != nil {
+		t.Fatalf("CommitWorkspaceMirror: %v", err)
+	}
+	if _, err := mgr.GC(ctx, GCOptions{}); err != nil {
+		t.Fatalf("RunGC (fresh committed mirror): %v", err)
+	}
+	if _, err := os.Stat(mirror.MirrorPath); err != nil {
+		t.Fatalf("expected recently committed mirror %s to survive RunGC within grace window: %v", mirror.MirrorPath, err)
+	}
+
+	// 3. Once older than DefaultMirrorGCGrace with zero referencing sandboxes, RunGC prunes the idle slot.
+	staleTime := time.Now().Add(-(DefaultMirrorGCGrace + time.Minute))
+	meta := readSlotMeta(slotDir, slot)
+	meta.UpdatedAt = staleTime.UTC()
+	raw, _ := json.MarshalIndent(meta, "", "  ")
+	if err := os.WriteFile(filepath.Join(slotDir, "slot.json"), raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{filepath.Join(slotDir, "slot.json"), mirror.MirrorPath, slotDir} {
+		if err := os.Chtimes(p, staleTime, staleTime); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := mgr.GC(ctx, GCOptions{}); err != nil {
+		t.Fatalf("RunGC (stale mirror): %v", err)
+	}
+	if _, err := os.Stat(slotDir); !os.IsNotExist(err) {
+		t.Fatalf("expected stale unreferenced mirror slot %s to be pruned by RunGC, err=%v", slotDir, err)
 	}
 }
