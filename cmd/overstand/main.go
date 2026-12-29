@@ -153,13 +153,15 @@ Common Examples:
   overstand gc --dry-run                        Preview automatic idle lifecycle transitions
   overstand down                                Destroy your session's sandbox and delete its disk
 
-Session Auto-Routing (no sandbox names to remember):
-  overstand automatically binds each sandbox to your active session using:
-    1. Native session env vars (OVERSTAND_SESSION, PI_SESSION_ID, CODEX_THREAD_ID,
-       CODEX_SESSION_ID, CLAUDE_CODE_SESSION_ID, OPENCODE_SESSION_ID, GEMINI_SESSION_ID,
-       TMUX_PANE, TERM_SESSION_ID, WT_SESSION)
-    2. Linux process ancestry (closest shared ancestor PID + start time)
-    3. Current working directory (cwd) longest-prefix match
+Session Auto-Routing (strict directory-first, Fail-Closed — never cross-routes repos):
+  1. Explicit name (<name>.overstand, --name, OVERSTAND_INSTANCE): exact match only
+  2. Current working directory (cwd) longest-prefix match against existing bound dirs;
+     when multiple sandboxes share the same dir, disambiguates via session env vars
+     (OVERSTAND_SESSION, T3CODE_THREAD_ID, ANTIGRAVITY_CONVERSATION_ID, PI_SESSION_ID,
+     CODEX_THREAD_ID, CODEX_SESSION_ID, CLAUDE_CODE_SESSION_ID, OPENCODE_SESSION_ID,
+     GEMINI_SESSION_ID, TMUX_PANE, TERM_SESSION_ID, WT_SESSION) or Linux process ancestry
+  3. Outside bound dirs: matches only the current session's --work-dir none sandbox;
+     otherwise fails closed instead of falling back to another directory's sandbox
 
 Key Environment Variables:
   OVERSTAND_IMAGE         Default image (saved template name or local rootfs file path)
@@ -485,10 +487,9 @@ Examples:
 	}
 
 	st, err := mgr.ResolveInstance(ctx, sandbox.ResolveOptions{
-		ExplicitTarget:        target,
-		EnvInstance:           os.Getenv("OVERSTAND_INSTANCE"),
-		RunningOnly:           false,
-		DisableSingleFallback: true,
+		ExplicitTarget: target,
+		EnvInstance:    os.Getenv("OVERSTAND_INSTANCE"),
+		RunningOnly:    false,
 	})
 	if err != nil {
 		return err
@@ -584,10 +585,9 @@ Examples:
 	}
 
 	st, err := mgr.ResolveInstance(ctx, sandbox.ResolveOptions{
-		ExplicitTarget:        target,
-		EnvInstance:           os.Getenv("OVERSTAND_INSTANCE"),
-		RunningOnly:           false,
-		DisableSingleFallback: true,
+		ExplicitTarget: target,
+		EnvInstance:    os.Getenv("OVERSTAND_INSTANCE"),
+		RunningOnly:    false,
 	})
 	if err != nil {
 		return err
@@ -798,10 +798,9 @@ Examples:
 	}
 
 	st, err := mgr.ResolveInstance(ctx, sandbox.ResolveOptions{
-		ExplicitTarget:        target,
-		EnvInstance:           os.Getenv("OVERSTAND_INSTANCE"),
-		RunningOnly:           false,
-		DisableSingleFallback: true,
+		ExplicitTarget: target,
+		EnvInstance:    os.Getenv("OVERSTAND_INSTANCE"),
+		RunningOnly:    false,
 	})
 	if err != nil {
 		if *cleanSSH {

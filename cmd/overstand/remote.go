@@ -350,7 +350,7 @@ func runRemoteShow(cfgPath string, args []string) error {
 			"hosts":        hosts,
 		}
 		if len(routes) > 0 {
-			out["routes"] = routes
+			out["routes"] = remote.AnnotateRouteStatuses(routes)
 		}
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
@@ -406,6 +406,7 @@ func printActiveRoutesSummary(w io.Writer, routes []remote.SessionRoute) {
 	fmt.Fprintf(w, "\nActive session routes (%d):\n", len(routes))
 	tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
 	fmt.Fprintln(tw, "HOST\tINSTANCE\tSESSION\tWORK DIR")
+	staleCount := 0
 	for _, r := range routes {
 		hostLabel := r.Host
 		if r.HostAlias != "" {
@@ -422,10 +423,17 @@ func printActiveRoutesSummary(w io.Writer, routes []remote.SessionRoute) {
 		wd := r.LocalWorkDir
 		if wd == "" {
 			wd = "-"
+		} else if r.IsLocalWorkDirMissing() {
+			wd += " [stale: missing workdir]"
+			staleCount++
 		}
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", hostLabel, inst, sess, wd)
 	}
 	_ = tw.Flush()
+	if staleCount > 0 {
+		fmt.Fprintf(w, "\nNote: %d stale route(s) point to missing local directories and are excluded from implicit routing.\n", staleCount)
+		fmt.Fprintf(w, "Explicit `ssh <name>.overstand` or `overstand down --name <name>` still works (and auto-removes routes confirmed gone on the remote host).\n")
+	}
 }
 
 func runRemoteRemoveHost(ctx context.Context, cfgPath string, args []string) error {
@@ -1138,6 +1146,11 @@ func maybeForwardRemote(ctx context.Context, cmd string, args []string) (bool, e
 		}
 	}
 
+	// `overstand env --unset` only prints `unset OVERSTAND_INSTANCE` locally.
+	if cmd == "env" && !sf.explicitRemote && hasFlag(sf.cleanedArgs, "--unset", "-unset") {
+		return false, nil
+	}
+
 	// Top-level `overstand down --all` (without `--remote`) is strictly local so a user never
 	// wipes remote sandboxes by accident; `overstand remote down --all` handles remote bulk down.
 	if cmd == "down" && !sf.explicitRemote && hasAllFlag(sf.cleanedArgs) && strings.TrimSpace(os.Getenv("OVERSTAND_HOST")) == "" && cfg.DefaultHost == "" {
@@ -1162,16 +1175,19 @@ func maybeForwardRemote(ctx context.Context, cmd string, args []string) (bool, e
 	}
 
 	target, err := remote.ResolveExecutionTarget(ctx, mgr, cfgPath, remote.RouteResolveOptions{
-		ExplicitLocal:         sf.explicitLocal,
-		ExplicitRemote:        sf.explicitRemote,
-		RemoteSelector:        sf.remoteSelector,
-		ExplicitInstance:      explicitInst,
-		EnvInstance:           os.Getenv("OVERSTAND_INSTANCE"),
-		Cwd:                   targetCwd,
-		ForUp:                 cmd == "up",
-		DisableSingleFallback: cmd == "down" || cmd == "stop" || cmd == "archive",
+		ExplicitLocal:    sf.explicitLocal,
+		ExplicitRemote:   sf.explicitRemote,
+		RemoteSelector:   sf.remoteSelector,
+		ExplicitInstance: explicitInst,
+		EnvInstance:      os.Getenv("OVERSTAND_INSTANCE"),
+		Cwd:              targetCwd,
+		ForUp:            cmd == "up",
+		ForAll:           (cmd == "down" || cmd == "stop" || cmd == "archive") && hasAllFlag(sf.cleanedArgs),
 	})
 	if err != nil {
+		if cmd == "down" && !sf.explicitRemote && hasFlag(sf.cleanedArgs, "--clean-ssh", "-clean-ssh") {
+			return false, nil
+		}
 		return true, err
 	}
 	if target == nil {
@@ -1213,16 +1229,22 @@ func maybeForwardRemote(ctx context.Context, cmd string, args []string) (bool, e
 	return false, nil
 }
 
-func hasAllFlag(args []string) bool {
+func hasFlag(args []string, names ...string) bool {
 	for _, a := range args {
 		if a == "--" {
 			return false
 		}
-		if a == "--all" || a == "-all" {
-			return true
+		for _, n := range names {
+			if a == n {
+				return true
+			}
 		}
 	}
 	return false
+}
+
+func hasAllFlag(args []string) bool {
+	return hasFlag(args, "--all", "-all")
 }
 
 func hasClientIDFlag(args []string) bool {

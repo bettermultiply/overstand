@@ -59,6 +59,33 @@ func (r SessionRoute) hostLabel() string {
 	return fmt.Sprintf("remote:%s", r.Host)
 }
 
+// IsLocalWorkDirMissing reports whether a SessionRoute's bound LocalWorkDir
+// (when non-empty and not "none") no longer exists on the local filesystem.
+func (r SessionRoute) IsLocalWorkDirMissing() bool {
+	return sandbox.IsMissingWorkDir(r.LocalWorkDir)
+}
+
+// RouteStatus enriches SessionRoute with dynamic staleness status for `overstand remote show --json`.
+type RouteStatus struct {
+	SessionRoute
+	Stale       bool   `json:"stale"`
+	StaleReason string `json:"stale_reason,omitempty"`
+}
+
+// AnnotateRouteStatuses evaluates local filesystem staleness for each persisted route.
+func AnnotateRouteStatuses(routes []SessionRoute) []RouteStatus {
+	out := make([]RouteStatus, len(routes))
+	for i, r := range routes {
+		st := RouteStatus{SessionRoute: r}
+		if r.IsLocalWorkDirMissing() {
+			st.Stale = true
+			st.StaleReason = "missing workdir"
+		}
+		out[i] = st
+	}
+	return out
+}
+
 // ParseUpSandboxName extracts `<name>` from `overstand up` stdout lines such as:
 //   - `Sandbox "<name>" is ready!`
 //   - `Sandbox "<name>" already running ...`
@@ -388,18 +415,107 @@ func pruneConflictingRemoteRoutes(ctx context.Context, stateRoot string, cands [
 	return kept, pruned
 }
 
+// PruneStaleLocalRoutes probes remote hosts for routes whose LocalWorkDir no longer exists
+// on disk and removes ONLY those stale routes confirmed absent on the remote host (or unaddressable
+// routes with an empty RemoteInstance). Routes whose remote instance still exists or whose host
+// cannot be reached are preserved conservatively so explicit `ssh <name>.overstand` /
+// `overstand down --name <name>` continues to work.
+func PruneStaleLocalRoutes(ctx context.Context, stateRoot, fallbackClientID string, probe RemoteHostProbeFunc) (int, error) {
+	if strings.TrimSpace(stateRoot) == "" {
+		return 0, nil
+	}
+	existing, err := ListRoutes(stateRoot)
+	if err != nil || len(existing) == 0 {
+		return 0, err
+	}
+	hostTargets := make(map[string]Target)
+	hasUnaddressableStale := false
+	for _, r := range existing {
+		if !r.IsLocalWorkDirMissing() {
+			continue
+		}
+		if strings.TrimSpace(r.RemoteInstance) == "" {
+			hasUnaddressableStale = true
+			continue
+		}
+		if strings.TrimSpace(r.Host) != "" {
+			if _, ok := hostTargets[r.Host]; !ok {
+				hostTargets[r.Host] = r.target(fallbackClientID)
+			}
+		}
+	}
+	if len(hostTargets) == 0 && !hasUnaddressableStale {
+		return 0, nil
+	}
+	if probe == nil {
+		probe = ProbeRemoteInstances
+	}
+	liveByHost := make(map[string]map[string]bool)
+	probedClientByHost := make(map[string]string)
+	for host, tgt := range hostTargets {
+		names, ok := probe(ctx, tgt)
+		if !ok {
+			continue // conservative: never delete routes without definitive confirmation
+		}
+		set := make(map[string]bool, len(names))
+		for _, n := range names {
+			if trimmed := strings.TrimSpace(n); trimmed != "" {
+				set[trimmed] = true
+			}
+		}
+		liveByHost[host] = set
+		probedClientByHost[host] = strings.TrimSpace(tgt.ClientID)
+	}
+	if len(liveByHost) == 0 && !hasUnaddressableStale {
+		return 0, nil
+	}
+	removed := 0
+	err = sandbox.WithFileLock(routesLockPath(stateRoot), func() error {
+		cur, err := ListRoutes(stateRoot)
+		if err != nil || len(cur) == 0 {
+			return err
+		}
+		kept := make([]SessionRoute, 0, len(cur))
+		for _, r := range cur {
+			if r.IsLocalWorkDirMissing() {
+				if strings.TrimSpace(r.RemoteInstance) == "" {
+					removed++
+					continue
+				}
+				if liveSet, probed := liveByHost[r.Host]; probed {
+					cidFilter := probedClientByHost[r.Host]
+					if cidFilter != "" && r.ClientID != "" && r.ClientID != cidFilter {
+						kept = append(kept, r)
+						continue
+					}
+					if !liveSet[r.RemoteInstance] {
+						removed++
+						continue
+					}
+				}
+			}
+			kept = append(kept, r)
+		}
+		if removed == 0 {
+			return nil
+		}
+		return saveRoutesUnlocked(stateRoot, kept)
+	})
+	return removed, err
+}
+
 // RouteResolveOptions configures unified local-vs-remote session/cwd target resolution.
 type RouteResolveOptions struct {
-	ExplicitLocal         bool
-	ExplicitRemote        bool
-	RemoteSelector        string
-	ExplicitInstance      string // explicit sandbox name or <name>.overstand
-	EnvInstance           string // OVERSTAND_INSTANCE
-	Cwd                   string // defaults to os.Getwd()
-	ForUp                 bool   // true for `up` / `agent run`
-	DisableSingleFallback bool   // true for destructive commands like `down`
-	Session               *sandbox.SessionContext
-	ProbeRemote           RemoteHostProbeFunc // optional conflict-time probe override (tests)
+	ExplicitLocal    bool
+	ExplicitRemote   bool
+	RemoteSelector   string
+	ExplicitInstance string // explicit sandbox name or <name>.overstand
+	EnvInstance      string // OVERSTAND_INSTANCE
+	Cwd              string // defaults to os.Getwd()
+	ForUp            bool   // true for `up` / `agent run`
+	ForAll           bool   // true for bulk `--all` lifecycle commands (`stop/archive/down --all`)
+	Session          *sandbox.SessionContext
+	ProbeRemote      RemoteHostProbeFunc // optional conflict-time probe override (tests)
 }
 
 type routeCandidate struct {
@@ -411,6 +527,16 @@ type routeCandidate struct {
 
 // ResolveExecutionTarget decides whether a sandbox lifecycle/dial command should execute
 // locally (returning nil, nil) or against a specific remote Target.
+//
+// Routing enforces strict directory-first Fail-Closed isolation:
+//  1. Explicit `--local` / `--remote` / `OVERSTAND_HOST` / `--all` / `up` handling.
+//  2. Explicit instance name (`<name>.overstand`, `--name`, `OVERSTAND_INSTANCE`): exact match
+//     (including stale missing-workdir routes so explicit destroy/connect still locates the host).
+//  3. Longest-prefix `cwd` match against bound sandboxes whose local directory exists on disk
+//     (disambiguated by session when multiple sandboxes share the same directory; Fail-Closed on ties).
+//  4. If `cwd` matched 0 bound sandboxes, only allows an exact session match against a mountless
+//     (`--work-dir none`) sandbox. Never falls back to a sandbox bound to another directory,
+//     even when only a single sandbox exists.
 func ResolveExecutionTarget(ctx context.Context, mgr *sandbox.Manager, configPath string, opts RouteResolveOptions) (*Target, error) {
 	if opts.ExplicitLocal && opts.ExplicitRemote {
 		return nil, fmt.Errorf("cannot specify both --local and --remote")
@@ -428,6 +554,12 @@ func ResolveExecutionTarget(ctx context.Context, mgr *sandbox.Manager, configPat
 			return nil, nil
 		}
 		return ResolveExplicitTarget(configPath, env)
+	}
+
+	// Bulk lifecycle actions (`stop --all`, `archive --all`, `down --all`) target
+	// the default remote host when configured, or local otherwise.
+	if opts.ForAll {
+		return ResolveEnvOrDefaultTarget(configPath, true)
 	}
 
 	caller := sandbox.CurrentSessionContext()
@@ -480,6 +612,9 @@ func ResolveExecutionTarget(ctx context.Context, mgr *sandbox.Manager, configPat
 		if !hasLocalSameSess && normKey != "" {
 			var matched []SessionRoute
 			for _, r := range routes {
+				if r.IsLocalWorkDirMissing() {
+					continue
+				}
 				if r.NormSessionKey == normKey && r.LocalWorkDir == cwd {
 					matched = append(matched, r)
 				}
@@ -565,10 +700,13 @@ func ResolveExecutionTarget(ctx context.Context, mgr *sandbox.Manager, configPat
 		return ResolveEnvOrDefaultTarget(configPath, true)
 	}
 
-	// 2. Unified session + cwd lookup across local sandboxes and remote session routes.
+	// 2. Unified cwd + session lookup across local sandboxes and remote session routes.
 	cands := buildUnifiedCandidates(localItems, routes)
 	if len(cands) == 0 {
-		return ResolveEnvOrDefaultTarget(configPath, true)
+		if cfg.DefaultHost != "" {
+			return nil, fmt.Errorf("no sandbox is bound to current directory %s; run `overstand up` first", displayWorkDir(cwd))
+		}
+		return nil, nil
 	}
 
 	if cwd != "" {
@@ -577,6 +715,12 @@ func ResolveExecutionTarget(ctx context.Context, mgr *sandbox.Manager, configPat
 		for _, c := range cands {
 			wd := strings.TrimSpace(c.synth.WorkDir)
 			if wd == "" || sandbox.IsWorkDirNone(wd) {
+				continue
+			}
+			if !c.isLocal && c.route.IsLocalWorkDirMissing() {
+				continue
+			}
+			if c.isLocal && sandbox.IsMissingWorkDir(wd) {
 				continue
 			}
 			if canon, err := sandbox.CanonicalDir(wd); err == nil {
@@ -628,7 +772,7 @@ func ResolveExecutionTarget(ctx context.Context, mgr *sandbox.Manager, configPat
 						return &tgt, nil
 					}
 					if len(matches) == 0 {
-						goto sessionLookup
+						goto mountlessLookup
 					}
 					if picked, ok := pickBySession(matches, caller); ok {
 						if picked.isLocal {
@@ -643,29 +787,30 @@ func ResolveExecutionTarget(ctx context.Context, mgr *sandbox.Manager, configPat
 			var lines []string
 			for _, m := range matches {
 				if m.isLocal {
-					lines = append(lines, fmt.Sprintf("  - [local] %-18s (pass --local)", m.local.Name))
+					lines = append(lines, fmt.Sprintf("  - local  %-22s %s   (ssh %s / --name %s / --local)", m.local.Name, displayWorkDir(m.local.WorkDir), sandbox.DirectSSHAlias(m.local.Name), m.local.Name))
 				} else {
 					allLocal = false
 					inst := m.route.RemoteInstance
 					if inst == "" {
 						inst = "(remote)"
 					}
-					lines = append(lines, fmt.Sprintf("  - [%s] %-18s (use `overstand remote ...`)", m.route.hostLabel(), inst))
+					lines = append(lines, fmt.Sprintf("  - %s  %-22s %s   (ssh %s / --name %s)", m.route.hostLabel(), inst, displayWorkDir(m.route.LocalWorkDir), sandbox.DirectSSHAlias(inst), inst))
 				}
 			}
 			if allLocal {
 				return nil, nil // let local ResolveInstance format its standard error
 			}
 			return nil, fmt.Errorf(
-				"multiple local/remote sandboxes match %s and could not be distinguished by session:\n%s\nPass `--local` for local sandboxes or `overstand remote <command>` for remote sandboxes.",
+				"multiple local/remote sandboxes match %s and could not be distinguished by session:\n%s\nConnect directly with `ssh <name>.overstand`, pass `--name <name>`, pass `--local`, or use `overstand remote <command>`.",
 				cwd, strings.Join(lines, "\n"),
 			)
 		}
 	}
 
-sessionLookup:
-	// 3. Session reverse-lookup across all candidates (covers `--work-dir none` and out-of-tree cwds).
-	if picked, ok := pickBySession(cands, caller); ok {
+mountlessLookup:
+	// 3. No cwd match: only allow exact session ownership of a mountless (`--work-dir none`) sandbox.
+	// Never fall back to a sandbox bound to another directory, even when only one sandbox exists.
+	if picked, ok := pickMountlessBySession(cands, caller); ok {
 		if picked.isLocal {
 			return nil, nil
 		}
@@ -673,20 +818,63 @@ sessionLookup:
 		return &tgt, nil
 	}
 
-	// 4. Single-candidate fallback for non-destructive commands (`ssh overstand`, `logs`, `env`).
-	if !opts.DisableSingleFallback && len(cands) == 1 {
-		if cands[0].isLocal {
-			return nil, nil
-		}
-		tgt := cands[0].route.target(fallbackClientID)
-		return &tgt, nil
-	}
+	return nil, formatNoBoundSandboxError(cwd, cands)
+}
 
-	// If any local sandboxes exist, let local ResolveInstance report its out-of-workspace error.
-	if len(localItems) > 0 {
-		return nil, nil
+func displayWorkDir(wd string) string {
+	if strings.TrimSpace(wd) == "" {
+		return "(none)"
 	}
-	return ResolveEnvOrDefaultTarget(configPath, true)
+	return wd
+}
+
+func formatNoBoundSandboxError(cwd string, cands []routeCandidate) error {
+	var lines []string
+	lines = append(lines, "  HOST                            INSTANCE                WORK DIR")
+	for _, c := range cands {
+		if c.isLocal {
+			wd := displayWorkDir(c.local.WorkDir)
+			if sandbox.IsMissingWorkDir(c.local.WorkDir) {
+				wd += " [stale: missing workdir]"
+			}
+			lines = append(lines, fmt.Sprintf("  %-30s  %-22s  %s   (ssh %s / --name %s)",
+				"local", c.local.Name, wd, sandbox.DirectSSHAlias(c.local.Name), c.local.Name))
+			continue
+		}
+		inst := strings.TrimSpace(c.route.RemoteInstance)
+		if inst == "" {
+			inst = "(remote)"
+		}
+		wd := displayWorkDir(c.route.LocalWorkDir)
+		if c.route.IsLocalWorkDirMissing() {
+			wd += " [stale: missing workdir]"
+		}
+		hint := ""
+		if strings.TrimSpace(c.route.RemoteInstance) != "" {
+			hint = fmt.Sprintf("   (ssh %s / --name %s)", sandbox.DirectSSHAlias(inst), inst)
+		}
+		lines = append(lines, fmt.Sprintf("  %-30s  %-22s  %s%s",
+			c.route.hostLabel(), inst, wd, hint))
+	}
+	return fmt.Errorf(
+		"no sandbox is bound to current directory %s; run `overstand up` first.\nKnown sandboxes:\n%s\nTo target one explicitly, use `ssh <name>.overstand`, pass `--name <name>`, or set `OVERSTAND_INSTANCE=<name>`.",
+		displayWorkDir(cwd),
+		strings.Join(lines, "\n"),
+	)
+}
+
+func effectiveRouteSessionKey(r SessionRoute) string {
+	if s := strings.TrimSpace(r.RawSessionKey); s != "" {
+		return s
+	}
+	norm := strings.TrimSpace(r.NormSessionKey)
+	if norm == "" || strings.HasPrefix(norm, "client:") {
+		return ""
+	}
+	if strings.Contains(norm, "=") {
+		return norm
+	}
+	return "OVERSTAND_SESSION=" + norm
 }
 
 func buildUnifiedCandidates(localItems []sandbox.InstanceStatus, routes []SessionRoute) []routeCandidate {
@@ -704,7 +892,7 @@ func buildUnifiedCandidates(localItems []sandbox.InstanceStatus, routes []Sessio
 		synth := sandbox.InstanceState{
 			Name:           fmt.Sprintf("remote#%d#%s#%s", i, r.Host, r.RemoteInstance),
 			WorkDir:        r.LocalWorkDir,
-			SessionKey:     r.RawSessionKey,
+			SessionKey:     effectiveRouteSessionKey(r),
 			OwnerAncestors: r.OwnerAncestors,
 		}
 		out = append(out, routeCandidate{
@@ -722,6 +910,23 @@ func pickBySession(cands []routeCandidate, caller sandbox.SessionContext) (route
 		states[i] = cands[i].synth
 	}
 	matched, ok := sandbox.SelectCandidateBySession(states, caller)
+	if !ok || matched == nil {
+		return routeCandidate{}, false
+	}
+	for _, c := range cands {
+		if c.synth.Name == matched.Name {
+			return c, true
+		}
+	}
+	return routeCandidate{}, false
+}
+
+func pickMountlessBySession(cands []routeCandidate, caller sandbox.SessionContext) (routeCandidate, bool) {
+	states := make([]sandbox.InstanceState, len(cands))
+	for i := range cands {
+		states[i] = cands[i].synth
+	}
+	matched, ok := sandbox.SelectMountlessCandidateBySession(states, caller)
 	if !ok || matched == nil {
 		return routeCandidate{}, false
 	}
@@ -829,14 +1034,14 @@ func ResolveRemoteHostFromRoutes(ctx context.Context, mgr *sandbox.Manager, conf
 		return resolveAmbiguousRemote(fmt.Sprintf("sandbox %q", cleanName), cands)
 	}
 
-	// 2. Longest-prefix cwd lookup across remote routes.
+	// 2. Longest-prefix cwd lookup across non-stale remote routes.
 	cands := buildUnifiedCandidates(nil, routes)
 	if cwd != "" {
 		var matches []routeCandidate
 		bestLen := -1
 		for _, c := range cands {
 			wd := strings.TrimSpace(c.synth.WorkDir)
-			if wd == "" || sandbox.IsWorkDirNone(wd) {
+			if wd == "" || sandbox.IsWorkDirNone(wd) || c.route.IsLocalWorkDirMissing() {
 				continue
 			}
 			if canon, err := sandbox.CanonicalDir(wd); err == nil {
@@ -861,8 +1066,8 @@ func ResolveRemoteHostFromRoutes(ctx context.Context, mgr *sandbox.Manager, conf
 		}
 	}
 
-	// 3. Session reverse-lookup across all remote routes.
-	if picked, ok := pickBySession(cands, caller); ok {
+	// 3. Session reverse-lookup restricted to mountless (--work-dir none) remote routes only.
+	if picked, ok := pickMountlessBySession(cands, caller); ok {
 		tgt := picked.route.target(fallbackClientID)
 		return &tgt, nil
 	}

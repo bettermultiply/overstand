@@ -40,7 +40,7 @@ func populateTemplateDiskStats(meta *TemplateMeta) {
 
 // SaveTemplateOptions configures saving a sandbox's disk into a reusable template.
 type SaveTemplateOptions struct {
-	InstanceName string // optional; resolved via cwd/env/single-instance when empty
+	InstanceName string // optional; resolved via cwd/session/env when empty
 	Cwd          string
 	EnvInstance  string
 	TemplateName string

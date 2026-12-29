@@ -11,9 +11,13 @@ This skill defines **how** to use `overstand` when you or the user choose to run
 
 ## Semantics & Usage Contract
 
-1. **Zero-name session routing (concurrent local & remote sessions)**:
+1. **Strict directory-first Fail-Closed routing (zero-name, never cross-routes repos)**:
    - Start a local sandbox with `overstand up`, or start a remote sandbox on a configured KVM server with `overstand up --remote [<alias>]` (or bare `overstand up` if a `--default` remote host is configured).
-   - Once started, your session is automatically bound to that sandbox (local or remote): use bare `ssh overstand "..."`, `overstand stop`, `overstand archive`, `overstand logs`, and `overstand down` — even when other sessions run local or remote sandboxes concurrently in the same repository.
+   - Routing is strictly directory-first and Fail-Closed (can fail, never cross-routes to another repo):
+     1. Explicit name (`<name>.overstand`, `--name`, `OVERSTAND_INSTANCE`) matches strictly by exact name.
+     2. Otherwise, `overstand` matches the current directory (`cwd`) longest-prefix against existing bound workspaces, using session identity (`OVERSTAND_SESSION`, `T3CODE_THREAD_ID`, `ANTIGRAVITY_CONVERSATION_ID`, `PI_SESSION_ID`, `CODEX_THREAD_ID`, `CLAUDE_CODE_SESSION_ID`, etc.) or process ancestry to disambiguate concurrent sandboxes in the same repository.
+     3. If the current directory has no bound sandbox, only an exact session-owned `--work-dir none` sandbox can match; `overstand` never falls back to a sandbox bound to another directory (even if only one sandbox exists or the same session previously started one elsewhere). When entering a new repository or worktree, run `overstand up` there first.
+   - Stale remote routes whose local directory was removed from disk are excluded from implicit routing and flagged in `overstand remote show` (`[stale: missing workdir]` / `stale: true`), while explicit `ssh <name>.overstand` or `overstand down --name <name>` still works (and auto-evicts routes confirmed gone on the remote host).
    - Without a `--default` remote host, top-level `overstand template`, `overstand list`, and `overstand doctor` operate locally (use `overstand remote ...` for remote hosts). When a `--default` remote host is configured on a remote-first client, `overstand up`, `overstand list`, `overstand doctor`, and `overstand template` automatically target that default remote host (pass `--local` for local execution); `overstand uninstall` always stays local.
    - Do not pass `--name` or invent `<name>.overstand` hostnames unless explicitly requested.
 2. **Standard SSH (`ssh overstand`)**:
