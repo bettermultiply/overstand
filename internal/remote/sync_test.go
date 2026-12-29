@@ -3,6 +3,7 @@ package remote
 import (
 	"bytes"
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -303,6 +304,131 @@ func TestInspectWorkspaceLargeItems(t *testing.T) {
 	out := warn.String()
 	if !strings.Contains(out, "[sync] Large items included in workspace sync:") || !strings.Contains(out, ".overstandignore") || !strings.Contains(out, "--exclude") {
 		t.Fatalf("unexpected warning output:\n%s", out)
+	}
+}
+
+func TestShouldShowSyncProgressAndEnvSuppression(t *testing.T) {
+	origIsTTY := isTTYWriterFunc
+	defer func() { isTTYWriterFunc = origIsTTY }()
+
+	// 1. Unit checks for shouldShowSyncProgress matrix.
+	var buf bytes.Buffer
+	isTTYWriterFunc = func(io.Writer) bool { return false }
+	t.Setenv("TERM", "xterm-256color")
+	t.Setenv("CI", "")
+	t.Setenv("OVERSTAND_NO_PROGRESS", "")
+	if shouldShowSyncProgress(&buf) {
+		t.Fatal("expected non-TTY writer to suppress progress")
+	}
+
+	isTTYWriterFunc = func(io.Writer) bool { return true }
+	for _, tc := range []struct {
+		name       string
+		term       string
+		ci         string
+		noProgress string
+		want       bool
+	}{
+		{"interactive_human_tty", "xterm-256color", "", "", true},
+		{"ci_zero_allows_progress", "xterm-256color", "0", "", true},
+		{"ci_false_allows_progress", "xterm-256color", "false", "", true},
+		{"no_progress_zero_allows", "xterm-256color", "", "0", true},
+		{"no_progress_false_allows", "xterm-256color", "", "false", true},
+		{"term_dumb_suppresses", "dumb", "", "", false},
+		{"term_dumb_case_insensitive", "DUMB", "", "", false},
+		{"ci_true_suppresses", "xterm-256color", "true", "", false},
+		{"ci_one_suppresses", "xterm-256color", "1", "", false},
+		{"ci_custom_suppresses", "xterm-256color", "github", "", false},
+		{"no_progress_one_suppresses", "xterm-256color", "", "1", false},
+		{"no_progress_true_suppresses", "xterm-256color", "", "true", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("TERM", tc.term)
+			t.Setenv("CI", tc.ci)
+			t.Setenv("OVERSTAND_NO_PROGRESS", tc.noProgress)
+			if got := shouldShowSyncProgress(&buf); got != tc.want {
+				t.Fatalf("shouldShowSyncProgress(TERM=%q CI=%q OVERSTAND_NO_PROGRESS=%q) = %v, want %v", tc.term, tc.ci, tc.noProgress, got, tc.want)
+			}
+		})
+	}
+
+	// 2. End-to-end SyncWorkspace check on simulated TTY: normal TTY enables --info=progress2,
+	// while TERM=dumb / CI=true / OVERSTAND_NO_PROGRESS=1 omit progress flags and keep elapsed line.
+	tmp := t.TempDir()
+	localRepo := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(localRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(localRepo, "hello.txt"), []byte("hi"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	rsyncLog := filepath.Join(tmp, "rsync.args")
+	mockRsync := filepath.Join(tmp, "mock-rsync.py")
+	rsyncScript := "#!/usr/bin/env python3\nimport sys\nif '--version' in sys.argv[1:]:\n    print('rsync  version 3.2.7  protocol version 31')\n    sys.exit(0)\nwith open(" + reprString(rsyncLog) + ", 'w') as f:\n    f.write('\\n'.join(sys.argv[1:]))\n"
+	if err := os.WriteFile(mockRsync, []byte(rsyncScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	mockSSH := filepath.Join(tmp, "mock-ssh.py")
+	sshScript := `#!/usr/bin/env python3
+import json, sys
+cmd = sys.argv[-1]
+if "workspace" in cmd and "prepare-mirror" in cmd:
+    print(json.dumps({
+        "slot": "repo-1234567890ab",
+        "mirror_path": "/srv/overstand/workspaces/repo-1234567890ab/mirror",
+        "initialized": False
+    }))
+    sys.exit(0)
+if "workspace" in cmd and "commit-mirror" in cmd:
+    print("/srv/overstand/workspaces/repo-1234567890ab/mirror")
+    sys.exit(0)
+sys.exit(1)
+`
+	if err := os.WriteFile(mockSSH, []byte(sshScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("OVERSTAND_SSH_BIN", mockSSH)
+	t.Setenv("OVERSTAND_RSYNC_BIN", mockRsync)
+
+	target := Target{Host: "dev@server", RemoteBin: "overstand", ClientID: "cid-test"}
+	for _, tc := range []struct {
+		name         string
+		term         string
+		ci           string
+		noProgress   string
+		wantProgress bool
+	}{
+		{"tty_enabled", "xterm-256color", "", "", true},
+		{"tty_term_dumb", "dumb", "", "", false},
+		{"tty_ci_true", "xterm-256color", "true", "", false},
+		{"tty_no_progress_1", "xterm-256color", "", "1", false},
+	} {
+		t.Run("e2e_"+tc.name, func(t *testing.T) {
+			t.Setenv("TERM", tc.term)
+			t.Setenv("CI", tc.ci)
+			t.Setenv("OVERSTAND_NO_PROGRESS", tc.noProgress)
+			var progressBuf bytes.Buffer
+			if _, _, err := SyncWorkspace(context.Background(), target, localRepo, SyncOptions{
+				ProgressWriter: &progressBuf,
+			}); err != nil {
+				t.Fatalf("SyncWorkspace: %v", err)
+			}
+			logged, err := os.ReadFile(rsyncLog)
+			if err != nil {
+				t.Fatal(err)
+			}
+			argsStr := string(logged)
+			hasProgress := strings.Contains(argsStr, "--info=progress2") || strings.Contains(argsStr, "--progress")
+			if hasProgress != tc.wantProgress {
+				t.Fatalf("hasProgress=%v, want %v; rsync args:\n%s", hasProgress, tc.wantProgress, argsStr)
+			}
+			if !strings.Contains(progressBuf.String(), "Workspace baseline synced to dev@server in ") {
+				t.Fatalf("expected concise elapsed line, got:\n%s", progressBuf.String())
+			}
+		})
 	}
 }
 

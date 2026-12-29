@@ -94,7 +94,8 @@ func buildRemoveAuthorizedKeyCmd(pubLine, clientID string) string {
 func ProbeSSHAuth(ctx context.Context, target Target) (bool, string) {
 	sshArgs := []string{"-T", "-n"}
 	sshArgs = append(sshArgs, SSHTargetArgs(target)...)
-	sshArgs = append(sshArgs, "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", target.Host, "true")
+	sshArgs = append(sshArgs, SSHTransportArgs()...)
+	sshArgs = append(sshArgs, "-o", "BatchMode=yes", target.Host, "true")
 	cmd := exec.CommandContext(ctx, SSHBinary(), sshArgs...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -126,6 +127,7 @@ func BootstrapManagedKey(ctx context.Context, target Target, bootstrapKeyPath, p
 	if key := ExpandTildePath(bootstrapKeyPath); key != "" {
 		sshArgs = append(sshArgs, "-i", key)
 	}
+	sshArgs = append(sshArgs, SSHTransportArgs()...)
 	remoteCmd := buildInstallAuthorizedKeyCmd(pubLine)
 	sshArgs = append(sshArgs, target.Host, remoteCmd)
 
@@ -153,7 +155,8 @@ func RemoveManagedKeyFromRemote(ctx context.Context, configPath string, target T
 	}
 	sshArgs := []string{"-T", "-n"}
 	sshArgs = append(sshArgs, SSHTargetArgs(target)...)
-	sshArgs = append(sshArgs, "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", target.Host, buildRemoveAuthorizedKeyCmd(pubLine, target.ClientID))
+	sshArgs = append(sshArgs, SSHTransportArgs()...)
+	sshArgs = append(sshArgs, "-o", "BatchMode=yes", target.Host, buildRemoveAuthorizedKeyCmd(pubLine, target.ClientID))
 	cmd := exec.CommandContext(ctx, SSHBinary(), sshArgs...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr

@@ -702,3 +702,245 @@ func TestThreeLayerStaleRouteHealing(t *testing.T) {
 		t.Fatalf("expected live-lab after pruning dead-mini, got %+v, err=%v", tgt, err)
 	}
 }
+
+func TestSSHConnectTimeoutAndTransportArgs(t *testing.T) {
+	t.Setenv("OVERSTAND_SSH_CONNECT_TIMEOUT", "")
+	if got := SSHConnectTimeout(); got != DefaultSSHConnectTimeout {
+		t.Fatalf("default SSHConnectTimeout = %d, want %d", got, DefaultSSHConnectTimeout)
+	}
+
+	for _, tc := range []struct {
+		raw  string
+		want int
+	}{
+		{"15", 15},
+		{" 3 ", 3},
+		{"1", 1},
+		{"0", DefaultSSHConnectTimeout},
+		{"-5", DefaultSSHConnectTimeout},
+		{"abc", DefaultSSHConnectTimeout},
+		{"3.5", DefaultSSHConnectTimeout},
+	} {
+		t.Setenv("OVERSTAND_SSH_CONNECT_TIMEOUT", tc.raw)
+		if got := SSHConnectTimeout(); got != tc.want {
+			t.Fatalf("SSHConnectTimeout(%q) = %d, want %d", tc.raw, got, tc.want)
+		}
+	}
+
+	t.Setenv("OVERSTAND_SSH_CONNECT_TIMEOUT", "12")
+	t.Setenv("OVERSTAND_SSH_MUX", "0")
+
+	dir := t.TempDir()
+	argsLog := filepath.Join(dir, "ssh_args.log")
+	mockSSH := filepath.Join(dir, "mock-ssh")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > " + argsLog + "\n"
+	if err := os.WriteFile(mockSSH, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OVERSTAND_SSH_BIN", mockSSH)
+
+	tgt := Target{Alias: "lab", Host: "dev@kvm-lab", Port: 22222, RemoteBin: "overstand"}
+
+	wantFlags := []string{
+		"ConnectTimeout=12",
+		"ServerAliveInterval=15",
+		"ServerAliveCountMax=3",
+		"TCPKeepAlive=yes",
+	}
+
+	// 1. RunCommand (non-batch)
+	if err := RunCommand(context.Background(), ExecOptions{Target: tgt, Args: []string{"list"}}); err != nil {
+		t.Fatalf("RunCommand(non-batch): %v", err)
+	}
+	raw, _ := os.ReadFile(argsLog)
+	gotArgs := string(raw)
+	for _, want := range wantFlags {
+		if !strings.Contains(gotArgs, want) {
+			t.Fatalf("RunCommand(non-batch) missing %q in:\n%s", want, gotArgs)
+		}
+	}
+	if strings.Contains(gotArgs, "BatchMode=yes") {
+		t.Fatalf("RunCommand(non-batch) must not pass BatchMode=yes:\n%s", gotArgs)
+	}
+
+	// 2. RunCommand (batch) must include BatchMode=yes and exactly one ConnectTimeout
+	if err := RunCommand(context.Background(), ExecOptions{Target: tgt, Args: []string{"doctor"}, Batch: true}); err != nil {
+		t.Fatalf("RunCommand(batch): %v", err)
+	}
+	rawBatch, _ := os.ReadFile(argsLog)
+	gotBatch := string(rawBatch)
+	for _, want := range append(wantFlags, "BatchMode=yes") {
+		if !strings.Contains(gotBatch, want) {
+			t.Fatalf("RunCommand(batch) missing %q in:\n%s", want, gotBatch)
+		}
+	}
+	if strings.Count(gotBatch, "ConnectTimeout=") != 1 {
+		t.Fatalf("expected exactly one ConnectTimeout in batch mode, got:\n%s", gotBatch)
+	}
+
+	// 3. DialBridge
+	var outBuf, errBuf bytes.Buffer
+	if err := DialBridge(context.Background(), tgt, nil, []string{"overstand"}, strings.NewReader(""), &outBuf, &errBuf); err != nil {
+		t.Fatalf("DialBridge: %v", err)
+	}
+	rawDial, _ := os.ReadFile(argsLog)
+	for _, want := range wantFlags {
+		if !strings.Contains(string(rawDial), want) {
+			t.Fatalf("DialBridge missing %q in:\n%s", want, string(rawDial))
+		}
+	}
+
+	// 4. SSHRsyncCommandForTarget
+	rsyncCmd := SSHRsyncCommandForTarget(tgt)
+	for _, want := range wantFlags {
+		if !strings.Contains(rsyncCmd, want) {
+			t.Fatalf("SSHRsyncCommandForTarget missing %q in %q", want, rsyncCmd)
+		}
+	}
+}
+
+func TestRunCommandAndDialBridgeSSHFailureHint(t *testing.T) {
+	tmp := t.TempDir()
+	encKey := filepath.Join(tmp, "id_locked")
+	if err := os.WriteFile(encKey, makeSyntheticOpenSSHKey("aes256-ctr"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	mockSSH := filepath.Join(tmp, "mock-ssh.py")
+	script := `#!/usr/bin/env python3
+import os, sys
+
+args = sys.argv[1:]
+if "-G" in args:
+    print("identityfile ` + encKey + `")
+    sys.exit(0)
+
+mode = os.environ.get("MOCK_SSH_MODE", "")
+if mode == "timeout255":
+    sys.stderr.write("ssh: connect to host kvm-lab port 22222: Connection timed out\n")
+    sys.exit(255)
+if mode == "auth255":
+    sys.stderr.write("dev@kvm-lab: Permission denied (publickey).")
+    sys.exit(255)
+if mode == "refused1":
+    sys.stderr.write("ssh: connect to host kvm-lab port 22222: Connection refused\n")
+    sys.exit(1)
+if mode == "app1":
+    sys.stderr.write('error: sandbox "sb-1" not found\n')
+    sys.exit(1)
+if mode == "large255":
+    sys.stderr.write("ssh: connect to host kvm-lab port 22222: Connection timed out\n")
+    sys.stderr.write("X" * 20000 + "\n")
+    sys.exit(255)
+sys.exit(0)
+`
+	if err := os.WriteFile(mockSSH, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OVERSTAND_SSH_BIN", mockSSH)
+	t.Setenv("OVERSTAND_SSH_MUX", "0")
+
+	tgt := Target{Alias: "lab", Host: "dev@kvm-lab", Port: 22222, RemoteBin: "overstand"}
+
+	// 1. RunCommand exit 255 timeout -> hint on stderr, stdout completely clean.
+	t.Setenv("MOCK_SSH_MODE", "timeout255")
+	var out1, err1 bytes.Buffer
+	err := RunCommand(context.Background(), ExecOptions{
+		Target: tgt,
+		Args:   []string{"list"},
+		Stdout: &out1,
+		Stderr: &err1,
+	})
+	if err == nil {
+		t.Fatal("expected error on timeout255")
+	}
+	if out1.Len() != 0 {
+		t.Fatalf("expected empty stdout, got %q", out1.String())
+	}
+	for _, want := range []string{
+		"[overstand] hint:",
+		"connection timeout",
+		"dev@kvm-lab:22222",
+		"Could not reach dev@kvm-lab over SSH",
+		"overstand remote doctor -H lab --json",
+	} {
+		if !strings.Contains(err1.String(), want) {
+			t.Fatalf("expected %q in stderr, got:\n%s", want, err1.String())
+		}
+	}
+
+	// 2. DialBridge exit 255 auth failure -> hint on stderr with newline separation, stdout clean.
+	t.Setenv("MOCK_SSH_MODE", "auth255")
+	var out2, err2 bytes.Buffer
+	err = DialBridge(context.Background(), tgt, nil, []string{"overstand"}, strings.NewReader(""), &out2, &err2)
+	if err == nil {
+		t.Fatal("expected error on auth255")
+	}
+	if out2.Len() != 0 {
+		t.Fatalf("expected empty stdout from DialBridge, got %q", out2.String())
+	}
+	for _, want := range []string{
+		"\n[overstand] hint:",
+		"auth failure",
+		"dev@kvm-lab:22222",
+		"overstand remote set lab dev@kvm-lab -p 22222 -i " + encKey,
+		"overstand remote doctor -H lab --json",
+	} {
+		if !strings.Contains(err2.String(), want) {
+			t.Fatalf("expected %q in DialBridge stderr, got:\n%s", want, err2.String())
+		}
+	}
+
+	// 3. Connection refused even without exit 255 still emits hint.
+	t.Setenv("MOCK_SSH_MODE", "refused1")
+	var out3, err3 bytes.Buffer
+	if err := RunCommand(context.Background(), ExecOptions{Target: tgt, Args: []string{"list"}, Stdout: &out3, Stderr: &err3}); err == nil {
+		t.Fatal("expected error on refused1")
+	}
+	if out3.Len() != 0 {
+		t.Fatalf("expected empty stdout, got %q", out3.String())
+	}
+	if !strings.Contains(err3.String(), "[overstand] hint:") || !strings.Contains(err3.String(), "connection refused") {
+		t.Fatalf("expected connection refused hint, got:\n%s", err3.String())
+	}
+
+	// 4. Normal remote application failure (exit 1, not SSH error) must NOT emit SSH hint.
+	t.Setenv("MOCK_SSH_MODE", "app1")
+	var out4, err4 bytes.Buffer
+	if err := RunCommand(context.Background(), ExecOptions{Target: tgt, Args: []string{"down"}, Stdout: &out4, Stderr: &err4}); err == nil {
+		t.Fatal("expected error on app1")
+	}
+	if strings.Contains(err4.String(), "[overstand] hint:") {
+		t.Fatalf("did not expect SSH hint for normal exit-1 app error, got:\n%s", err4.String())
+	}
+
+	// 5. RunCommandCapture must NOT append hint (prevents duplicate hints in remote doctor).
+	t.Setenv("MOCK_SSH_MODE", "timeout255")
+	capOut, capErr, err := RunCommandCapture(context.Background(), ExecOptions{
+		Target: tgt,
+		Args:   []string{"doctor", "--json"},
+		Batch:  true,
+	})
+	if err == nil {
+		t.Fatal("expected error from RunCommandCapture on timeout255")
+	}
+	if len(capOut) != 0 {
+		t.Fatalf("expected empty captured stdout, got %q", string(capOut))
+	}
+	if strings.Contains(string(capErr), "[overstand] hint:") {
+		t.Fatalf("RunCommandCapture must not append [overstand] hint:, got:\n%s", string(capErr))
+	}
+
+	// 6. Large stderr exceeding bounded tee buffer cap still succeeds and emits hint.
+	t.Setenv("MOCK_SSH_MODE", "large255")
+	var out6, err6 bytes.Buffer
+	if err := RunCommand(context.Background(), ExecOptions{Target: tgt, Args: []string{"list"}, Stdout: &out6, Stderr: &err6}); err == nil {
+		t.Fatal("expected error on large255")
+	}
+	if err6.Len() < 20000 {
+		t.Fatalf("expected full stderr streamed to opts.Stderr, got len=%d", err6.Len())
+	}
+	if !strings.Contains(err6.String(), "[overstand] hint:") || !strings.Contains(err6.String(), "connection timeout") {
+		t.Fatalf("expected timeout hint after large stderr")
+	}
+}
