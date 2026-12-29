@@ -559,6 +559,27 @@ func (m *Manager) slotMirrorLockFile(slotDir string) string {
 	return filepath.Join(slotDir, "mirror.lock")
 }
 
+// DefaultMirrorGCGrace protects freshly prepared or recently synced mirror baselines
+// from being pruned by background `overstand gc --watch` in the window between
+// `workspace prepare-mirror` -> `rsync` -> `workspace commit-mirror` -> `up`.
+const DefaultMirrorGCGrace = 5 * time.Minute
+
+func latestMirrorActivityTime(slotDir, mirrorDir, slot string) time.Time {
+	var latest time.Time
+	for _, p := range []string{slotDir, mirrorDir, filepath.Join(slotDir, "slot.json")} {
+		if fi, err := os.Stat(p); err == nil {
+			if mt := fi.ModTime(); mt.After(latest) {
+				latest = mt
+			}
+		}
+	}
+	meta := readSlotMeta(slotDir, slot)
+	if !meta.UpdatedAt.IsZero() && meta.UpdatedAt.After(latest) {
+		latest = meta.UpdatedAt
+	}
+	return latest
+}
+
 // PrepareWorkspaceMirror initializes (if needed) the single mutable baseline directory
 // `$OVERSTAND_HOME/workspaces/<slot>/mirror` and returns its path and last committed
 // client fingerprint so unchanged local workspaces can skip network rsync.
@@ -571,6 +592,8 @@ func (m *Manager) PrepareWorkspaceMirror(slot string) (*WorkspaceMirror, error) 
 	if err := os.MkdirAll(mirrorDir, 0o755); err != nil {
 		return nil, fmt.Errorf("create mirror dir: %w", err)
 	}
+	now := time.Now()
+	_ = os.Chtimes(mirrorDir, now, now)
 	recordSlotMetadata(slotDir, slot, os.Getenv("OVERSTAND_CLIENT_ID"), os.Getenv("OVERSTAND_SOURCE_DIR"))
 	meta := readSlotMeta(slotDir, slot)
 
@@ -1227,8 +1250,16 @@ func instanceOwnedByClient(st *InstanceState, clientID string, ownedSlotPaths ma
 //     existing (running, stopped, or archived) sandbox, plus abandoned `sandboxes/.tmp-*` dirs.
 //  2. Legacy unreferenced `revs/rev-*` directories and abandoned `.staging-*` dirs (> 1h old).
 //  3. Unused mirror-based workspace slots (`mirror/` and slot dir) that have zero referencing
-//     sandboxes and are not actively locked by an in-flight sync/clone.
+//     sandboxes and are not actively locked or in use by an in-flight sync/clone.
 func (m *Manager) PruneUnusedWorkspaceSnapshots(ctx context.Context, dryRun bool) ([]string, error) {
+	return m.PruneUnusedWorkspaceSnapshotsWithGrace(ctx, dryRun, 0)
+}
+
+// PruneUnusedWorkspaceSnapshotsWithGrace behaves like PruneUnusedWorkspaceSnapshots,
+// additionally preserving unreferenced mirror-based slots whose latest activity is newer
+// than mirrorMinAge (preventing background `gc --watch` from racing an in-flight
+// `prepare-mirror` -> `rsync` -> `up` sequence).
+func (m *Manager) PruneUnusedWorkspaceSnapshotsWithGrace(ctx context.Context, dryRun bool, mirrorMinAge time.Duration) ([]string, error) {
 	wsRoot := m.WorkspacesRoot()
 	slots, err := os.ReadDir(wsRoot)
 	if err != nil {
@@ -1282,7 +1313,16 @@ func (m *Manager) PruneUnusedWorkspaceSnapshots(ctx context.Context, dryRun bool
 			hasMirror = true
 		}
 
-		if hasMirror && !referencedSlots[slot] && !isFileExclusivelyLocked(m.slotMirrorLockFile(slotDir)) {
+		if hasMirror && !referencedSlots[slot] && !isFileExclusivelyLocked(m.slotMirrorLockFile(slotDir)) && !isStagingDirInUse(mirrorDir, cwds) {
+			lastActive := latestMirrorActivityTime(slotDir, mirrorDir, slot)
+			meta := readSlotMeta(slotDir, slot)
+			effectiveGrace := mirrorMinAge
+			if !meta.MirrorInitialized && effectiveGrace < stagingCleanupMinAge {
+				effectiveGrace = stagingCleanupMinAge
+			}
+			if effectiveGrace > 0 && !lastActive.IsZero() && now.Sub(lastActive) < effectiveGrace {
+				continue
+			}
 			pruned = append(pruned, canonSlot)
 			if !dryRun {
 				_ = os.RemoveAll(slotDir)
