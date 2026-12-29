@@ -64,6 +64,8 @@ func main() {
 		err = runAuth(args)
 	case "agent":
 		err = runAgent(ctx, args)
+	case "exec":
+		err = runExec(ctx, args)
 	case "up":
 		err = runUp(ctx, args)
 	case "stop":
@@ -138,7 +140,8 @@ Commands (Local by default — use 'overstand remote ...' or 'up --remote' for r
   mount     Manage host-local read-only data mount allowlist (allow|list|rm)
   export    Pull sanitized guest files/dirs into whitelisted host export roots (allow|list|rm)
   remote    Manage remote Linux KVM hosts, remote sandboxes, remote templates, & workspace snapshots
-  auth      Manage isolated local model credentials for in-sandbox pi sub-agents (set|login|status|clear)
+  auth      Manage isolated local credential profiles for guest tmpfs injection (set|put|login|status|clear)
+  exec      Run a command inside a sandbox with optional ephemeral tmpfs credential injection
   agent     Run concurrent in-sandbox pi sub-agents with ephemeral tmpfs auth (run [--remote])
   skill     Install, list, or uninstall the overstand agent skill (pi|claude|codex|opencode|gemini|agents)
   uninstall Stop all local sandboxes and remove overstand from THIS machine
@@ -151,6 +154,8 @@ Common Examples:
   overstand up --idle-stop 15m --idle-archive 1h
   overstand up --idle-stop off                  Disable automatic idle stop for long background jobs
   ssh overstand "make test"                     Run commands inside your session's sandbox (auto-wakes if stopped/archived)
+  overstand exec --auth codex:CODEX_HOME -- codex exec "Run tests"
+                                                Run a guest command with ephemeral tmpfs credentials (zero host persistence)
   overstand stop                                Gracefully stop VM and free RAM while preserving disk
   overstand archive                             Gracefully stop (if running) and compress disk with sparse zstd
   overstand gc --dry-run                        Preview automatic idle lifecycle transitions

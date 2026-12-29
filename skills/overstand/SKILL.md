@@ -20,9 +20,12 @@ This skill defines **how** to use `overstand` when you or the user choose to run
    - Stale remote routes whose local directory was removed from disk are excluded from implicit routing and flagged in `overstand remote show` (`[stale: missing workdir]` / `stale: true`), while explicit `ssh <name>.overstand` or `overstand down --name <name>` still works (and auto-evicts routes confirmed gone on the remote host).
    - Without a `--default` remote host, top-level `overstand template`, `overstand list`, and `overstand doctor` operate locally (use `overstand remote ...` for remote hosts). When a `--default` remote host is configured on a remote-first client, `overstand up`, `overstand list`, `overstand doctor`, and `overstand template` automatically target that default remote host (pass `--local` for local execution); `overstand uninstall` always stays local.
    - Do not pass `--name` or invent `<name>.overstand` hostnames unless explicitly requested.
-2. **Standard SSH (`ssh overstand`)**:
+2. **Standard SSH (`ssh overstand`) & Ephemeral `tmpfs` Credential Injection (`overstand exec`)**:
    - Every SSH command starts in `/workspace` as `root`.
-   - Use standard `ssh`, `scp`, or `rsync`. Do not invent `overstand exec` or `overstand cp` subcommands.
+   - Use standard `ssh`, `scp`, or `rsync` for regular sandbox commands and file copies (do not invent `overstand cp` or other nonexistent subcommands).
+   - When a guest command needs local managed credentials without touching guest or remote-host disk, use:
+     `overstand exec [--name <inst>] [-R|--remote [<alias>]] [-H <alias>] [--local] [--auth <profile>[:<ENV_VAR>]] [--work-dir <guest-dir>] -- <command...>`
+   - Credentials are stored locally under `~/.config/overstand/credentials/<profile>` (`0700`/`0600`, managed via `overstand auth set|put|login|status|clear [--profile <name>]`), packed strictly in memory, streamed over end-to-end encrypted inner SSH into guest `/run/overstand/auth-<profile>-$$` (`tmpfs`/`ramfs` verified, fail-closed otherwise), exported as `PI_CODING_AGENT_DIR` + `OVERSTAND_AUTH_DIR` (for default `pi`), `OVERSTAND_AUTH_DIR` (for custom profiles), or `<ENV_VAR>` (when `<profile>:<ENV_VAR>` is specified), and wiped on exit via `trap`. When `--auth` is set, the command's `stdin` is redirected from `/dev/null`; without `--auth`, `overstand exec -- <command...>` passes `stdin` through directly.
 3. **One-way filesystem isolation (`/workspace`) — no diff write-back**:
    - Locally, the host directory is mounted read-only via `virtio-fs` and layered with a writable guest `OverlayFS` at `/workspace`.
    - On a remote KVM host (`overstand up --remote [<alias>]`), `overstand` maintains a single confined baseline directory (`$OVERSTAND_HOME/workspaces/<slot>/mirror`) updated incrementally via one-way `rsync -az --delete` (skipping network transfer when the local workspace fingerprint matches). New sandboxes clone an independent per-sandbox copy via `cp -a --reflink=auto` mounted read-only (`virtiofsd --readonly --cache always`) as the Guest OverlayFS `lowerdir`, keeping `upperdir` and build artifacts (`target/`, `node_modules/`, etc.) on the guest ext4 disk. Re-running `overstand up` on an already-running sandbox hot-syncs changed source files over local `vsock` directly into `/workspace` (`upperdir`) **without restarting the VM**, preserving background processes and ignored build artifacts. Before writing, `standd` checks `/workspace` against its tracked sync manifest (`/var/lib/overstand/sync-manifest.json`) and **fails closed** (listing every conflicting path with zero overwrites) if tracked source files were modified, deleted, or collided with untracked files in the sandbox; pass `--force` to overwrite conflicts with your local version (still preserving untracked build artifacts). Sync respects `.gitignore` and `.overstandignore` by default, warns on large included files/top-level dirs (including `.git/`), and shows live `rsync` progress only on interactive TTY stderr (automatically suppressed to a concise elapsed-time line for non-TTY, `TERM=dumb`, `CI` set to non-`0`/`false`, or `OVERSTAND_NO_PROGRESS=1`/`true`). Pass `-x` / `--exclude <pattern>` (repeatable; always applied even with `--sync-all`), `--no-sync` to skip both `rsync` and live `vsock` hot-sync, `--recreate` for a clean rebuild, `--sync-all` to include ignored files, or `--work-dir none` for a standalone mountless sandbox.
@@ -32,7 +35,7 @@ This skill defines **how** to use `overstand` when you or the user choose to run
 4. **Parallel in-sandbox `pi` sub-agents (`overstand agent run`)**:
    - Call `overstand agent run --task <name> "<prompt>"` (add `-R [<alias>]` / `--remote [<alias>]` to run on a remote KVM host) in parallel. Each `--task` gets its own isolated sandbox (`<parent-session>:task:<name>`) and returns its verified conclusion on `stdout` without writing diffs back.
    - Use `--continue` with the same `--task <name>` to wake and resume that sub-agent's session (`/var/lib/overstand/pi-sessions`).
-   - Sub-agent credentials come from `~/.config/overstand/credentials/pi` (`overstand auth set <provider>` / `overstand auth login`), isolated from `~/.pi/agent`, and are injected ephemerally into guest `/run` (`tmpfs`) over end-to-end encrypted SSH and wiped on exit.
+   - Sub-agent credentials come from the default `pi` profile `~/.config/overstand/credentials/pi` (`overstand auth set <provider>` / `overstand auth put <file>` / `overstand auth login`), isolated from `~/.pi/agent`, and share the same ephemeral guest `/run` (`tmpfs`) injection pipeline as `overstand exec`.
 5. **Automatic idle lifecycle, auto-wake, and process reset notice**:
    - Sandboxes transition automatically when idle (zero active SSH sessions): `running` -> `stopped` (after `--idle-stop`, default `30m`) -> `archived` (after `--idle-archive`, default `2h`, sparse `zstd`). Pass `--idle-stop off` to keep unattended background daemons running.
    - Connecting via `ssh overstand "..."` or `overstand up` / `overstand agent run --continue` on a `stopped` or `archived` sandbox automatically wakes it and prints `[overstand] notice: sandbox ... restarted from stopped|archived state ...` on `stderr` indicating disk changes were preserved while previous in-memory processes and `/tmp` state are gone.
@@ -56,13 +59,21 @@ overstand up --idle-stop off
 
 # 2. Run commands inside your session's sandbox (auto-routes to local or remote; auto-wakes if stopped/archived)
 ssh overstand "make test"
+overstand exec --auth codex:CODEX_HOME -- codex exec "Run unit tests"
+overstand exec --auth myapi --work-dir /workspace -- ./smoke.sh
 
-# 3. Delegate parallel in-sandbox pi sub-agents (local or -R [<alias>] remote; results on stdout)
+# 3. Manage local credential profiles (stored only on this machine at ~/.config/overstand/credentials/<profile>)
+overstand auth set anthropic --key-stdin
+overstand auth put --profile codex ./auth.json
+overstand auth status --profile codex [--json]
+overstand auth clear --profile codex
+
+# 4. Delegate parallel in-sandbox pi sub-agents (local or -R [<alias>] remote; results on stdout)
 overstand agent run --task tests "Run go test -race ./... and report any failures."
 overstand agent run -R lab --task bench --work-dir none --mount corpus "Analyze /data/corpus and summarize."
 overstand agent run --task tests --continue "Re-run only the failing package with -v."
 
-# 4. Local vs. Remote resource inspection & management
+# 5. Local vs. Remote resource inspection & management
 overstand list                                    # Local sandboxes
 overstand template list                           # Local templates
 overstand mount list                              # Host-local allowed read-only mounts (host admin uses allow/rm locally)
@@ -77,7 +88,7 @@ overstand remote template list [-H <alias>]       # Remote templates (build | sa
 overstand remote workspace list [-H <alias>]      # Remote synced workspace snapshot slots (rm | prune)
 overstand remote purge [-H <alias>] --dry-run     # Purge this client's remote sandboxes & snapshots
 
-# 5. Stop (free RAM), archive (sparse zstd), view logs, or destroy current session's sandbox
+# 6. Stop (free RAM), archive (sparse zstd), view logs, or destroy current session's sandbox
 overstand stop
 overstand archive
 overstand logs
