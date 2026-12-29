@@ -92,6 +92,8 @@ func main() {
 		err = runWorkspace(ctx, args)
 	case "mount":
 		err = runMount(args)
+	case "export":
+		err = runExport(ctx, args)
 	case "dial":
 		err = runDial(ctx, args)
 	case "net-daemon":
@@ -134,6 +136,7 @@ Commands (Local by default — use 'overstand remote ...' or 'up --remote' for r
   template  Manage LOCAL image templates (build|save|list|rm)
   workspace Manage local confined workspace snapshots (list|rm|prune)
   mount     Manage host-local read-only data mount allowlist (allow|list|rm)
+  export    Pull sanitized guest files/dirs into whitelisted host export roots (allow|list|rm)
   remote    Manage remote Linux KVM hosts, remote sandboxes, remote templates, & workspace snapshots
   auth      Manage isolated local model credentials for in-sandbox pi sub-agents (set|login|status|clear)
   agent     Run concurrent in-sandbox pi sub-agents with ephemeral tmpfs auth (run [--remote])

@@ -111,6 +111,9 @@ func runRemote(ctx context.Context, args []string) error {
 	case "mount":
 		return runRemoteMount(ctx, cfgPath, rest)
 
+	case "export":
+		return runRemoteExport(ctx, cfgPath, rest)
+
 	case "purge", "clean":
 		return runRemotePurge(ctx, cfgPath, rest)
 
@@ -829,6 +832,118 @@ Security:
 	}
 }
 
+func runRemoteExport(ctx context.Context, cfgPath string, args []string) error {
+	hostSel, rest, err := extractRemoteHostFlag(args)
+	if err != nil {
+		return err
+	}
+	if len(rest) == 0 || rest[0] == "-h" || rest[0] == "--help" || rest[0] == "help" {
+		fmt.Fprintf(os.Stdout, `Usage:
+  overstand remote export list [-H <alias>] [--json]
+  overstand remote export [-H <alias>] [--name <inst>] <guest-path> <export-alias>[/<subpath>] [--json]
+
+Pull sanitized files or directories from a remote sandbox directly into a whitelisted export
+directory on the remote KVM host (data streams directly over remote-host <-> guest local vsock;
+zero exported file data transits this client).
+
+Security:
+  - Modifying the remote export allowlist ('allow' / 'rm') is intentionally NOT supported from
+    client machines; an administrator must run 'overstand export allow <alias> <host-dir>' or
+    'overstand export rm <alias>' directly on the remote KVM host.
+`)
+		return nil
+	}
+
+	if sub, subRest, ok := extractExportAdminSubcommand(rest); ok {
+		switch sub {
+		case "help":
+			return runRemoteExport(ctx, cfgPath, []string{"--help"})
+		case "list", "ls":
+			fs := flag.NewFlagSet("remote export list", flag.ContinueOnError)
+			fs.SetOutput(os.Stdout)
+			asJSON := fs.Bool("json", false, "Output structured JSON")
+			fs.Usage = func() {
+				fmt.Fprintln(fs.Output(), "Usage: overstand remote export list [-H <alias>] [--json]")
+			}
+			if err := fs.Parse(reorderFlagsFirst(subRest, map[string]bool{"--json": true, "-json": true, "-h": true, "--help": true})); err != nil {
+				return err
+			}
+			target, err := remote.ResolveExplicitTarget(cfgPath, hostSel)
+			if err != nil {
+				return err
+			}
+			fwdArgs := []string{"export", "list"}
+			if *asJSON {
+				fwdArgs = append(fwdArgs, "--json")
+			}
+			return propagateExitErr(remote.RunCommand(ctx, remote.ExecOptions{
+				Target: *target,
+				Env:    remote.ForwardEnv(target.ClientID),
+				Args:   fwdArgs,
+				Stdout: os.Stdout,
+				Stderr: os.Stderr,
+			}))
+
+		case "allow", "add", "set", "rm", "remove", "delete":
+			return fmt.Errorf("remote export %q is intentionally disabled for security: clients and agents cannot modify the remote host's export allowlist; an administrator must run `overstand export %s ...` directly on the remote KVM host", sub, sub)
+		}
+	}
+
+	fs := flag.NewFlagSet("remote export", flag.ContinueOnError)
+	fs.SetOutput(os.Stdout)
+	name := fs.String("name", "", "Optional explicit remote sandbox name")
+	asJSON := fs.Bool("json", false, "Output structured JSON summary")
+	fs.Usage = func() {
+		fmt.Fprintln(fs.Output(), "Usage: overstand remote export [-H <alias>] [--name <inst>] <guest-path> <export-alias>[/<subpath>] [--json]")
+	}
+	boolFlags := map[string]bool{
+		"--json": true, "-json": true,
+		"-h": true, "--help": true,
+	}
+	if err := fs.Parse(reorderFlagsFirst(rest, boolFlags)); err != nil {
+		return err
+	}
+	if fs.NArg() != 2 {
+		return fmt.Errorf("usage: overstand remote export [-H <alias>] [--name <inst>] <guest-path> <export-alias>[/<subpath>] [--json]")
+	}
+	guestPath := fs.Arg(0)
+	destSpec := fs.Arg(1)
+	if err := sandbox.PreValidateExportArgs(guestPath, destSpec); err != nil {
+		return err
+	}
+
+	mgr, _ := sandbox.NewDefaultManager()
+	target, explicitInst, err := resolveRemoteLifecycleTarget(ctx, cfgPath, mgr, "export", hostSel, rest)
+	if err != nil {
+		return err
+	}
+	if *name != "" {
+		explicitInst = *name
+	}
+
+	fwdArgs := []string{"export"}
+	if *name != "" {
+		fwdArgs = append(fwdArgs, "--name", *name)
+	}
+	if *asJSON {
+		fwdArgs = append(fwdArgs, "--json")
+	}
+	fwdArgs = append(fwdArgs, guestPath, destSpec)
+
+	var stderrBuf bytes.Buffer
+	err = remote.RunCommand(ctx, remote.ExecOptions{
+		Target: *target,
+		Env:    forwardLifecycleEnv(*target, explicitInst, false),
+		Args:   fwdArgs,
+		Stdout: os.Stdout,
+		Stderr: io.MultiWriter(os.Stderr, &stderrBuf),
+	})
+	if err != nil {
+		evictStaleRouteIfNotFound(mgr, *target, explicitInst, err, stderrBuf.String())
+	}
+	return propagateExitErr(err)
+}
+
 func runRemotePurge(ctx context.Context, cfgPath string, args []string) error {
 	hostSel, rest, err := extractRemoteHostFlag(args)
 	if err != nil {
@@ -973,10 +1088,12 @@ func printRemoteUsage(w io.Writer) {
   overstand remote logs [-H <alias>] [<name>]
   overstand remote down [-H <alias>] [<name> | --all]
 
-  # 3. Manage remote templates, workspace snapshots & inspect allowed read-only mounts
+  # 3. Manage remote templates, workspace snapshots, read-only mounts & restricted host exports
   overstand remote template <list|build|save|rm> [-H <alias>] ...
   overstand remote workspace <list|rm|prune> [-H <alias>] ...
   overstand remote mount list [-H <alias>] [--json]
+  overstand remote export list [-H <alias>] [--json]
+  overstand remote export [-H <alias>] [--name <inst>] <guest-path> <export-alias>[/<subpath>] [--json]
 
   # 4. One-shot purge of this client's remote sandboxes & workspace snapshots
   overstand remote purge [-H <alias>] [--dry-run] [--json]
@@ -1095,6 +1212,12 @@ func maybeForwardRemote(ctx context.Context, cmd string, args []string) (bool, e
 	isDefaultFollowCmd := false
 	switch cmd {
 	case "up", "dial", "stop", "archive", "down", "logs", "env":
+	case "export":
+		// Host-local export allowlist admin commands (allow/list/rm) are strictly locked
+		// to the local machine and NEVER forwarded by --default / OVERSTAND_HOST.
+		if isExportAdminInvocation(args) {
+			return false, nil
+		}
 	case "doctor", "check", "list", "ls", "template", "tpl":
 		isDefaultFollowCmd = true
 	default:
@@ -1210,6 +1333,45 @@ func maybeForwardRemote(ctx context.Context, cmd string, args []string) (bool, e
 	case "down":
 		return true, runSessionRemoteDown(ctx, mgr, *target, explicitInst, sf.cleanedArgs)
 
+	case "export":
+		for _, a := range sf.cleanedArgs {
+			if a == "--" {
+				break
+			}
+			if a == "--host" || a == "-host" || a == "-H" ||
+				strings.HasPrefix(a, "--host=") || strings.HasPrefix(a, "-host=") || strings.HasPrefix(a, "-H=") {
+				return true, fmt.Errorf("use `overstand remote export [-H <alias>] [--name <inst>] <guest-path> <export-alias>[/<subpath>] [--json]` to export on a remote KVM host")
+			}
+		}
+		// Pre-validate pull-export args before forwarding over SSH so malformed paths fail fast.
+		fsCheck := flag.NewFlagSet("export", flag.ContinueOnError)
+		fsCheck.SetOutput(io.Discard)
+		_ = fsCheck.String("name", "", "")
+		_ = fsCheck.Bool("json", false, "")
+		if err := fsCheck.Parse(reorderFlagsFirst(sf.cleanedArgs, map[string]bool{"--json": true, "-json": true, "-h": true, "--help": true})); err != nil {
+			return true, err
+		}
+		if fsCheck.NArg() != 2 {
+			return true, fmt.Errorf("usage: overstand export [--name <inst>] <guest-path> <alias>[/<subpath>] [--json]")
+		}
+		if err := sandbox.PreValidateExportArgs(fsCheck.Arg(0), fsCheck.Arg(1)); err != nil {
+			return true, err
+		}
+		env := forwardLifecycleEnv(*target, explicitInst, false)
+		fwdArgs := append([]string{"export"}, sf.cleanedArgs...)
+		var stderrBuf bytes.Buffer
+		err = remote.RunCommand(ctx, remote.ExecOptions{
+			Target: *target,
+			Env:    env,
+			Args:   fwdArgs,
+			Stdout: os.Stdout,
+			Stderr: io.MultiWriter(os.Stderr, &stderrBuf),
+		})
+		if err != nil && !sf.explicitRemote {
+			evictStaleRouteIfNotFound(mgr, *target, explicitInst, err, stderrBuf.String())
+		}
+		return true, propagateExitErr(err)
+
 	case "stop", "archive", "logs", "env":
 		env := forwardLifecycleEnv(*target, explicitInst, hasAllFlag(sf.cleanedArgs))
 		fwdArgs := appendClientIDForAll(cmd, sf.cleanedArgs, target.ClientID)
@@ -1274,6 +1436,7 @@ func extractExplicitInstanceArg(cmd string, args []string) string {
 		"--clean-ssh": true, "-clean-ssh": true,
 		"--no-wake": true, "-no-wake": true,
 		"--unset": true, "-unset": true,
+		"--json": true, "-json": true,
 		"-h": true, "--help": true,
 	}
 	for i := 0; i < len(args); i++ {

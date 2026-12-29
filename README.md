@@ -18,7 +18,7 @@
   - **两级自动回收（零配置自退出守护进程）**：沙箱空闲达到 `--idle-stop`（默认 `30m`，可通过 `OVERSTAND_IDLE_STOP` 或 `--idle-stop off` 配置）自动优雅关机释放内存（`running -> stopped`）；停机持续 `--idle-archive`（默认 `2h`，可通过 `OVERSTAND_IDLE_ARCHIVE` 配置）自动使用纯 Go `zstd` 做双端保稀疏压缩归档（`stopped -> archived`，压缩时经 `SEEK_DATA`/`SEEK_HOLE` + 4 KiB 零块扫描跳过空洞与零块，解压时按非零区间写回稀疏文件）。所有沙箱归档或销毁后后台回收进程自动退出，零常驻负担。
   - **状态可观测与透明唤醒**：`overstand list`（及 `--json`）实时展示 `running` / `stopped` / `archived`、活跃连接数与空闲时长；再次执行 `ssh overstand` 或 `overstand up` 自动解压唤醒原盘，并向 Agent 明确提示沙箱已重启、先前内存中的进程与 `/tmp` 状态已消失（`ssh` 下走 `stderr`，不污染 `stdout`）。
 - **开箱即用的免 root 全功能网络**：内置纯 Go 用户态网络栈（基于 gVisor netstack，经 `virtio-vsock` + Guest `eth0` TUN 透传），无需宿主机 `sudo`、`TAP` 或 `iptables`，沙箱内直接 `apt`、`go get`、`npm`、`pip`、`git clone`、`curl`；支持 `-p 8080:80` 宿主机端口转发，也支持 `--net none` 一键物理断网。
-- **单向物理“防手滑”隔离与多只读数据目录挂载（`--mount`）**：代码工作区通过 `virtiofsd --readonly` 只读暴露并在沙箱内叠加 Linux `OverlayFS` 挂载到 `/workspace`（沙箱内 `rm -rf /workspace` 绝不伤宿主机源码）；额外只读数据集/语料/日志可通过 `--mount`（可重复或逗号分隔，省略目标默认挂到 `/data/<name>`）经独立 `virtiofsd --readonly` + Guest `mount -t virtiofs -o ro` 零拷贝直挂到 `/data/...`（不套 OverlayFS、Guest 完全不可写）。Guest 目标严格限定在 `/data/` 非空子路径且禁止重复或父子嵌套；远端 KVM 宿主机由管理员本机维护 `$OVERSTAND_HOME/mounts.json` 白名单（`overstand mount allow|list|rm`），客户端仅提供只读 `overstand remote mount list` 严防 Agent 越权读远端敏感目录或符号链接逃逸。
+- **单向物理“防手滑”隔离、多只读数据目录挂载（`--mount`）与受限单向 Pull 导出（`overstand export`）**：代码工作区通过 `virtiofsd --readonly` 只读暴露并在沙箱内叠加 Linux `OverlayFS` 挂载到 `/workspace`（沙箱内 `rm -rf /workspace` 绝不伤宿主机源码）；额外只读数据集/语料/日志可通过 `--mount`（可重复或逗号分隔，省略目标默认挂到 `/data/<name>`）经独立 `virtiofsd --readonly` + Guest `mount -t virtiofs -o ro` 零拷贝直挂到 `/data/...`（不套 OverlayFS、Guest 完全不可写）。Guest 目标严格限定在 `/data/` 非空子路径且禁止重复或父子嵌套；远端 KVM 宿主机由管理员本机维护 `$OVERSTAND_HOME/mounts.json` 白名单（`overstand mount allow|list|rm`），客户端仅提供只读 `overstand remote mount list` 严防 Agent 越权读远端敏感目录或符号链接逃逸。沙箱运行期间绝不开可写 `virtio-fs rw`；如需将产物安全落盘到宿主机，通过外部显式单向 Pull 命令 `overstand export` / `overstand remote export` 经本地 `AF_VSOCK`（端口 `2227`，远端模式下零绕道本机带宽）流式拉取净化后的归档至独立白名单 `$OVERSTAND_HOME/exports.json`（管理员本机 `overstand export allow|list|rm` 管理，禁止远程修改，只增不改绝不覆盖，拒绝 symlink/hardlink/设备/FIFO/路径穿越，剥离 `setuid`/`setgid`/`sticky`，并严格执行单次大小 `--max-size 2GiB`、单次条目数 `--max-files 50000` 与目录累计上限 `--max-total-size 20GiB`）。
 - **UX 与 AX 友好的前置体检（`overstand doctor`）**：一次排查 `/dev/kvm`、VMM 二进制、SSH 路由与基础镜像状态并给出精确修复命令（支持 `--json` 供 Agent 单轮定位，远端模式下合并本机与远端体检结果）。
 
 ## 快速开始（3 步上手）
@@ -118,6 +118,10 @@ overstand remote mount list -H lab                     # 客户端仅支持只�
 overstand up --remote lab --mount corpus,logs          # 默认只读挂到 /data/corpus 与 /data/logs（纯 virtio-fs ro，无 OverlayFS）
 ssh overstand "uname -a"
 
+# 若远端 KVM 宿主机管理员已本机登记受限导出白名单（在远端宿主机执行 `overstand export allow results /mnt/xfs/exports/results --max-size 2GiB --max-total-size 20GiB`）：
+overstand remote export list -H lab                    # 客户端仅支持只读查询允许导出的别名（禁止远程 allow/rm）
+overstand remote export -H lab /workspace/out results/run-01 --json  # 远端宿主机直连本地 vsock 拉取落盘，零绕道本机带宽，只增不改
+
 # 4. 在本机配置 overstand 专用的隔离模型凭证，并并发派发远端（或本地）沙箱内 pi 子 Agent
 echo "$ANTHROPIC_API_KEY" | overstand auth set anthropic --key-stdin
 overstand agent run -R lab --task tests "Run go test -race ./... and summarize any failures." &
@@ -193,11 +197,12 @@ overstand skill list              # 查看安装状态
 ```text
 overstand/
 ├── cmd/
-│   ├── overstand/          # CLI (doctor / remote / mount / auth / agent / up / stop / archive / gc / list / env / down / logs / template / workspace / dial / net-daemon)
-│   └── standd/             # 沙箱内静态守护进程 (OverlayFS/无挂载模式 + /data/... 纯只读数据挂载 + TUN 用户态网络 + 端口转发 + 生命周期控制 + AF_VSOCK SSH 桥接)
+│   ├── overstand/          # CLI (doctor / remote / mount / export / auth / agent / up / stop / archive / gc / list / env / down / logs / template / workspace / dial / net-daemon)
+│   └── standd/             # 沙箱内静态守护进程 (OverlayFS/无挂载模式 + /data/... 纯只读数据挂载 + TUN 用户态网络 + 端口转发 + 生命周期控制 + 热更新 + 只读 Pull 导出 + AF_VSOCK SSH 桥接)
 ├── internal/
 │   ├── agentauth/          # overstand 专用 pi 凭证管理、内存 tar 打包、子任务会话键与 Guest tmpfs Fail-Closed 注入脚本
 │   ├── chclient/           # Cloud Hypervisor Unix Socket REST API 客户端
+│   ├── exportproto/        # 主机 ↔ Guest vsock (2227) 只读 Pull 导出协议、双端内容净化与实时配额校验引擎
 │   ├── guest/              # Guest 内核参数解析、多公钥注入、时钟同步、TUN 网卡配置、eBPF 文件系统与 OverlayFS 初始化
 │   ├── netstack/           # 纯 Go 免 root 用户态 IPv4 网络栈 (gVisor netstack) 与宿主机端口转发
 │   ├── remote/             # 无守护进程 OpenSSH 远端传输、跨机 dial 桥接与单基线 mirror 增量同步

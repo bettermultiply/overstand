@@ -119,6 +119,9 @@ func (m *Manager) bootInstance(
 	if st.SyncVsockPort == 0 {
 		st.SyncVsockPort = vsock.DefaultSyncVsockPort
 	}
+	if st.ExportVsockPort == 0 {
+		st.ExportVsockPort = vsock.DefaultExportVsockPort
+	}
 	if st.SSHVsockPort == 0 {
 		st.SSHVsockPort = vsock.DefaultSSHVsockPort
 	}
@@ -281,8 +284,8 @@ func (m *Manager) bootInstance(
 	allKeys := NormalizeAuthorizedKeys(append([]string{pubKeyLine}, st.ExtraAuthorizedKeys...)...)
 	pubB64 := base64.RawURLEncoding.EncodeToString([]byte(strings.Join(allKeys, "\n")))
 	cmdline := fmt.Sprintf(
-		"console=ttyS0 root=/dev/vda rw quiet overstand.workspace_tag=%s overstand.ssh_port=%d overstand.net=%s overstand.net_port=%d overstand.fwd_port=%d overstand.ctrl_port=%d overstand.sync_port=%d overstand.preserve_overlay=%d overstand.time=%d overstand.pubkey=%s",
-		wsTag, st.SSHVsockPort, st.NetMode, st.NetVsockPort, st.FwdVsockPort, st.CtrlVsockPort, st.SyncVsockPort, preserveFlag, time.Now().Unix(), pubB64,
+		"console=ttyS0 root=/dev/vda rw quiet overstand.workspace_tag=%s overstand.ssh_port=%d overstand.net=%s overstand.net_port=%d overstand.fwd_port=%d overstand.ctrl_port=%d overstand.sync_port=%d overstand.export_port=%d overstand.preserve_overlay=%d overstand.time=%d overstand.pubkey=%s",
+		wsTag, st.SSHVsockPort, st.NetMode, st.NetVsockPort, st.FwdVsockPort, st.CtrlVsockPort, st.SyncVsockPort, st.ExportVsockPort, preserveFlag, time.Now().Unix(), pubB64,
 	)
 	if len(roMountSpecs) > 0 {
 		roJSON, err := json.Marshal(roMountSpecs)

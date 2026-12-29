@@ -15,14 +15,14 @@ import (
 func TestParseKernelCmdlineAndAuthorizedKey(t *testing.T) {
 	pub := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey overstand"
 	pubB64 := base64.RawURLEncoding.EncodeToString([]byte(pub))
-	cmdline := "console=ttyS0 root=/dev/vda rw overstand.workspace_tag=myproj overstand.ssh_port=2299 overstand.net=none overstand.net_port=2300 overstand.fwd_port=2301 overstand.ctrl_port=2302 overstand.preserve_overlay=1 overstand.pubkey=" + pubB64
+	cmdline := "console=ttyS0 root=/dev/vda rw overstand.workspace_tag=myproj overstand.ssh_port=2299 overstand.net=none overstand.net_port=2300 overstand.fwd_port=2301 overstand.ctrl_port=2302 overstand.export_port=2304 overstand.preserve_overlay=1 overstand.pubkey=" + pubB64
 
 	cfg := ParseKernelCmdline(cmdline)
 	if cfg.WorkspaceTag != "myproj" {
 		t.Fatalf("expected myproj, got %q", cfg.WorkspaceTag)
 	}
-	if cfg.SSHVsockPort != 2299 || cfg.NetVsockPort != 2300 || cfg.FwdVsockPort != 2301 || cfg.CtrlVsockPort != 2302 {
-		t.Fatalf("unexpected ports: ssh=%d net=%d fwd=%d ctrl=%d", cfg.SSHVsockPort, cfg.NetVsockPort, cfg.FwdVsockPort, cfg.CtrlVsockPort)
+	if cfg.SSHVsockPort != 2299 || cfg.NetVsockPort != 2300 || cfg.FwdVsockPort != 2301 || cfg.CtrlVsockPort != 2302 || cfg.ExportVsockPort != 2304 {
+		t.Fatalf("unexpected ports: ssh=%d net=%d fwd=%d ctrl=%d export=%d", cfg.SSHVsockPort, cfg.NetVsockPort, cfg.FwdVsockPort, cfg.CtrlVsockPort, cfg.ExportVsockPort)
 	}
 	if !cfg.PreserveOverlay {
 		t.Fatalf("expected PreserveOverlay=true")

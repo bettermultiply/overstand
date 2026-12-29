@@ -77,6 +77,7 @@ type InstanceState struct {
 	FwdVsockPort       uint32                 `json:"fwd_vsock_port,omitempty"`
 	CtrlVsockPort      uint32                 `json:"ctrl_vsock_port,omitempty"`
 	SyncVsockPort      uint32                 `json:"sync_vsock_port,omitempty"`
+	ExportVsockPort    uint32                 `json:"export_vsock_port,omitempty"`
 	NetMode            string                 `json:"net_mode,omitempty"`
 	Ports              []netstack.PortMapping `json:"ports,omitempty"`
 	IdleStop           string                 `json:"idle_stop,omitempty"`
@@ -618,6 +619,7 @@ func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error
 			FwdVsockPort:       vsock.DefaultFwdVsockPort,
 			CtrlVsockPort:      vsock.DefaultCtrlVsockPort,
 			SyncVsockPort:      vsock.DefaultSyncVsockPort,
+			ExportVsockPort:    vsock.DefaultExportVsockPort,
 			NetMode:            netMode,
 			Ports:              opts.Ports,
 			IdleStop:           idleStopNorm,
