@@ -7,7 +7,7 @@
 ## 核心特性
 
 - **通用极简底座 + `--image` 镜像参数 + `Overstandfile` 模板**：基础镜像只包含最小 Linux、`openssh-server` 和 `standd`。支持通过 `overstand up --image <模板名或本地 .raw 路径>`（或 `--template` / `--rootfs` / `--kernel` / `--initramfs`）按需指定镜像；也可通过 `overstand template build -f templates/ebpf.Overstandfile --as ebpf` 分层构建只读模板，后续经 `cp --reflink=auto` 秒级克隆。
-- **本地与远端清晰分层、多主机支持与无感默认远端（`overstand remote`）**：未配置 `--default` 时，顶层命令（`overstand template`、`overstand list`、`overstand doctor`、`overstand uninstall`）严格只管理本机，绝不隐式劫持本地操作；远端管理统一归入 `overstand remote <subcommand>`。在无 KVM 笔记本上显式设置 `--default` 后，`overstand up`、`list`、`doctor`、`template` 自动默认路由至该远端（传 `--local` 仍可查本机，`overstand uninstall` 始终只卸载本机）。外层客户端到远端服务器默认启用隔离短路径 OpenSSH `ControlMaster` 复用（可通过 `OVERSTAND_SSH_MUX=0` 关闭），大幅降低 Agent 高频 `ssh overstand` 延迟。远端工作区采用 `rsync --link-dest` 单向增量同步到受管不可变目录（`$OVERSTAND_HOME/workspaces/<slot>/revs/<rev>`），再次 `overstand up` 若内容无改动则零中断复用，若有改动则自动平滑重启换盘（保留 Guest 磁盘与编译缓存，仅重置 OverlayFS upper 层）。默认尊重 `.gitignore` 与 `.overstandignore`，并支持 `--work-dir none`、`--no-sync`、`--sync-all` 与可重复的 `-x`/`--exclude <pattern>`（即便 `--sync-all` 也生效）；同步前自动进行纯 Go 大文件/大目录检测提醒，交互终端实时显示 `rsync` 进度（非 TTY 仅输出简洁耗时），并在中断重传时自动通过多 `--link-dest` 复用最近 `.staging-rev-*` 目录，提交后安全清理废弃 staging。
+- **本地与远端清晰分层、多主机支持与无感默认远端（`overstand remote`）**：未配置 `--default` 时，顶层命令（`overstand template`、`overstand list`、`overstand doctor`、`overstand uninstall`）严格只管理本机，绝不隐式劫持本地操作；远端管理统一归入 `overstand remote <subcommand>`。在无 KVM 笔记本上显式设置 `--default` 后，`overstand up`、`list`、`doctor`、`template` 自动默认路由至该远端（传 `--local` 仍可查本机，`overstand uninstall` 始终只卸载本机）。外层客户端到远端服务器默认启用隔离短路径 OpenSSH `ControlMaster` 复用（可通过 `OVERSTAND_SSH_MUX=0` 关闭），大幅降低 Agent 高频 `ssh overstand` 延迟。远端工作区为每个槽位维护唯一基线目录（`$OVERSTAND_HOME/workspaces/<slot>/mirror`），本机未改动时直接跳过网络 `rsync`，有改动时单向增量更新 `mirror`；新建沙箱经 `cp -a --reflink=auto` 克隆独立只读工作区并以 `virtiofsd --readonly --cache always` + Guest `OverlayFS` 挂载。再次对运行中沙箱执行 `overstand up` 时，不再重启 VM，直接经远端本地 `vsock` 将变化文件热更新写入 Guest `/workspace`（`upperdir`），保留后台进程与被忽略的构建产物（`target/`、`node_modules/` 等）；若沙箱内有已跟踪源码被修改/删除或新增冲突，默认 **Fail-Closed 中止并列出冲突路径**，显式传入 `--force` 方可覆盖冲突文件（仍保留构建产物）。默认尊重 `.gitignore` 与 `.overstandignore`，并支持 `--work-dir none`、`--no-sync`、`--force`、`--recreate`、`--sync-all` 与可重复的 `-x`/`--exclude <pattern>`（即便 `--sync-all` 也生效）；同步前自动进行纯 Go 大文件/大目录检测提醒，交互终端实时显示 `rsync` 进度（非 TTY 仅输出简洁耗时）。
 - **并行沙箱内 `pi` 子 Agent 与独立凭证 `tmpfs` 注入（`overstand agent` / `overstand auth`）**：主 `pi` Agent 可通过 `overstand agent run --task <name> "<prompt>"` 并发拉起多个隔离沙箱子 Agent（按 `<parent>:task:<task-id>` 自动路由，支持 `--continue` 唤醒续跑），仅经 `stdout` 返回验证结论、不回写宿主机 diff。子 Agent 模型凭证独立存放在本机 `~/.config/overstand/credentials/pi`（与 `~/.pi/agent` 隔离），每次执行经端到端加密内层 SSH 流式注入 Guest `/run`（`tmpfs`，非 `tmpfs` 时 Fail-Closed），退出即由 `trap` 立即清除且绝不落盘。
 - **零记名自动会话路由（Agent 无需记沙箱名）**：`~/.ssh/config` 仅维护唯一一条受管规则 `Host overstand *.overstand`（内置 `ControlMaster no` 防止连接复用串会话）。多个 Agent 在同一仓库并行时，全员只需用 `overstand up`、`ssh overstand "..."`、`overstand stop`、`overstand archive` 和 `overstand down`——`overstand` 会按以下顺序自动反查归属沙箱：
   1. **原生会话环境变量**：`OVERSTAND_SESSION`、`PI_SESSION_ID`（pi）、`CODEX_THREAD_ID` / `CODEX_SESSION_ID`（Codex）、`CLAUDE_CODE_SESSION_ID`（Claude Code）、`OPENCODE_SESSION_ID`、`GEMINI_SESSION_ID`、`TMUX_PANE` / `TERM_SESSION_ID` / `WT_SESSION`。
@@ -195,9 +195,10 @@ overstand/
 │   ├── chclient/           # Cloud Hypervisor Unix Socket REST API 客户端
 │   ├── guest/              # Guest 内核参数解析、多公钥注入、时钟同步、TUN 网卡配置、eBPF 文件系统与 OverlayFS 初始化
 │   ├── netstack/           # 纯 Go 免 root 用户态 IPv4 网络栈 (gVisor netstack) 与宿主机端口转发
-│   ├── remote/             # 无守护进程 OpenSSH 远端传输、跨机 dial 桥接与 rsync --link-dest 单向快照同步
-│   ├── sandbox/            # 实例管理、受管工作区快照槽位、优雅停机唤醒与稀疏归档、会话路由、模板构建、体检
+│   ├── remote/             # 无守护进程 OpenSSH 远端传输、跨机 dial 桥接与单基线 mirror 增量同步
+│   ├── sandbox/            # 实例管理、受管工作区基线与 reflink 克隆、运行期热更新、优雅停机唤醒与稀疏归档、会话路由、模板构建、体检
 │   ├── sshconfig/          # ~/.ssh/config `Host overstand *.overstand` 幂等管理与 Ed25519 免密密钥
+│   ├── syncproto/          # 主机 ↔ Guest vsock 热更新协议、源码校验清单（manifest）与 Fail-Closed 冲突检测引擎
 │   └── vsock/              # Cloud Hypervisor vsock 多路复用握手与原生 Linux AF_VSOCK 监听
 ├── plugins/
 │   └── opencode/           # OpenCode `shell.env` 会话自动注入插件

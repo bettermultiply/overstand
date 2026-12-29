@@ -108,73 +108,84 @@ func workspaceSyncEnv(clientID, sourceDir string) map[string]string {
 	return env
 }
 
-// SyncWorkspace performs a one-way incremental `rsync --link-dest` upload of localDir
-// into a confined immutable snapshot under `$OVERSTAND_HOME/workspaces/<slot>/revs/<rev>`
-// on the remote KVM host.
-func SyncWorkspace(ctx context.Context, target Target, localDir string, opts SyncOptions) (slot string, revID string, err error) {
+// SyncWorkspace performs a one-way incremental `rsync -az --delete` update of localDir
+// into the single confined baseline directory `$OVERSTAND_HOME/workspaces/<slot>/mirror`
+// on the remote KVM host. When the local workspace fingerprint matches the last committed
+// remote baseline, network rsync is skipped completely.
+func SyncWorkspace(ctx context.Context, target Target, localDir string, opts SyncOptions) (slot string, changed bool, err error) {
 	if strings.TrimSpace(localDir) == "" {
 		localDir = "."
 	}
 	absDir, err := sandbox.CanonicalDir(localDir)
 	if err != nil {
-		return "", "", fmt.Errorf("resolve local work-dir %q: %w", localDir, err)
+		return "", false, fmt.Errorf("resolve local work-dir %q: %w", localDir, err)
 	}
 	info, err := os.Stat(absDir)
 	if err != nil {
-		return "", "", fmt.Errorf("stat local work-dir %q: %w", absDir, err)
+		return "", false, fmt.Errorf("stat local work-dir %q: %w", absDir, err)
 	}
 	if !info.IsDir() {
-		return "", "", fmt.Errorf("local work-dir %q is not a directory", absDir)
+		return "", false, fmt.Errorf("local work-dir %q is not a directory", absDir)
 	}
 	if absDir == "/" {
-		return "", "", fmt.Errorf("refusing to sync local root '/' to remote workspace")
+		return "", false, fmt.Errorf("refusing to sync local root '/' to remote workspace")
 	}
 
 	slot = sandbox.DeriveWorkspaceSlot(target.ClientID, absDir)
 	sEnv := workspaceSyncEnv(target.ClientID, absDir)
 
 	if opts.NoSync {
-		// Verify a snapshot already exists on the remote host.
+		// Verify a baseline mirror (or legacy snapshot) already exists on the remote host.
 		_, stderr, runErr := RunCommandCapture(ctx, ExecOptions{
 			Target: target,
 			Env:    sEnv,
-			Args:   []string{"workspace", "current", "--slot", slot},
+			Args:   []string{"workspace", "mirror-path", "--slot", slot},
 		})
 		if runErr != nil {
 			msg := strings.TrimSpace(string(stderr))
 			if msg == "" {
 				msg = runErr.Error()
 			}
-			return "", "", fmt.Errorf("remote workspace slot %q not ready for --no-sync: %s", slot, msg)
+			return "", false, fmt.Errorf("remote workspace slot %q not ready for --no-sync: %s", slot, msg)
 		}
-		return slot, "", nil
+		return slot, false, nil
 	}
 
 	rsyncBin := RsyncBinary()
 	if _, lookErr := exec.LookPath(rsyncBin); lookErr != nil {
 		if st, statErr := os.Stat(rsyncBin); statErr != nil || st.IsDir() {
-			return "", "", fmt.Errorf("rsync not found (%q); install rsync locally or pass --work-dir none", rsyncBin)
+			return "", false, fmt.Errorf("rsync not found (%q); install rsync locally or pass --work-dir none", rsyncBin)
 		}
 	}
 
 	outW := progressWriter(opts)
 
-	// 1. Allocate staging dir on remote server and discover snapshot/staging dirs for --link-dest.
+	// 1. Prepare single baseline mirror directory on remote server and fetch last committed fingerprint.
 	prepOut, prepErrBuf, err := RunCommandCapture(ctx, ExecOptions{
 		Target: target,
 		Env:    sEnv,
-		Args:   []string{"workspace", "prepare", "--slot", slot, "--json"},
+		Args:   []string{"workspace", "prepare-mirror", "--slot", slot, "--json"},
 	})
 	if err != nil {
 		msg := strings.TrimSpace(string(prepErrBuf))
 		if msg == "" {
 			msg = err.Error()
 		}
-		return "", "", fmt.Errorf("remote workspace prepare failed: %s", msg)
+		return "", false, fmt.Errorf("remote workspace prepare-mirror failed: %s", msg)
 	}
-	var staging sandbox.WorkspaceStaging
-	if err := json.Unmarshal(bytes.TrimSpace(prepOut), &staging); err != nil {
-		return "", "", fmt.Errorf("parse remote workspace prepare output: %w (%s)", err, strings.TrimSpace(string(prepOut)))
+	var mirror sandbox.WorkspaceMirror
+	if err := json.Unmarshal(bytes.TrimSpace(prepOut), &mirror); err != nil {
+		return "", false, fmt.Errorf("parse remote workspace prepare-mirror output: %w (%s)", err, strings.TrimSpace(string(prepOut)))
+	}
+
+	// 2. Skip network rsync when local workspace matches the committed remote baseline.
+	localFP, fpOK := ComputeWorkspaceFingerprint(absDir, InspectOptions{
+		SyncAll:  opts.SyncAll,
+		Excludes: opts.Excludes,
+	})
+	if mirror.Initialized && fpOK && localFP != "" && mirror.ClientFingerprint != "" && localFP == mirror.ClientFingerprint {
+		fmt.Fprintf(outW, "Workspace baseline on %s is already up to date (skipped rsync).\n", target.Host)
+		return slot, false, nil
 	}
 
 	// Warn in pure Go about large files/top-level dirs included in the sync before invoking rsync.
@@ -184,7 +195,7 @@ func SyncWorkspace(ctx context.Context, target Target, localDir string, opts Syn
 	})
 	warnLargeWorkspaceItems(outW, largeItems)
 
-	// 2. Run one-way incremental rsync into the staging directory.
+	// 3. Run one-way incremental rsync directly into the remote mirror directory.
 	rsyncArgs := []string{"-az", "--delete", "-e", SSHRsyncCommandForTarget(target)}
 	if !opts.SyncAll {
 		rsyncArgs = append(rsyncArgs, "--filter=:- .gitignore", "--filter=:- .overstandignore")
@@ -193,15 +204,6 @@ func SyncWorkspace(ctx context.Context, target Target, localDir string, opts Syn
 		if trimmed := strings.TrimSpace(pat); trimmed != "" {
 			rsyncArgs = append(rsyncArgs, "--exclude="+trimmed)
 		}
-	}
-	if len(staging.LinkDestPaths) > 0 {
-		for _, p := range staging.LinkDestPaths {
-			if trimmed := strings.TrimSpace(p); trimmed != "" {
-				rsyncArgs = append(rsyncArgs, "--link-dest="+trimmed)
-			}
-		}
-	} else if strings.TrimSpace(staging.CurrentPath) != "" {
-		rsyncArgs = append(rsyncArgs, "--link-dest="+staging.CurrentPath)
 	}
 
 	interactive := isTTYWriter(outW)
@@ -214,10 +216,10 @@ func SyncWorkspace(ctx context.Context, target Target, localDir string, opts Syn
 	}
 
 	src := strings.TrimRight(absDir, string(os.PathSeparator)) + string(os.PathSeparator)
-	dst := fmt.Sprintf("%s:%s/", target.Host, staging.StagingPath)
+	dst := fmt.Sprintf("%s:%s/", target.Host, mirror.MirrorPath)
 	rsyncArgs = append(rsyncArgs, src, dst)
 
-	fmt.Fprintf(outW, "Syncing workspace %s -> %s...\n", absDir, target.Host)
+	fmt.Fprintf(outW, "Syncing workspace baseline %s -> %s...\n", absDir, target.Host)
 	syncStart := time.Now()
 
 	cmd := exec.CommandContext(ctx, rsyncBin, rsyncArgs...)
@@ -231,23 +233,27 @@ func SyncWorkspace(ctx context.Context, target Target, localDir string, opts Syn
 		if msg == "" {
 			msg = err.Error()
 		}
-		return "", "", fmt.Errorf("rsync workspace sync failed: %s", msg)
+		return "", false, fmt.Errorf("rsync workspace sync failed: %s", msg)
 	}
 
-	// 3. Atomically promote staging dir to immutable rev-<id> and update `current`.
+	// 4. Commit updated mirror metadata & fingerprint on remote host.
+	commitArgs := []string{"workspace", "commit-mirror", "--slot", slot}
+	if fpOK && localFP != "" {
+		commitArgs = append(commitArgs, "--fingerprint", localFP)
+	}
 	_, commitErrBuf, err := RunCommandCapture(ctx, ExecOptions{
 		Target: target,
 		Env:    sEnv,
-		Args:   []string{"workspace", "commit", "--slot", slot, "--rev", staging.RevID},
+		Args:   commitArgs,
 	})
 	if err != nil {
 		msg := strings.TrimSpace(string(commitErrBuf))
 		if msg == "" {
 			msg = err.Error()
 		}
-		return "", "", fmt.Errorf("remote workspace commit failed: %s", msg)
+		return "", false, fmt.Errorf("remote workspace commit-mirror failed: %s", msg)
 	}
 
-	fmt.Fprintf(outW, "Workspace synced to %s in %s.\n", target.Host, formatSyncDuration(time.Since(syncStart)))
-	return slot, staging.RevID, nil
+	fmt.Fprintf(outW, "Workspace baseline synced to %s in %s.\n", target.Host, formatSyncDuration(time.Since(syncStart)))
+	return slot, true, nil
 }

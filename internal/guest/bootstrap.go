@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/bettermultiply/overstand/internal/netstack"
+	"github.com/bettermultiply/overstand/internal/syncproto"
 	"github.com/bettermultiply/overstand/internal/vsock"
 )
 
@@ -29,34 +30,38 @@ func IsMountlessWorkspaceTag(tag string) bool {
 
 // Config holds guest bootstrap parameters parsed from /proc/cmdline and CLI flags.
 type Config struct {
-	WorkspaceTag    string
-	SSHVsockPort    uint32
-	NetVsockPort    uint32
-	FwdVsockPort    uint32
-	CtrlVsockPort   uint32
-	NetMode         string // "user" (default) or "none"
-	SSHDAddr        string
-	AuthorizedKey   string
-	HostROMount     string
-	OverlayRoot     string
-	WorkspaceDir    string
-	HostTime        int64 // Unix seconds passed via overstand.time= to seed RTC-less microVMs
-	PreserveOverlay bool  // preserve /workspace OverlayFS upperdir across stop/restart boots
+	WorkspaceTag     string
+	SSHVsockPort     uint32
+	NetVsockPort     uint32
+	FwdVsockPort     uint32
+	CtrlVsockPort    uint32
+	SyncVsockPort    uint32
+	NetMode          string // "user" (default) or "none"
+	SSHDAddr         string
+	AuthorizedKey    string
+	HostROMount      string
+	OverlayRoot      string
+	WorkspaceDir     string
+	SyncManifestPath string
+	HostTime         int64 // Unix seconds passed via overstand.time= to seed RTC-less microVMs
+	PreserveOverlay  bool  // preserve /workspace OverlayFS upperdir across stop/restart boots
 }
 
 // DefaultConfig returns standard guest defaults matching `overstand up`.
 func DefaultConfig() Config {
 	return Config{
-		WorkspaceTag:  "hostworkspace",
-		SSHVsockPort:  vsock.DefaultSSHVsockPort,
-		NetVsockPort:  vsock.DefaultNetVsockPort,
-		FwdVsockPort:  vsock.DefaultFwdVsockPort,
-		CtrlVsockPort: vsock.DefaultCtrlVsockPort,
-		NetMode:       "user",
-		SSHDAddr:      "127.0.0.1:22",
-		HostROMount:   "/mnt/host-ro",
-		OverlayRoot:   "/var/lib/overstand/overlay",
-		WorkspaceDir:  "/workspace",
+		WorkspaceTag:     "hostworkspace",
+		SSHVsockPort:     vsock.DefaultSSHVsockPort,
+		NetVsockPort:     vsock.DefaultNetVsockPort,
+		FwdVsockPort:     vsock.DefaultFwdVsockPort,
+		CtrlVsockPort:    vsock.DefaultCtrlVsockPort,
+		SyncVsockPort:    vsock.DefaultSyncVsockPort,
+		NetMode:          "user",
+		SSHDAddr:         "127.0.0.1:22",
+		HostROMount:      "/mnt/host-ro",
+		OverlayRoot:      "/var/lib/overstand/overlay",
+		WorkspaceDir:     "/workspace",
+		SyncManifestPath: "/var/lib/overstand/sync-manifest.json",
 	}
 }
 
@@ -89,6 +94,11 @@ func ParseKernelCmdline(cmdline string) Config {
 			v := strings.TrimPrefix(token, "overstand.ctrl_port=")
 			if p, err := strconv.ParseUint(v, 10, 32); err == nil && p > 0 {
 				cfg.CtrlVsockPort = uint32(p)
+			}
+		case strings.HasPrefix(token, "overstand.sync_port="):
+			v := strings.TrimPrefix(token, "overstand.sync_port=")
+			if p, err := strconv.ParseUint(v, 10, 32); err == nil && p > 0 {
+				cfg.SyncVsockPort = uint32(p)
 			}
 		case strings.HasPrefix(token, "overstand.net="):
 			v := strings.TrimPrefix(token, "overstand.net=")
@@ -204,6 +214,9 @@ func SetupWorkspaceOverlay(cfg Config) error {
 		if err := prepareOverlayDirs(upperDir, workDir, cfg.PreserveOverlay); err != nil {
 			return err
 		}
+		if !cfg.PreserveOverlay && cfg.SyncManifestPath != "" {
+			_ = os.Remove(cfg.SyncManifestPath)
+		}
 	}
 
 	for _, dir := range []string{cfg.HostROMount, upperDir, workDir, cfg.WorkspaceDir} {
@@ -254,6 +267,42 @@ func HandleControlConn(conn io.ReadWriteCloser, triggerPoweroff func()) {
 	default:
 		_, _ = io.WriteString(conn, "ERR unknown command\n")
 	}
+}
+
+// ServeWorkspaceSync listens on AF_VSOCK syncPort for live host-to-guest workspace
+// hot-sync requests and applies verified deltas directly into /workspace (OverlayFS upperdir).
+func ServeWorkspaceSync(syncPort uint32, workspaceDir, lowerDir, manifestPath string) (io.Closer, error) {
+	if syncPort == 0 {
+		syncPort = vsock.DefaultSyncVsockPort
+	}
+	if workspaceDir == "" {
+		workspaceDir = "/workspace"
+	}
+	if lowerDir == "" {
+		lowerDir = "/mnt/host-ro"
+	}
+	if manifestPath == "" {
+		manifestPath = "/var/lib/overstand/sync-manifest.json"
+	}
+	ln, err := vsock.ListenAFVsock(syncPort)
+	if err != nil {
+		return nil, err
+	}
+	srv := &syncproto.Server{
+		WorkspaceDir: workspaceDir,
+		LowerDir:     lowerDir,
+		ManifestPath: manifestPath,
+	}
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go srv.HandleConn(conn)
+		}
+	}()
+	return ln, nil
 }
 
 // ServeLifecycleControl listens on AF_VSOCK ctrlPort for graceful guest shutdown requests.

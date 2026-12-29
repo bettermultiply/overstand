@@ -21,30 +21,44 @@ func TestSyncWorkspaceWithMockSSHAndRsync(t *testing.T) {
 	}
 
 	rsyncLog := filepath.Join(tmp, "rsync.args")
+	rsyncCount := filepath.Join(tmp, "rsync.count")
+	stateFile := filepath.Join(tmp, "remote-mirror.json")
 	mockRsync := filepath.Join(tmp, "mock-rsync.py")
-	// Write valid python quoting for rsyncLog.
-	rsyncScript := "#!/usr/bin/env python3\nimport sys\nwith open(" + reprString(rsyncLog) + ", 'w') as f:\n    f.write('\\n'.join(sys.argv[1:]))\n"
+	rsyncScript := "#!/usr/bin/env python3\nimport os, sys\nwith open(" + reprString(rsyncLog) + ", 'w') as f:\n    f.write('\\n'.join(sys.argv[1:]))\ncnt = 0\nif os.path.exists(" + reprString(rsyncCount) + "):\n    cnt = int(open(" + reprString(rsyncCount) + ").read().strip() or '0')\nwith open(" + reprString(rsyncCount) + ", 'w') as f:\n    f.write(str(cnt + 1))\n"
 	if err := os.WriteFile(mockRsync, []byte(rsyncScript), 0o755); err != nil {
 		t.Fatal(err)
 	}
 
 	mockSSH := filepath.Join(tmp, "mock-ssh.py")
 	sshScript := `#!/usr/bin/env python3
-import json, sys
+import json, os, shlex, sys
+state_file = ` + reprString(stateFile) + `
 cmd = sys.argv[-1]
-if "workspace" in cmd and "prepare" in cmd:
+state = {"initialized": False, "client_fingerprint": ""}
+if os.path.exists(state_file):
+    state = json.load(open(state_file))
+
+if "prepare-mirror" in cmd:
     print(json.dumps({
         "slot": "repo-1234567890ab",
-        "rev_id": "rev-1000-1",
-        "staging_path": "/srv/overstand/workspaces/repo-1234567890ab/revs/.staging-rev-1000-1",
-        "current_path": "/srv/overstand/workspaces/repo-1234567890ab/revs/rev-999-1"
+        "mirror_path": "/srv/overstand/workspaces/repo-1234567890ab/mirror",
+        "initialized": state["initialized"],
+        "client_fingerprint": state["client_fingerprint"],
     }))
     sys.exit(0)
-if "workspace" in cmd and "commit" in cmd:
-    print("/srv/overstand/workspaces/repo-1234567890ab/revs/rev-1000-1")
+if "commit-mirror" in cmd:
+    toks = shlex.split(cmd)
+    fp = ""
+    for i, tok in enumerate(toks):
+        if tok == "--fingerprint" and i + 1 < len(toks):
+            fp = toks[i + 1]
+    state["initialized"] = True
+    state["client_fingerprint"] = fp
+    json.dump(state, open(state_file, "w"))
+    print("/srv/overstand/workspaces/repo-1234567890ab/mirror")
     sys.exit(0)
-if "workspace" in cmd and "current" in cmd:
-    print("/srv/overstand/workspaces/repo-1234567890ab/revs/rev-1000-1")
+if "mirror-path" in cmd:
+    print("/srv/overstand/workspaces/repo-1234567890ab/mirror")
     sys.exit(0)
 sys.stderr.write("unexpected ssh cmd: " + cmd + "\n")
 sys.exit(1)
@@ -61,14 +75,14 @@ sys.exit(1)
 
 	var progressBuf bytes.Buffer
 	target := Target{Host: "dev@server", RemoteBin: "overstand", ClientID: "cid-test"}
-	slot, revID, err := SyncWorkspace(ctx, target, localRepo, SyncOptions{
+	slot, changed, err := SyncWorkspace(ctx, target, localRepo, SyncOptions{
 		ProgressWriter: &progressBuf,
 	})
 	if err != nil {
 		t.Fatalf("SyncWorkspace: %v", err)
 	}
-	if slot == "" || revID != "rev-1000-1" {
-		t.Fatalf("unexpected result: slot=%q revID=%q", slot, revID)
+	if slot == "" || !changed {
+		t.Fatalf("unexpected result: slot=%q changed=%v", slot, changed)
 	}
 
 	logged, err := os.ReadFile(rsyncLog)
@@ -76,8 +90,8 @@ sys.exit(1)
 		t.Fatal(err)
 	}
 	argsStr := string(logged)
-	if !strings.Contains(argsStr, "--link-dest=/srv/overstand/workspaces/repo-1234567890ab/revs/rev-999-1") {
-		t.Fatalf("expected --link-dest in rsync args, got:\n%s", argsStr)
+	if !strings.Contains(argsStr, "dev@server:/srv/overstand/workspaces/repo-1234567890ab/mirror/") {
+		t.Fatalf("expected mirror destination in rsync args, got:\n%s", argsStr)
 	}
 	if !strings.Contains(argsStr, "--filter=:- .gitignore") {
 		t.Fatalf("expected .gitignore filter by default, got:\n%s", argsStr)
@@ -88,21 +102,58 @@ sys.exit(1)
 	if strings.Contains(argsStr, "--info=progress2") || strings.Contains(argsStr, "--progress") {
 		t.Fatalf("expected no progress flags for non-TTY writer, got:\n%s", argsStr)
 	}
-	if !strings.Contains(progressBuf.String(), "Syncing workspace") || !strings.Contains(progressBuf.String(), "Workspace synced to dev@server in ") {
+	if !strings.Contains(progressBuf.String(), "Syncing workspace baseline") || !strings.Contains(progressBuf.String(), "Workspace baseline synced to dev@server in ") {
 		t.Fatalf("expected concise non-TTY status lines, got:\n%s", progressBuf.String())
 	}
 
-	// Verify --no-sync skips rsync and checks remote current.
-	slot2, rev2, err := SyncWorkspace(ctx, target, localRepo, SyncOptions{NoSync: true})
+	// Second sync with unchanged workspace MUST skip rsync completely.
+	progressBuf.Reset()
+	slotSame, changedSame, err := SyncWorkspace(ctx, target, localRepo, SyncOptions{
+		ProgressWriter: &progressBuf,
+	})
+	if err != nil {
+		t.Fatalf("SyncWorkspace (unchanged): %v", err)
+	}
+	if slotSame != slot || changedSame {
+		t.Fatalf("expected unchanged sync to report changed=false, got slot=%q changed=%v", slotSame, changedSame)
+	}
+	cntRaw, _ := os.ReadFile(rsyncCount)
+	if strings.TrimSpace(string(cntRaw)) != "1" {
+		t.Fatalf("expected rsync to be skipped on unchanged baseline (count=1), got %q", strings.TrimSpace(string(cntRaw)))
+	}
+	if !strings.Contains(progressBuf.String(), "skipped rsync") {
+		t.Fatalf("expected skipped rsync notice, got:\n%s", progressBuf.String())
+	}
+
+	// Modifying a file (even same length) triggers incremental rsync again.
+	if err := os.WriteFile(filepath.Join(localRepo, "hello.txt"), []byte("yo"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, changedAfterEdit, err := SyncWorkspace(ctx, target, localRepo, SyncOptions{
+		ProgressWriter: &progressBuf,
+	})
+	if err != nil {
+		t.Fatalf("SyncWorkspace (after edit): %v", err)
+	}
+	if !changedAfterEdit {
+		t.Fatalf("expected changed=true after local edit")
+	}
+	cntRaw, _ = os.ReadFile(rsyncCount)
+	if strings.TrimSpace(string(cntRaw)) != "2" {
+		t.Fatalf("expected rsync count=2 after local edit, got %q", strings.TrimSpace(string(cntRaw)))
+	}
+
+	// Verify --no-sync skips rsync and checks remote mirror-path.
+	slot2, changed2, err := SyncWorkspace(ctx, target, localRepo, SyncOptions{NoSync: true})
 	if err != nil {
 		t.Fatalf("SyncWorkspace(--no-sync): %v", err)
 	}
-	if slot2 != slot || rev2 != "" {
-		t.Fatalf("expected same slot %q and empty rev, got %q / %q", slot, slot2, rev2)
+	if slot2 != slot || changed2 {
+		t.Fatalf("expected same slot %q and changed=false, got %q / %v", slot, slot2, changed2)
 	}
 }
 
-func TestSyncWorkspaceExcludesSyncAllAndMultiLinkDest(t *testing.T) {
+func TestSyncWorkspaceExcludesAndSyncAll(t *testing.T) {
 	tmp := t.TempDir()
 	localRepo := filepath.Join(tmp, "repo")
 	if err := os.MkdirAll(localRepo, 0o755); err != nil {
@@ -119,24 +170,19 @@ func TestSyncWorkspaceExcludesSyncAllAndMultiLinkDest(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Simulate interrupted first sync (no current_path, only link_dest_paths pointing to old staging).
 	mockSSH := filepath.Join(tmp, "mock-ssh.py")
 	sshScript := `#!/usr/bin/env python3
 import json, sys
 cmd = sys.argv[-1]
-if "workspace" in cmd and "prepare" in cmd:
+if "prepare-mirror" in cmd:
     print(json.dumps({
         "slot": "repo-1234567890ab",
-        "rev_id": "rev-2000-2",
-        "staging_path": "/srv/overstand/workspaces/repo-1234567890ab/revs/.staging-rev-2000-2",
-        "link_dest_paths": [
-            "/srv/overstand/workspaces/repo-1234567890ab/revs/rev-1000-1",
-            "/srv/overstand/workspaces/repo-1234567890ab/revs/.staging-rev-1500-1"
-        ]
+        "mirror_path": "/srv/overstand/workspaces/repo-1234567890ab/mirror",
+        "initialized": False
     }))
     sys.exit(0)
-if "workspace" in cmd and "commit" in cmd:
-    print("/srv/overstand/workspaces/repo-1234567890ab/revs/rev-2000-2")
+if "commit-mirror" in cmd:
+    print("/srv/overstand/workspaces/repo-1234567890ab/mirror")
     sys.exit(0)
 sys.stderr.write("unexpected ssh cmd: " + cmd + "\n")
 sys.exit(1)
@@ -153,7 +199,7 @@ sys.exit(1)
 
 	var progressBuf bytes.Buffer
 	target := Target{Host: "dev@server", RemoteBin: "overstand", ClientID: "cid-test"}
-	_, revID, err := SyncWorkspace(ctx, target, localRepo, SyncOptions{
+	_, changed, err := SyncWorkspace(ctx, target, localRepo, SyncOptions{
 		SyncAll:        true,
 		Excludes:       []string{".git", "data/weights.bin", "  "},
 		ProgressWriter: &progressBuf,
@@ -161,8 +207,8 @@ sys.exit(1)
 	if err != nil {
 		t.Fatalf("SyncWorkspace: %v", err)
 	}
-	if revID != "rev-2000-2" {
-		t.Fatalf("unexpected revID: %q", revID)
+	if !changed {
+		t.Fatalf("expected changed=true on initial sync")
 	}
 
 	logged, err := os.ReadFile(rsyncLog)
@@ -176,8 +222,7 @@ sys.exit(1)
 	for _, want := range []string{
 		"--exclude=.git",
 		"--exclude=data/weights.bin",
-		"--link-dest=/srv/overstand/workspaces/repo-1234567890ab/revs/rev-1000-1",
-		"--link-dest=/srv/overstand/workspaces/repo-1234567890ab/revs/.staging-rev-1500-1",
+		"dev@server:/srv/overstand/workspaces/repo-1234567890ab/mirror/",
 	} {
 		if !strings.Contains(argsStr, want) {
 			t.Fatalf("expected %q in rsync args, got:\n%s", want, argsStr)

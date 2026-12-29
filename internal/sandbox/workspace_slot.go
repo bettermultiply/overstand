@@ -6,8 +6,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -31,12 +33,25 @@ type WorkspaceStaging struct {
 	LinkDestPaths []string `json:"link_dest_paths,omitempty"`
 }
 
+// WorkspaceMirror describes the single mutable baseline directory under a confined
+// remote workspace slot (`$OVERSTAND_HOME/workspaces/<slot>/mirror`), updated in-place
+// by incremental `rsync -az --delete` and cloned per-sandbox via `cp -a --reflink=auto`.
+type WorkspaceMirror struct {
+	Slot              string    `json:"slot"`
+	MirrorPath        string    `json:"mirror_path"`
+	Initialized       bool      `json:"initialized"`
+	ClientFingerprint string    `json:"client_fingerprint,omitempty"`
+	UpdatedAt         time.Time `json:"updated_at,omitempty"`
+}
+
 // WorkspaceSlotMeta persists origin metadata for a confined workspace snapshot slot.
 type WorkspaceSlotMeta struct {
-	Slot      string    `json:"slot"`
-	ClientID  string    `json:"client_id,omitempty"`
-	SourceDir string    `json:"source_dir,omitempty"`
-	UpdatedAt time.Time `json:"updated_at"`
+	Slot              string    `json:"slot"`
+	ClientID          string    `json:"client_id,omitempty"`
+	SourceDir         string    `json:"source_dir,omitempty"`
+	MirrorInitialized bool      `json:"mirror_initialized,omitempty"`
+	ClientFingerprint string    `json:"client_fingerprint,omitempty"`
+	UpdatedAt         time.Time `json:"updated_at"`
 }
 
 // WorkspaceSlotInfo summarizes a confined workspace snapshot slot for `workspace list`.
@@ -123,9 +138,12 @@ func DeriveWorkspaceSlot(clientID, canonicalWorkDir string) string {
 	return fmt.Sprintf("%s-%s", slug, hashHex)
 }
 
-// LogicalWorkspaceKey normalizes a confined revision path `<root>/workspaces/<slot>/revs/<rev>`
-// back to its parent `<root>/workspaces/<slot>` so instance naming and session reuse remain
-// stable across immutable snapshot generations. Non-snapshot paths are returned cleaned.
+// LogicalWorkspaceKey normalizes confined remote workspace paths:
+//   - `<root>/workspaces/<slot>/mirror`
+//   - `<root>/workspaces/<slot>/sandboxes/<name>`
+//   - `<root>/workspaces/<slot>/revs/<rev>` (legacy)
+// back to their parent `<root>/workspaces/<slot>` so instance naming and session reuse
+// remain stable. Non-slot paths are returned cleaned.
 func LogicalWorkspaceKey(workDir string) string {
 	wd := strings.TrimSpace(workDir)
 	if wd == "" || IsWorkDirNone(wd) {
@@ -134,6 +152,17 @@ func LogicalWorkspaceKey(workDir string) string {
 	clean := filepath.Clean(wd)
 	base := filepath.Base(clean)
 	parent := filepath.Dir(clean)
+	if base == "mirror" && filepath.Base(filepath.Dir(parent)) == "workspaces" {
+		if ValidateWorkspaceSlot(filepath.Base(parent)) == nil {
+			return parent
+		}
+	}
+	if filepath.Base(parent) == "sandboxes" {
+		slotDir := filepath.Dir(parent)
+		if filepath.Base(filepath.Dir(slotDir)) == "workspaces" && ValidateWorkspaceSlot(filepath.Base(slotDir)) == nil {
+			return slotDir
+		}
+	}
 	if workspaceRevRe.MatchString(base) && filepath.Base(parent) == "revs" {
 		slotDir := filepath.Dir(parent)
 		if filepath.Base(filepath.Dir(slotDir)) == "workspaces" {
@@ -143,14 +172,72 @@ func LogicalWorkspaceKey(workDir string) string {
 	return clean
 }
 
-// ParseWorkspaceSnapshotPath extracts (slot, rev, true) if workDir points to
-// `<root>/workspaces/<slot>/revs/<rev>`.
-func ParseWorkspaceSnapshotPath(workDir string) (slot string, rev string, ok bool) {
+// ParseWorkspaceSandboxClonePath extracts (slot, sandboxName, true) if workDir points to
+// a per-sandbox reflink clone at `<root>/workspaces/<slot>/sandboxes/<sandboxName>`.
+func ParseWorkspaceSandboxClonePath(workDir string) (slot string, sandboxName string, ok bool) {
 	wd := strings.TrimSpace(workDir)
 	if wd == "" || IsWorkDirNone(wd) {
 		return "", "", false
 	}
 	clean := filepath.Clean(wd)
+	sbName := filepath.Base(clean)
+	sandboxesDir := filepath.Dir(clean)
+	if filepath.Base(sandboxesDir) != "sandboxes" || !isValidName(sbName) {
+		return "", "", false
+	}
+	slotDir := filepath.Dir(sandboxesDir)
+	if filepath.Base(filepath.Dir(slotDir)) != "workspaces" {
+		return "", "", false
+	}
+	slotName := filepath.Base(slotDir)
+	if ValidateWorkspaceSlot(slotName) != nil {
+		return "", "", false
+	}
+	return slotName, sbName, true
+}
+
+// isWorkspaceMirrorPath reports whether p points to `<root>/workspaces/<slot>/mirror`.
+func isWorkspaceMirrorPath(p string) bool {
+	clean := filepath.Clean(strings.TrimSpace(p))
+	if filepath.Base(clean) != "mirror" {
+		return false
+	}
+	slotDir := filepath.Dir(clean)
+	return filepath.Base(filepath.Dir(slotDir)) == "workspaces" && ValidateWorkspaceSlot(filepath.Base(slotDir)) == nil
+}
+
+// isConfinedWorkspacePath reports whether workDir is an immutable confined workspace mount
+// (either a per-sandbox reflink clone `sandboxes/<name>` or a legacy immutable `revs/<rev>`),
+// which can safely enable `virtiofsd --cache always`.
+func isConfinedWorkspacePath(workDir string) bool {
+	if _, _, ok := ParseWorkspaceSandboxClonePath(workDir); ok {
+		return true
+	}
+	_, rev, ok := ParseWorkspaceSnapshotPath(workDir)
+	return ok && rev != "" && rev != "mirror"
+}
+
+// ParseWorkspaceSnapshotPath extracts (slot, revOrKind, true) if workDir points to
+// `<root>/workspaces/<slot>/sandboxes/<name>`, `<root>/workspaces/<slot>/mirror`,
+// or legacy `<root>/workspaces/<slot>/revs/<rev>`.
+func ParseWorkspaceSnapshotPath(workDir string) (slot string, rev string, ok bool) {
+	if s, sb, ok := ParseWorkspaceSandboxClonePath(workDir); ok {
+		return s, sb, true
+	}
+	wd := strings.TrimSpace(workDir)
+	if wd == "" || IsWorkDirNone(wd) {
+		return "", "", false
+	}
+	clean := filepath.Clean(wd)
+	if filepath.Base(clean) == "mirror" {
+		slotDir := filepath.Dir(clean)
+		if filepath.Base(filepath.Dir(slotDir)) == "workspaces" {
+			slotName := filepath.Base(slotDir)
+			if ValidateWorkspaceSlot(slotName) == nil {
+				return slotName, "mirror", true
+			}
+		}
+	}
 	revName := filepath.Base(clean)
 	revsDir := filepath.Dir(clean)
 	if !workspaceRevRe.MatchString(revName) || filepath.Base(revsDir) != "revs" {
@@ -223,6 +310,10 @@ func (m *Manager) workspaceSlotDir(slot string) (string, error) {
 }
 
 func recordSlotMetadata(slotDir, slot, clientID, sourceDir string) {
+	recordSlotMetadataEx(slotDir, slot, clientID, sourceDir, nil, nil)
+}
+
+func recordSlotMetadataEx(slotDir, slot, clientID, sourceDir string, mirrorInit *bool, clientFingerprint *string) {
 	cid := strings.TrimSpace(clientID)
 	if cid != "" && ValidateClientID(cid) != nil {
 		cid = ""
@@ -236,6 +327,14 @@ func recordSlotMetadata(slotDir, slot, clientID, sourceDir string) {
 	if src == "" {
 		src = existing.SourceDir
 	}
+	initFlag := existing.MirrorInitialized
+	if mirrorInit != nil {
+		initFlag = *mirrorInit
+	}
+	fp := existing.ClientFingerprint
+	if clientFingerprint != nil {
+		fp = strings.TrimSpace(*clientFingerprint)
+	}
 
 	if cid != "" {
 		marker := filepath.Join(slotDir, "client_id")
@@ -248,10 +347,12 @@ func recordSlotMetadata(slotDir, slot, clientID, sourceDir string) {
 	}
 
 	meta := WorkspaceSlotMeta{
-		Slot:      slot,
-		ClientID:  cid,
-		SourceDir: src,
-		UpdatedAt: time.Now().UTC(),
+		Slot:              slot,
+		ClientID:          cid,
+		SourceDir:         src,
+		MirrorInitialized: initFlag,
+		ClientFingerprint: fp,
+		UpdatedAt:         time.Now().UTC(),
 	}
 	if raw, err := json.MarshalIndent(meta, "", "  "); err == nil {
 		metaPath := filepath.Join(slotDir, "slot.json")
@@ -454,6 +555,217 @@ func cleanupAbandonedStagingDirs(revsDir string, minAge time.Duration) {
 	}
 }
 
+func (m *Manager) slotMirrorLockFile(slotDir string) string {
+	return filepath.Join(slotDir, "mirror.lock")
+}
+
+// PrepareWorkspaceMirror initializes (if needed) the single mutable baseline directory
+// `$OVERSTAND_HOME/workspaces/<slot>/mirror` and returns its path and last committed
+// client fingerprint so unchanged local workspaces can skip network rsync.
+func (m *Manager) PrepareWorkspaceMirror(slot string) (*WorkspaceMirror, error) {
+	slotDir, err := m.workspaceSlotDir(slot)
+	if err != nil {
+		return nil, err
+	}
+	mirrorDir := filepath.Join(slotDir, "mirror")
+	if err := os.MkdirAll(mirrorDir, 0o755); err != nil {
+		return nil, fmt.Errorf("create mirror dir: %w", err)
+	}
+	recordSlotMetadata(slotDir, slot, os.Getenv("OVERSTAND_CLIENT_ID"), os.Getenv("OVERSTAND_SOURCE_DIR"))
+	meta := readSlotMeta(slotDir, slot)
+
+	canonMirror := mirrorDir
+	if c, err := CanonicalDir(mirrorDir); err == nil {
+		canonMirror = c
+	}
+	return &WorkspaceMirror{
+		Slot:              slot,
+		MirrorPath:        canonMirror,
+		Initialized:       meta.MirrorInitialized,
+		ClientFingerprint: meta.ClientFingerprint,
+		UpdatedAt:         meta.UpdatedAt,
+	}, nil
+}
+
+// CommitWorkspaceMirror marks `$OVERSTAND_HOME/workspaces/<slot>/mirror` as initialized
+// and records the client's workspace fingerprint for subsequent no-op sync detection.
+func (m *Manager) CommitWorkspaceMirror(slot, clientFingerprint string) (string, error) {
+	slotDir, err := m.workspaceSlotDir(slot)
+	if err != nil {
+		return "", err
+	}
+	mirrorDir := filepath.Join(slotDir, "mirror")
+	info, err := os.Stat(mirrorDir)
+	if err != nil || !info.IsDir() {
+		return "", fmt.Errorf("workspace mirror directory %s not found: %w", mirrorDir, err)
+	}
+	initTrue := true
+	fp := strings.TrimSpace(clientFingerprint)
+	recordSlotMetadataEx(slotDir, slot, os.Getenv("OVERSTAND_CLIENT_ID"), os.Getenv("OVERSTAND_SOURCE_DIR"), &initTrue, &fp)
+	cleanupAbandonedStagingDirs(filepath.Join(slotDir, "revs"), stagingCleanupMinAge)
+
+	canonMirror, err := CanonicalDir(mirrorDir)
+	if err != nil {
+		return mirrorDir, nil
+	}
+	return canonMirror, nil
+}
+
+// MirrorWorkspacePath returns the canonical path of `$OVERSTAND_HOME/workspaces/<slot>/mirror`
+// after verifying it is initialized and strictly confined within the slot.
+func (m *Manager) MirrorWorkspacePath(slot string) (string, error) {
+	slotDir, err := m.workspaceSlotDir(slot)
+	if err != nil {
+		return "", err
+	}
+	canonSlot, err := CanonicalDir(slotDir)
+	if err != nil {
+		return "", fmt.Errorf("workspace slot %q has no synced baseline yet (run `overstand up` without `--no-sync`): %w", slot, err)
+	}
+	mirrorDir := filepath.Join(canonSlot, "mirror")
+	info, err := os.Stat(mirrorDir)
+	if err != nil || !info.IsDir() {
+		return "", fmt.Errorf("workspace slot %q has no synced baseline yet (run `overstand up` without `--no-sync`)", slot)
+	}
+	meta := readSlotMeta(canonSlot, slot)
+	if !meta.MirrorInitialized && !isDirNonEmpty(mirrorDir) {
+		return "", fmt.Errorf("workspace slot %q baseline is not initialized yet (run `overstand up` without `--no-sync`)", slot)
+	}
+	canonMirror, err := CanonicalDir(mirrorDir)
+	if err != nil {
+		return "", err
+	}
+	if !isPathWithin(canonMirror, canonSlot) || canonMirror == canonSlot {
+		return "", fmt.Errorf("workspace slot %q mirror path escapes slot directory", slot)
+	}
+	return canonMirror, nil
+}
+
+// CloneWorkspaceMirrorForSandbox creates an independent per-sandbox CoW reflink clone
+// of `$OVERSTAND_HOME/workspaces/<slot>/mirror` at `$OVERSTAND_HOME/workspaces/<slot>/sandboxes/<sandboxName>`.
+// Distinct inodes ensure subsequent in-place updates to `mirror/` never mutate a running sandbox's lowerdir.
+func (m *Manager) CloneWorkspaceMirrorForSandbox(slot, sandboxName string) (string, error) {
+	if !isValidName(sandboxName) {
+		return "", fmt.Errorf("invalid sandbox name %q", sandboxName)
+	}
+	slotDir, err := m.workspaceSlotDir(slot)
+	if err != nil {
+		return "", err
+	}
+	srcDir, err := m.MirrorWorkspacePath(slot)
+	if err != nil {
+		// Fallback to legacy current revision if only legacy snapshot exists.
+		if leg, legErr := m.CurrentWorkspaceSnapshot(slot); legErr == nil {
+			srcDir = leg
+		} else {
+			return "", err
+		}
+	}
+
+	var finalCanon string
+	err = withInstanceLock(m.slotMirrorLockFile(slotDir), func() error {
+		sandboxesDir := filepath.Join(slotDir, "sandboxes")
+		if err := os.MkdirAll(sandboxesDir, 0o755); err != nil {
+			return fmt.Errorf("create sandboxes clone dir: %w", err)
+		}
+		tmpClone := filepath.Join(sandboxesDir, fmt.Sprintf(".tmp-%s-%d-%d", sandboxName, os.Getpid(), time.Now().UnixNano()))
+		if err := cloneDirReflink(srcDir, tmpClone); err != nil {
+			_ = os.RemoveAll(tmpClone)
+			return fmt.Errorf("reflink-clone workspace mirror for %q: %w", sandboxName, err)
+		}
+		finalClone := filepath.Join(sandboxesDir, sandboxName)
+		_ = os.RemoveAll(finalClone)
+		if err := os.Rename(tmpClone, finalClone); err != nil {
+			_ = os.RemoveAll(tmpClone)
+			return fmt.Errorf("publish workspace clone %s: %w", finalClone, err)
+		}
+		canon, err := CanonicalDir(finalClone)
+		if err != nil {
+			finalCanon = finalClone
+		} else {
+			finalCanon = canon
+		}
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	return finalCanon, nil
+}
+
+func cloneDirReflink(srcDir, dstDir string) error {
+	if err := os.MkdirAll(dstDir, 0o755); err != nil {
+		return err
+	}
+	if cpBin, err := exec.LookPath("cp"); err == nil {
+		// Append "/." without filepath.Join (which strips trailing ".") so cp copies
+		// the contents of srcDir (including dotfiles) directly into dstDir.
+		srcContents := strings.TrimRight(srcDir, string(os.PathSeparator)) + string(os.PathSeparator) + "."
+		cmd := exec.Command(cpBin, "-a", "--reflink=auto", srcContents, dstDir)
+		if err := cmd.Run(); err == nil {
+			return nil
+		}
+	}
+	return copyDirFallback(srcDir, dstDir)
+}
+
+func copyDirFallback(srcDir, dstDir string) error {
+	return filepath.WalkDir(srcDir, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(srcDir, p)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return nil
+		}
+		dst := filepath.Join(dstDir, rel)
+		info, err := os.Lstat(p)
+		if err != nil {
+			return err
+		}
+		mode := info.Mode()
+		switch {
+		case mode&os.ModeSymlink != 0:
+			target, err := os.Readlink(p)
+			if err != nil {
+				return err
+			}
+			return os.Symlink(target, dst)
+		case mode.IsDir():
+			return os.MkdirAll(dst, mode.Perm())
+		case mode.IsRegular():
+			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+				return err
+			}
+			in, err := os.Open(p)
+			if err != nil {
+				return err
+			}
+			out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode.Perm())
+			if err != nil {
+				_ = in.Close()
+				return err
+			}
+			_, copyErr := io.Copy(out, in)
+			_ = in.Close()
+			closeErr := out.Close()
+			if copyErr != nil {
+				return copyErr
+			}
+			if closeErr != nil {
+				return closeErr
+			}
+			_ = os.Chtimes(dst, info.ModTime(), info.ModTime())
+			return nil
+		default:
+			return nil
+		}
+	})
+}
+
 // PrepareWorkspaceStaging allocates a fresh staging directory under `$OVERSTAND_HOME/workspaces/<slot>/revs/`
 // and reports the current immutable snapshot path (and latest non-empty interrupted `.staging-rev-*` dir,
 // if any) for `rsync --link-dest`.
@@ -565,14 +877,17 @@ func (m *Manager) CurrentWorkspaceSnapshot(slot string) (string, error) {
 	return resolved, nil
 }
 
-// ResolveWorkspaceSlotPath returns the confined snapshot path for (slot, revID).
-// If revID is empty, it resolves the slot's `current` snapshot.
+// ResolveWorkspaceSlotPath returns the confined workspace baseline or snapshot path for (slot, revID).
+// If revID is empty, it prefers the slot's `mirror/` baseline and falls back to legacy `current` snapshot.
 func (m *Manager) ResolveWorkspaceSlotPath(slot, revID string) (string, error) {
 	slotDir, err := m.workspaceSlotDir(slot)
 	if err != nil {
 		return "", err
 	}
 	if strings.TrimSpace(revID) == "" {
+		if mirrorPath, err := m.MirrorWorkspacePath(slot); err == nil {
+			return mirrorPath, nil
+		}
 		return m.CurrentWorkspaceSnapshot(slot)
 	}
 	if err := ValidateWorkspaceRev(revID); err != nil {
@@ -642,12 +957,17 @@ func (m *Manager) ListWorkspaceSlots(ctx context.Context, clientIDFilter string)
 		}
 
 		curRev := ""
-		if curPath, err := m.CurrentWorkspaceSnapshot(slot); err == nil {
+		if _, err := m.MirrorWorkspacePath(slot); err == nil {
+			curRev = "mirror"
+		} else if curPath, err := m.CurrentWorkspaceSnapshot(slot); err == nil {
 			curRev = filepath.Base(curPath)
 		}
 
 		revsDir := filepath.Join(slotDir, "revs")
 		revCount := 0
+		if curRev == "mirror" {
+			revCount = 1
+		}
 		var latestMod time.Time
 		if revEntries, err := os.ReadDir(revsDir); err == nil {
 			for _, re := range revEntries {
@@ -677,7 +997,7 @@ func (m *Manager) ListWorkspaceSlots(ctx context.Context, clientIDFilter string)
 			SourceDir:      meta.SourceDir,
 			CurrentRev:     curRev,
 			RevisionCount:  revCount,
-			AllocatedBytes: slotAllocatedBytes(revsDir),
+			AllocatedBytes: slotAllocatedBytes(slotDir),
 			Sandboxes:      sbs,
 			UpdatedAt:      updatedAt,
 		})
@@ -902,9 +1222,12 @@ func instanceOwnedByClient(st *InstanceState, clientID string, ownedSlotPaths ma
 	return false
 }
 
-// PruneUnusedWorkspaceSnapshots deletes historical `rev-*` directories under `$OVERSTAND_HOME/workspaces/`
-// that are neither the slot's `current` target nor referenced by any existing (running, stopped, or archived)
-// sandbox instance. It also cleans up abandoned `.staging-*` directories older than 1 hour.
+// PruneUnusedWorkspaceSnapshots deletes:
+//  1. Orphaned per-sandbox reflink clone directories (`sandboxes/<name>`) not referenced by any
+//     existing (running, stopped, or archived) sandbox, plus abandoned `sandboxes/.tmp-*` dirs.
+//  2. Legacy unreferenced `revs/rev-*` directories and abandoned `.staging-*` dirs (> 1h old).
+//  3. Unused mirror-based workspace slots (`mirror/` and slot dir) that have zero referencing
+//     sandboxes and are not actively locked by an in-flight sync/clone.
 func (m *Manager) PruneUnusedWorkspaceSnapshots(ctx context.Context, dryRun bool) ([]string, error) {
 	wsRoot := m.WorkspacesRoot()
 	slots, err := os.ReadDir(wsRoot)
@@ -916,21 +1239,28 @@ func (m *Manager) PruneUnusedWorkspaceSnapshots(ctx context.Context, dryRun bool
 	}
 
 	referenced := make(map[string]bool)
+	referencedSlots := make(map[string]bool)
 	if items, err := m.List(ctx); err == nil {
 		for _, it := range items {
 			wd := strings.TrimSpace(it.WorkDir)
-			if wd == "" {
-				continue
+			if wd != "" {
+				if canon, err := CanonicalDir(wd); err == nil {
+					wd = canon
+				}
+				referenced[wd] = true
+				if s, _, ok := ParseWorkspaceSnapshotPath(wd); ok {
+					referencedSlots[s] = true
+				}
 			}
-			if canon, err := CanonicalDir(wd); err == nil {
-				wd = canon
+			if strings.TrimSpace(it.WorkspaceSlot) != "" {
+				referencedSlots[strings.TrimSpace(it.WorkspaceSlot)] = true
 			}
-			referenced[wd] = true
 		}
 	}
 
 	var pruned []string
 	now := time.Now()
+	cwds := activeProcessCWDs()
 	for _, slotEntry := range slots {
 		if !slotEntry.IsDir() {
 			continue
@@ -939,11 +1269,66 @@ func (m *Manager) PruneUnusedWorkspaceSnapshots(ctx context.Context, dryRun bool
 		if ValidateWorkspaceSlot(slot) != nil {
 			continue
 		}
-		if cur, err := m.CurrentWorkspaceSnapshot(slot); err == nil {
-			referenced[cur] = true
+		slotDir := filepath.Join(wsRoot, slot)
+		canonSlot := slotDir
+		if c, err := CanonicalDir(slotDir); err == nil {
+			canonSlot = c
 		}
 
-		revsDir := filepath.Join(wsRoot, slot, "revs")
+		// Check if this is a mirror-based slot with zero referencing sandboxes.
+		mirrorDir := filepath.Join(slotDir, "mirror")
+		hasMirror := false
+		if fi, err := os.Stat(mirrorDir); err == nil && fi.IsDir() {
+			hasMirror = true
+		}
+
+		if hasMirror && !referencedSlots[slot] && !isFileExclusivelyLocked(m.slotMirrorLockFile(slotDir)) {
+			pruned = append(pruned, canonSlot)
+			if !dryRun {
+				_ = os.RemoveAll(slotDir)
+			}
+			continue
+		}
+
+		// Prune orphaned per-sandbox reflink clones & abandoned temp dirs under `sandboxes/`.
+		sandboxesDir := filepath.Join(slotDir, "sandboxes")
+		if sbEntries, err := os.ReadDir(sandboxesDir); err == nil {
+			for _, sbEntry := range sbEntries {
+				if !sbEntry.IsDir() {
+					continue
+				}
+				name := sbEntry.Name()
+				fullPath := filepath.Join(sandboxesDir, name)
+				canon := fullPath
+				if c, err := CanonicalDir(fullPath); err == nil {
+					canon = c
+				}
+				if strings.HasPrefix(name, ".tmp-") {
+					if info, err := sbEntry.Info(); err == nil && now.Sub(info.ModTime()) > stagingCleanupMinAge && !isStagingDirInUse(fullPath, cwds) {
+						pruned = append(pruned, canon)
+						if !dryRun {
+							_ = os.RemoveAll(fullPath)
+						}
+					}
+					continue
+				}
+				if referenced[canon] {
+					continue
+				}
+				pruned = append(pruned, canon)
+				if !dryRun {
+					_ = os.RemoveAll(fullPath)
+				}
+			}
+		}
+
+		// Prune legacy unreferenced `revs/rev-*` and abandoned `.staging-*`.
+		if !hasMirror {
+			if cur, err := m.CurrentWorkspaceSnapshot(slot); err == nil {
+				referenced[cur] = true
+			}
+		}
+		revsDir := filepath.Join(slotDir, "revs")
 		revEntries, err := os.ReadDir(revsDir)
 		if err != nil {
 			continue

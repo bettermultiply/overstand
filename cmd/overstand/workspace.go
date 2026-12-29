@@ -135,6 +135,54 @@ func runWorkspace(ctx context.Context, args []string) error {
 		}
 		return nil
 
+	case "prepare-mirror":
+		fs := flag.NewFlagSet("workspace prepare-mirror", flag.ContinueOnError)
+		slot := fs.String("slot", "", "Confined workspace slot ID")
+		asJSON := fs.Bool("json", false, "Output JSON")
+		if err := fs.Parse(reorderFlagsFirst(rest, map[string]bool{"--json": true, "-json": true, "-h": true, "--help": true})); err != nil {
+			return err
+		}
+		m, err := mgr.PrepareWorkspaceMirror(strings.TrimSpace(*slot))
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			return json.NewEncoder(os.Stdout).Encode(m)
+		}
+		fmt.Println(m.MirrorPath)
+		return nil
+
+	case "commit-mirror":
+		fs := flag.NewFlagSet("workspace commit-mirror", flag.ContinueOnError)
+		slot := fs.String("slot", "", "Confined workspace slot ID")
+		fingerprint := fs.String("fingerprint", "", "Optional client workspace fingerprint")
+		if err := fs.Parse(reorderFlagsFirst(rest, map[string]bool{"-h": true, "--help": true})); err != nil {
+			return err
+		}
+		mirrorPath, err := mgr.CommitWorkspaceMirror(strings.TrimSpace(*slot), strings.TrimSpace(*fingerprint))
+		if err != nil {
+			return err
+		}
+		fmt.Println(mirrorPath)
+		return nil
+
+	case "mirror-path":
+		fs := flag.NewFlagSet("workspace mirror-path", flag.ContinueOnError)
+		slot := fs.String("slot", "", "Confined workspace slot ID")
+		if err := fs.Parse(reorderFlagsFirst(rest, map[string]bool{"-h": true, "--help": true})); err != nil {
+			return err
+		}
+		s := strings.TrimSpace(*slot)
+		p, err := mgr.MirrorWorkspacePath(s)
+		if err != nil {
+			p, err = mgr.CurrentWorkspaceSnapshot(s)
+			if err != nil {
+				return err
+			}
+		}
+		fmt.Println(p)
+		return nil
+
 	case "prepare":
 		fs := flag.NewFlagSet("workspace prepare", flag.ContinueOnError)
 		slot := fs.String("slot", "", "Confined workspace slot ID")

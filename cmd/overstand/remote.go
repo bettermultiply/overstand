@@ -1270,6 +1270,7 @@ func parseRemoteUpArgs(args []string) parsedRemoteUpArgs {
 		"--recreate": true, "-recreate": true,
 		"--new": true, "-new": true,
 		"--no-sync": true, "-no-sync": true,
+		"--force": true, "-force": true,
 		"--sync-all": true, "-sync-all": true,
 		"-h": true, "--help": true,
 	}
@@ -1346,7 +1347,7 @@ func runRemoteUp(ctx context.Context, mgr *sandbox.Manager, target remote.Target
 		if c, err := sandbox.CanonicalDir(localDir); err == nil {
 			canonLocalDir = c
 		}
-		slot, revID, err := remote.SyncWorkspace(ctx, target, localDir, remote.SyncOptions{
+		slot, _, err := remote.SyncWorkspace(ctx, target, localDir, remote.SyncOptions{
 			NoSync:   parsed.noSync,
 			SyncAll:  parsed.syncAll,
 			Excludes: parsed.excludes,
@@ -1355,8 +1356,8 @@ func runRemoteUp(ctx context.Context, mgr *sandbox.Manager, target remote.Target
 			return err
 		}
 		fwdArgs = append(fwdArgs, "--workspace-slot", slot)
-		if revID != "" {
-			fwdArgs = append(fwdArgs, "--workspace-rev", revID)
+		if parsed.noSync {
+			fwdArgs = append(fwdArgs, "--no-sync")
 		}
 	}
 
