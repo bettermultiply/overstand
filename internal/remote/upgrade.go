@@ -50,6 +50,7 @@ func normalizeRemoteArch(s string) string {
 func runRawSSHCapture(ctx context.Context, target Target, remoteCmd string) ([]byte, []byte, error) {
 	sshArgs := []string{"-T", "-n"}
 	sshArgs = append(sshArgs, SSHTargetArgs(target)...)
+	sshArgs = append(sshArgs, SSHTransportArgs()...)
 	sshArgs = append(sshArgs, SSHMuxArgsForTarget(target)...)
 	sshArgs = append(sshArgs, target.Host, remoteCmd)
 	cmd := exec.CommandContext(ctx, SSHBinary(), sshArgs...)
@@ -159,6 +160,7 @@ func UpgradeRemote(ctx context.Context, target Target, localExePath, localGOOS, 
 
 	sshArgs := []string{"-T"}
 	sshArgs = append(sshArgs, SSHTargetArgs(target)...)
+	sshArgs = append(sshArgs, SSHTransportArgs()...)
 	sshArgs = append(sshArgs, SSHMuxArgsForTarget(target)...)
 	sshArgs = append(sshArgs, target.Host, "sh -c "+ShellQuote(installScript))
 
@@ -207,6 +209,7 @@ func UpgradeRemote(ctx context.Context, target Target, localExePath, localGOOS, 
 		)
 		ttyArgs := []string{"-t"}
 		ttyArgs = append(ttyArgs, SSHTargetArgs(target)...)
+		ttyArgs = append(ttyArgs, SSHTransportArgs()...)
 		ttyArgs = append(ttyArgs, SSHMuxArgsForTarget(target)...)
 		ttyArgs = append(ttyArgs, target.Host, "sh -c "+ShellQuote(sudoScript))
 		ttyCmd := exec.CommandContext(ctx, SSHBinary(), ttyArgs...)

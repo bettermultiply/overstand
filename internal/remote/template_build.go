@@ -187,6 +187,7 @@ func RunRemoteTemplateBuild(ctx context.Context, target Target, env map[string]s
 
 	sshArgs := []string{"-T"}
 	sshArgs = append(sshArgs, SSHTargetArgs(target)...)
+	sshArgs = append(sshArgs, SSHTransportArgs()...)
 	sshArgs = append(sshArgs, SSHMuxArgsForTarget(target)...)
 	sshArgs = append(sshArgs, target.Host, remoteCmd)
 	cmd := exec.CommandContext(ctx, SSHBinary(), sshArgs...)

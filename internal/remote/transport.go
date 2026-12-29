@@ -15,9 +15,19 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/bettermultiply/overstand/internal/sandbox"
 	"github.com/bettermultiply/overstand/internal/sshconfig"
+)
+
+const (
+	// DefaultSSHConnectTimeout is the default ConnectTimeout (seconds) for outer SSH connections.
+	DefaultSSHConnectTimeout = 8
+
+	sshServerAliveInterval = 15
+	sshServerAliveCountMax = 3
+	maxDiagnosticStderrCap = 8 * 1024
 )
 
 // ExecOptions configures a forwarded command execution over SSH.
@@ -37,6 +47,33 @@ func SSHBinary() string {
 		return v
 	}
 	return "ssh"
+}
+
+// SSHConnectTimeout returns the outer SSH ConnectTimeout in seconds.
+// Defaults to DefaultSSHConnectTimeout (8) and can be overridden with a positive
+// integer via OVERSTAND_SSH_CONNECT_TIMEOUT; invalid values fall back to default.
+func SSHConnectTimeout() int {
+	raw := strings.TrimSpace(os.Getenv("OVERSTAND_SSH_CONNECT_TIMEOUT"))
+	if raw == "" {
+		return DefaultSSHConnectTimeout
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 {
+		return DefaultSSHConnectTimeout
+	}
+	return n
+}
+
+// SSHTransportArgs returns common timeout and keepalive flags applied to all
+// outer SSH connections to prevent OS-default TCP hangs, mid-test broken pipes,
+// and zombie ControlMaster sockets.
+func SSHTransportArgs() []string {
+	return []string{
+		"-o", fmt.Sprintf("ConnectTimeout=%d", SSHConnectTimeout()),
+		"-o", fmt.Sprintf("ServerAliveInterval=%d", sshServerAliveInterval),
+		"-o", fmt.Sprintf("ServerAliveCountMax=%d", sshServerAliveCountMax),
+		"-o", "TCPKeepAlive=yes",
+	}
 }
 
 // SSHTargetArgs returns per-target SSH flags: optional `-p <port>` and, when the
@@ -121,10 +158,14 @@ func SSHRsyncCommand(host string) string {
 }
 
 // SSHRsyncCommandForTarget formats the `-e` remote shell command passed to rsync
-// including optional `-p <port>`, managed IdentityFile, and outer SSH multiplexing.
+// including optional `-p <port>`, managed IdentityFile, connect timeout/keepalives,
+// and outer SSH multiplexing.
 func SSHRsyncCommandForTarget(target Target) string {
 	parts := []string{ShellQuote(SSHBinary())}
 	for _, a := range SSHTargetArgs(target) {
+		parts = append(parts, ShellQuote(a))
+	}
+	for _, a := range SSHTransportArgs() {
 		parts = append(parts, ShellQuote(a))
 	}
 	for _, a := range SSHMuxArgsForTarget(target) {
@@ -285,8 +326,106 @@ func EnsureLocalClientSSH(mgr *sandbox.Manager, overstandBin string) (string, er
 	return strings.TrimSpace(pubLine), nil
 }
 
-// RunCommand executes a remote overstand command over SSH streaming stdio directly.
-func RunCommand(ctx context.Context, opts ExecOptions) error {
+type limitedBuffer struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	origLen := len(p)
+	if b.max > 0 {
+		rem := b.max - b.buf.Len()
+		if rem > 0 {
+			if len(p) > rem {
+				p = p[:rem]
+			}
+			_, _ = b.buf.Write(p)
+		}
+	}
+	return origLen, nil
+}
+
+func (b *limitedBuffer) String() string {
+	return b.buf.String()
+}
+
+func shouldDiagnoseSSHFailure(runErr error, stderr string) bool {
+	if runErr == nil {
+		return false
+	}
+	var exitErr *exec.ExitError
+	if errors.As(runErr, &exitErr) && exitErr.ExitCode() == 255 {
+		return true
+	}
+	low := strings.ToLower(stderr)
+	return strings.Contains(low, "connection refused") ||
+		strings.Contains(low, "operation timed out") ||
+		strings.Contains(low, "connection timed out") ||
+		strings.Contains(low, "could not resolve hostname") ||
+		strings.Contains(low, "network is unreachable") ||
+		strings.Contains(low, "no route to host") ||
+		strings.Contains(low, "host key verification failed") ||
+		strings.Contains(low, "permission denied (") ||
+		strings.Contains(low, "authentication failed")
+}
+
+func classifySSHFailure(stderr string) string {
+	low := strings.ToLower(stderr)
+	switch {
+	case strings.Contains(low, "permission denied") || strings.Contains(low, "authentication failed"):
+		return "auth failure"
+	case strings.Contains(low, "operation timed out") || strings.Contains(low, "connection timed out"):
+		return "connection timeout"
+	case strings.Contains(low, "connection refused"):
+		return "connection refused"
+	case strings.Contains(low, "could not resolve hostname"):
+		return "DNS resolution failure"
+	case strings.Contains(low, "network is unreachable") || strings.Contains(low, "no route to host"):
+		return "network unreachable"
+	case strings.Contains(low, "host key verification failed"):
+		return "host key verification failed"
+	case strings.Contains(low, "broken pipe") || strings.Contains(low, "connection closed by") || strings.Contains(low, "connection reset by peer"):
+		return "connection dropped"
+	default:
+		return "transport failure"
+	}
+}
+
+func formatTargetEndpoint(target Target) string {
+	host := strings.TrimSpace(target.Host)
+	if target.Port > 0 {
+		return fmt.Sprintf("%s:%d", host, target.Port)
+	}
+	return host
+}
+
+func formatRemoteDoctorCmd(target Target) string {
+	sel := strings.TrimSpace(target.Alias)
+	if sel == "" {
+		sel = strings.TrimSpace(target.Host)
+	}
+	if sel == "" {
+		return "overstand remote doctor --json"
+	}
+	return fmt.Sprintf("overstand remote doctor -H %s --json", sel)
+}
+
+func formatSSHFailureHint(target Target, stderr string, runErr error) string {
+	diagCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	endpoint := formatTargetEndpoint(target)
+	cause := classifySSHFailure(stderr)
+	diag := DiagnoseRemoteDoctorError(diagCtx, target, stderr, runErr)
+	doctorCmd := formatRemoteDoctorCmd(target)
+	prefix := ""
+	if len(stderr) > 0 && !strings.HasSuffix(stderr, "\n") {
+		prefix = "\n"
+	}
+	return fmt.Sprintf("%s[overstand] hint: remote SSH %s (%s): %s Diagnose with `%s`.\n", prefix, cause, endpoint, diag, doctorCmd)
+}
+
+func runCommand(ctx context.Context, opts ExecOptions, emitDiagnosticHint bool) error {
 	if strings.TrimSpace(opts.Target.Host) == "" {
 		return errors.New("remote host must not be empty")
 	}
@@ -296,17 +435,38 @@ func RunCommand(ctx context.Context, opts ExecOptions) error {
 		sshArgs = append(sshArgs, "-n")
 	}
 	sshArgs = append(sshArgs, SSHTargetArgs(opts.Target)...)
+	sshArgs = append(sshArgs, SSHTransportArgs()...)
 	sshArgs = append(sshArgs, SSHMuxArgsForTarget(opts.Target)...)
 	if opts.Batch {
-		sshArgs = append(sshArgs, "-o", "BatchMode=yes", "-o", "ConnectTimeout=8")
+		sshArgs = append(sshArgs, "-o", "BatchMode=yes")
 	}
 	sshArgs = append(sshArgs, opts.Target.Host, remoteCmd)
 
 	cmd := exec.CommandContext(ctx, SSHBinary(), sshArgs...)
 	cmd.Stdin = opts.Stdin
 	cmd.Stdout = opts.Stdout
-	cmd.Stderr = opts.Stderr
-	return cmd.Run()
+
+	var stderrTee *limitedBuffer
+	if emitDiagnosticHint && opts.Stderr != nil {
+		stderrTee = &limitedBuffer{max: maxDiagnosticStderrCap}
+		cmd.Stderr = io.MultiWriter(opts.Stderr, stderrTee)
+	} else {
+		cmd.Stderr = opts.Stderr
+	}
+
+	err := cmd.Run()
+	if err != nil && stderrTee != nil && !errors.Is(ctx.Err(), context.Canceled) {
+		snippet := stderrTee.String()
+		if shouldDiagnoseSSHFailure(err, snippet) {
+			_, _ = io.WriteString(opts.Stderr, formatSSHFailureHint(opts.Target, snippet, err))
+		}
+	}
+	return err
+}
+
+// RunCommand executes a remote overstand command over SSH streaming stdio directly.
+func RunCommand(ctx context.Context, opts ExecOptions) error {
+	return runCommand(ctx, opts, true)
 }
 
 // RunCommandCapture executes a remote overstand command and returns (stdout, stderr, err).
@@ -314,7 +474,7 @@ func RunCommandCapture(ctx context.Context, opts ExecOptions) ([]byte, []byte, e
 	var stdout, stderr bytes.Buffer
 	opts.Stdout = &stdout
 	opts.Stderr = &stderr
-	err := RunCommand(ctx, opts)
+	err := runCommand(ctx, opts, false)
 	return stdout.Bytes(), stderr.Bytes(), err
 }
 

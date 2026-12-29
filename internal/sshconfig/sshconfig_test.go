@@ -45,6 +45,9 @@ func TestUpsertAndRemoveHostWildcard(t *testing.T) {
 	if !strings.Contains(text, "ControlMaster no") {
 		t.Fatalf("expected ControlMaster no in ssh config:\n%s", text)
 	}
+	if !strings.Contains(text, "ServerAliveInterval 15") || !strings.Contains(text, "ServerAliveCountMax 3") {
+		t.Fatalf("expected ServerAliveInterval 15 and ServerAliveCountMax 3 in ssh config:\n%s", text)
+	}
 	if strings.Count(text, "# BEGIN OVERSTAND MANAGED: overstand") != 1 {
 		t.Fatalf("expected single managed block:\n%s", text)
 	}

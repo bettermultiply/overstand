@@ -29,6 +29,7 @@ var (
 	rsyncProgress2Mu    sync.Mutex
 	rsyncProgress2Cache = make(map[string]bool)
 	rsyncVersionRe      = regexp.MustCompile(`version\s+(\d+)\.(\d+)`)
+	isTTYWriterFunc     = isTTYWriter
 )
 
 func progressWriter(opts SyncOptions) io.Writer {
@@ -48,6 +49,23 @@ func isTTYWriter(w io.Writer) bool {
 		return false
 	}
 	return (fi.Mode() & os.ModeCharDevice) != 0
+}
+
+func shouldShowSyncProgress(w io.Writer) bool {
+	if !isTTYWriterFunc(w) {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("TERM")), "dumb") {
+		return false
+	}
+	if ci := strings.ToLower(strings.TrimSpace(os.Getenv("CI"))); ci != "" && ci != "0" && ci != "false" {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("OVERSTAND_NO_PROGRESS"))) {
+	case "1", "true", "yes", "on":
+		return false
+	}
+	return true
 }
 
 func rsyncSupportsInfoProgress2(rsyncBin string) bool {
@@ -206,7 +224,7 @@ func SyncWorkspace(ctx context.Context, target Target, localDir string, opts Syn
 		}
 	}
 
-	interactive := isTTYWriter(outW)
+	interactive := shouldShowSyncProgress(outW)
 	if interactive {
 		if rsyncSupportsInfoProgress2(rsyncBin) {
 			rsyncArgs = append(rsyncArgs, "--info=progress2")

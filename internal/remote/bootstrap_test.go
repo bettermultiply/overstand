@@ -156,9 +156,30 @@ sys.exit(0)
 	if err := os.WriteFile(bootstrapKey, []byte("personal"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	t.Setenv("OVERSTAND_SSH_CONNECT_TIMEOUT", "11")
 	tgt := Target{Alias: "box", Host: "dev@box", Port: 22022, RemoteBin: "overstand", ClientID: "cid1234"}
 
-	// 1. Bootstrap passes -i <bootstrap_key>, -p 22022, NO BatchMode=yes, and installs pubLine.
+	wantTransport := []string{
+		"ConnectTimeout=11",
+		"ServerAliveInterval=15",
+		"ServerAliveCountMax=3",
+		"TCPKeepAlive=yes",
+	}
+
+	// 0. ProbeSSHAuth passes ConnectTimeout override and keepalive flags.
+	if ok, msg := ProbeSSHAuth(context.Background(), tgt); !ok {
+		t.Fatalf("ProbeSSHAuth failed: %s", msg)
+	}
+	rawProbe, _ := os.ReadFile(argsLog)
+	lineProbe := strings.TrimSpace(string(rawProbe))
+	for _, want := range append(wantTransport, "BatchMode=yes") {
+		if !strings.Contains(lineProbe, want) {
+			t.Fatalf("expected ProbeSSHAuth args to include %q, got: %s", want, lineProbe)
+		}
+	}
+
+	// 1. Bootstrap passes -i <bootstrap_key>, -p 22022, transport flags, NO BatchMode=yes, and installs pubLine.
+	_ = os.WriteFile(argsLog, nil, 0o644)
 	if err := BootstrapManagedKey(context.Background(), tgt, bootstrapKey, pubLine); err != nil {
 		t.Fatalf("BootstrapManagedKey: %v", err)
 	}
@@ -166,6 +187,11 @@ sys.exit(0)
 	line1 := strings.TrimSpace(string(rawLog))
 	if !strings.Contains(line1, "-p 22022") || !strings.Contains(line1, "-i "+bootstrapKey) {
 		t.Fatalf("expected bootstrap ssh args to include -p and -i, got: %s", line1)
+	}
+	for _, want := range wantTransport {
+		if !strings.Contains(line1, want) {
+			t.Fatalf("expected bootstrap ssh args to include %q, got: %s", want, line1)
+		}
 	}
 	if strings.Contains(line1, "BatchMode=yes") {
 		t.Fatalf("bootstrap ssh must NOT pass BatchMode=yes: %s", line1)
@@ -196,7 +222,7 @@ sys.exit(0)
 		t.Fatalf("expected port and managed key in SSHRsyncCommandForTarget, got: %s", rsyncCmd)
 	}
 
-	// 3. RemoveManagedKeyFromRemote targets exact key / overstand-client:<clientID> marker.
+	// 3. RemoveManagedKeyFromRemote targets exact key / overstand-client:<clientID> marker and passes transport flags.
 	_ = os.WriteFile(argsLog, nil, 0o644)
 	if err := RemoveManagedKeyFromRemote(context.Background(), cfgPath, tgt); err != nil {
 		t.Fatalf("RemoveManagedKeyFromRemote: %v", err)
@@ -205,6 +231,11 @@ sys.exit(0)
 	line3 := strings.TrimSpace(string(rawLog3))
 	if !strings.Contains(line3, "overstand-client:cid1234") || !strings.Contains(line3, "authorized_keys") {
 		t.Fatalf("expected authorized_keys removal command, got: %s", line3)
+	}
+	for _, want := range append(wantTransport, "BatchMode=yes") {
+		if !strings.Contains(line3, want) {
+			t.Fatalf("expected RemoveManagedKeyFromRemote args to include %q, got: %s", want, line3)
+		}
 	}
 }
 
