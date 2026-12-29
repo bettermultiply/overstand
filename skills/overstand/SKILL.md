@@ -23,6 +23,7 @@ This skill defines **how** to use `overstand` when you or the user choose to run
    - Locally, the host directory is mounted read-only via `virtio-fs` and layered with a writable guest `OverlayFS` at `/workspace`.
    - On a remote KVM host (`overstand up --remote [<alias>]`), `overstand` maintains a single confined baseline directory (`$OVERSTAND_HOME/workspaces/<slot>/mirror`) updated incrementally via one-way `rsync -az --delete` (skipping network transfer when the local workspace fingerprint matches). New sandboxes clone an independent per-sandbox copy via `cp -a --reflink=auto` mounted read-only (`virtiofsd --readonly --cache always`) as the Guest OverlayFS `lowerdir`, keeping `upperdir` and build artifacts (`target/`, `node_modules/`, etc.) on the guest ext4 disk. Re-running `overstand up` on an already-running sandbox hot-syncs changed source files over local `vsock` directly into `/workspace` (`upperdir`) **without restarting the VM**, preserving background processes and ignored build artifacts. Before writing, `standd` checks `/workspace` against its tracked sync manifest (`/var/lib/overstand/sync-manifest.json`) and **fails closed** (listing every conflicting path with zero overwrites) if tracked source files were modified, deleted, or collided with untracked files in the sandbox; pass `--force` to overwrite conflicts with your local version (still preserving untracked build artifacts). Sync respects `.gitignore` and `.overstandignore` by default, warns on large included files/top-level dirs (including `.git/`), and shows live `rsync` progress only on interactive TTY stderr (automatically suppressed to a concise elapsed-time line for non-TTY, `TERM=dumb`, `CI` set to non-`0`/`false`, or `OVERSTAND_NO_PROGRESS=1`/`true`). Pass `-x` / `--exclude <pattern>` (repeatable; always applied even with `--sync-all`), `--no-sync` to skip both `rsync` and live `vsock` hot-sync, `--recreate` for a clean rebuild, `--sync-all` to include ignored files, or `--work-dir none` for a standalone mountless sandbox.
    - Writes or deletions inside `/workspace` stay inside the VM and never modify host files. Apply verified edits on the host directly.
+   - **Read-only host data mounts (`--mount`)**: Orthogonal to `--work-dir`, pass `--mount <src>[:/data/<dst>]` to `overstand up` or `overstand agent run` (repeatable or comma-separated, e.g. `--mount corpus,logs` or `--mount corpus:/data/corpus,logs:/data/logs`; omitting target defaults to `/data/<name>`). Each mount is exposed strictly read-only via `virtiofsd --readonly` + guest `mount -t virtiofs -o ro` with **no OverlayFS** (completely unmodifiable inside the guest). Guest targets are fail-closed restricted to non-empty, non-overlapping subpaths under `/data/` (never `/data` itself, `/workspace`, or `..` traversals). On remote KVM hosts, only aliases/subpaths approved on the host by an administrator (`overstand mount allow <alias> <host-dir>`) are permitted — inspect allowed aliases with read-only `overstand remote mount list [-H <alias>] [--json]` (remote allowlist modification is intentionally disabled). Changing `--mount` on an existing sandbox fails closed; pass `--recreate` to apply mount changes.
 4. **Parallel in-sandbox `pi` sub-agents (`overstand agent run`)**:
    - Call `overstand agent run --task <name> "<prompt>"` (add `-R [<alias>]` / `--remote [<alias>]` to run on a remote KVM host) in parallel. Each `--task` gets its own isolated sandbox (`<parent-session>:task:<name>`) and returns its verified conclusion on `stdout` without writing diffs back.
    - Use `--continue` with the same `--task <name>` to wake and resume that sub-agent's session (`/var/lib/overstand/pi-sessions`).
@@ -43,7 +44,8 @@ This skill defines **how** to use `overstand` when you or the user choose to run
 overstand up
 overstand up --remote
 overstand up --remote lab --image go -p 8080:8080
-overstand up --work-dir none
+overstand up --remote lab --mount corpus,logs
+overstand up --work-dir none --mount /local/datasets/corpus:/data/corpus
 overstand up --net none
 overstand up --idle-stop off
 
@@ -52,14 +54,16 @@ ssh overstand "make test"
 
 # 3. Delegate parallel in-sandbox pi sub-agents (local or -R [<alias>] remote; results on stdout)
 overstand agent run --task tests "Run go test -race ./... and report any failures."
-overstand agent run -R lab --task bench --work-dir none "Benchmark Redis vs Valkey in /tmp and summarize."
+overstand agent run -R lab --task bench --work-dir none --mount corpus "Analyze /data/corpus and summarize."
 overstand agent run --task tests --continue "Re-run only the failing package with -v."
 
 # 4. Local vs. Remote resource inspection & management
 overstand list                                    # Local sandboxes
 overstand template list                           # Local templates
+overstand mount list                              # Host-local allowed read-only mounts (host admin uses allow/rm locally)
 overstand remote show                             # Configured remote KVM hosts, client_id & active session routes
 overstand remote list [-H <alias>]                # Remote sandboxes for this client (--all for all)
+overstand remote mount list [-H <alias>] [--json] # Remote allowed read-only mount aliases (read-only)
 overstand remote template list [-H <alias>]       # Remote templates (build | save | rm)
 overstand remote workspace list [-H <alias>]      # Remote synced workspace snapshot slots (rm | prune)
 overstand remote purge [-H <alias>] --dry-run     # Purge this client's remote sandboxes & snapshots

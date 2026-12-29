@@ -59,6 +59,16 @@ func main() {
 			log.Printf("mounted virtio-fs tag=%q (ro) + OverlayFS at %s (preserve_overlay=%v)", cfg.WorkspaceTag, cfg.WorkspaceDir, cfg.PreserveOverlay)
 		}
 
+		if len(cfg.ReadOnlyMounts) > 0 {
+			if err := guest.SetupReadOnlyMounts(cfg); err != nil {
+				log.Printf("warning: read-only data mount issue: %v", err)
+			} else {
+				for _, m := range cfg.ReadOnlyMounts {
+					log.Printf("mounted virtio-fs tag=%q (ro) at %s", m.Tag, m.Target)
+				}
+			}
+		}
+
 		if err := guest.ConfigureWorkspaceLoginShell("/etc/passwd", "/usr/local/bin/overstand-shell", cfg.WorkspaceDir); err != nil {
 			log.Printf("warning: failed to configure workspace login shell: %v", err)
 		}

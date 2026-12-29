@@ -21,6 +21,12 @@
                              /workspace (rw)
      ```
    - Agent 在沙箱内看到的 `/workspace` 是完全正常的可读写代码目录；即使在沙箱内执行 `rm -rf /workspace` 或触发内核 Panic，宿主机目录也毫发无损。
+   - **正交的多只读数据目录挂载（`--mount`）与双重白名单硬边界**：
+     - 与 `--work-dir`（可写 OverlayFS `/workspace` 或 `--work-dir none`）完全正交，`overstand up` 与 `overstand agent run` 支持 `--mount`（可重复传参、逗号分隔，省略目标时默认挂到 `/data/<name>`）挂载多个宿主机只读数据目录。
+     - 每个 `--mount` 由宿主机启动独立的 `virtiofsd`（支持时强制 `--readonly`，独立 socket `virtiofs-m<n>.sock` 与日志 `virtiofs-m<n>.log`，写入 `VmConfig.Fs` Tag `rodata<n>`；存在任意 `--mount` 时即使 `--work-dir none` 也启用 `Memory.Shared = true`），通过内核命令行 `overstand.ro_mounts=<base64-json>` 传给 `standd`，由 `standd` 直接 `mount -t virtiofs -o ro` 挂载（**不套 OverlayFS**，零拷贝秒挂，Guest 完全不可写）。
+     - **Guest 目标路径白名单（Fail-Closed）**：宿主机与 Guest `standd` 双端强制校验目标仅允许位于 `/data/` 下的非空子路径；拒绝 `/data` 根目录、`/data/` 之外路径、`..`/`.` 穿越、非绝对路径、重复目标以及父子嵌套目标。
+     - **远端宿主机白名单（`$OVERSTAND_HOME/mounts.json`）**：宿主机管理员通过本机命令 `overstand mount allow <alias> <host-dir>` / `list` / `rm` 维护允许只读暴露的宿主机目录。远端客户端仅开放只读查询 `overstand remote mount list [-H <alias>] [--json]`，**刻意不提供**远程 `allow`/`rm`（服务端同时拒绝携带 `OVERSTAND_CLIENT_ID` 的写操作）。远端受控模式下（存在 `OVERSTAND_CLIENT_ID` 或 `--workspace-slot`），所有 `--mount` 源路径须为已登记的 `<alias>`、`<alias>/<subpath>` 或落入白名单真实目录树内的绝对路径，并经 `filepath.EvalSymlinks` + `filepath.Rel` 严格校验封死 `..` 与符号链接逃逸；未配置白名单或唤醒时白名单已被撤销均 Fail-Closed 拒绝。
+     - **生命周期一致性**：`InstanceState` 持久化 `read_only_mounts`（含各 `virtiofsd` PID/Socket/Log），`stop` / `archive` / `down` / 唤醒完整启停与清理；若对已存在沙箱传入与现有挂载不一致的 `--mount`，Fail-Closed 报错并提示 `--recreate`。
 
 3. **不提供“写回宿主机”能力**
    - `overstand` 定位为纯粹的单向防爆实验箱，不提供 `overstand diff` 或自动同步/投射回宿主机的机制，彻底避免双向文件同步与冲突复杂度。沙箱内子 Agent 仅通过 `stdout` 返回验证结论，最终代码改动由主 Agent 在宿主机落盘；实验结束执行 `overstand down` 即销毁全部临时改动。
@@ -56,6 +62,7 @@
 │      ├── 挂载 bpffs / debugfs / tracefs                                  │
 │      ├── mount -t virtiofs -o ro hostworkspace /mnt/host-ro (可选)       │
 │      ├── mount -t overlay overlay (...) /workspace (或独立可写目录)       │
+│      ├── mount -t virtiofs -o ro rodata<n> /data/<...> (可选纯只读数据)   │
 │      ├── 从 /proc/cmdline 读取多把公钥写入 /root/.ssh/authorized_keys     │
 │      └── 监听 AF_VSOCK Port 2222 ───► 转发至 127.0.0.1:22 [sshd]         │
 └─────────────────────────────────────────────────────────────────────────┘
@@ -66,7 +73,7 @@
 面向“主 `pi` Agent 运行在个人电脑（macOS / 无 KVM Linux），实验环境与多个并行 `pi` 子 Agent 运行在远端 Linux KVM 服务器”的场景，`overstand` 通过四层边界解耦实现零常驻守护进程与最小暴露面：
 
 1. **本地/远端严格分层、多主机管理与会话级路由（`internal/remote`）**
-   - **默认本地、显式 `--default` 全链路无感**：未设 `--default` 时，顶层管理命令（`overstand template`、`overstand workspace`、`overstand list`、`overstand doctor`、`overstand uninstall`）严格操作本机；在无 KVM 客户端显式设置 `--default`（或 `OVERSTAND_HOST`）后，`overstand up`、`list`、`doctor`、`template` 自动默认路由至该远端（传 `--local` 强制操作本机，`uninstall` 与 `workspace` 始终锁死本机）。外层客户端到远端服务器的 SSH 通道默认启用短路径 `ControlMaster=auto`（`OVERSTAND_SSH_MUX=0` 可关闭）、`ConnectTimeout=8`（可用 `OVERSTAND_SSH_CONNECT_TIMEOUT` 覆盖正整数秒数）及 `ServerAliveInterval=15` / `ServerAliveCountMax=3` / `TCPKeepAlive=yes` 保活，内层 `Host overstand *.overstand` 保持 `ControlMaster no` 防串会话并同步启用 `ServerAliveInterval 15` / `ServerAliveCountMax 3`；常规远端命令与 `dial` 在外层 SSH 发生 exit 255 或连接/认证失败时，通过有界 `stderr` tee 调用 `DiagnoseRemoteDoctorError` 向 `stderr` 附加 `[overstand] hint:` 诊断（不污染 `stdout`，内部捕获探测不重复追加）。
+   - **默认本地、显式 `--default` 全链路无感**：未设 `--default` 时，顶层管理命令（`overstand template`、`overstand workspace`、`overstand mount`、`overstand list`、`overstand doctor`、`overstand uninstall`）严格操作本机；在无 KVM 客户端显式设置 `--default`（或 `OVERSTAND_HOST`）后，`overstand up`、`list`、`doctor`、`template` 自动默认路由至该远端（传 `--local` 强制操作本机，`uninstall`、`workspace` 与 `mount` 始终锁死本机）。外层客户端到远端服务器的 SSH 通道默认启用短路径 `ControlMaster=auto`（`OVERSTAND_SSH_MUX=0` 可关闭）、`ConnectTimeout=8`（可用 `OVERSTAND_SSH_CONNECT_TIMEOUT` 覆盖正整数秒数）及 `ServerAliveInterval=15` / `ServerAliveCountMax=3` / `TCPKeepAlive=yes` 保活，内层 `Host overstand *.overstand` 保持 `ControlMaster no` 防串会话并同步启用 `ServerAliveInterval 15` / `ServerAliveCountMax 3`；常规远端命令与 `dial` 在外层 SSH 发生 exit 255 或连接/认证失败时，通过有界 `stderr` tee 调用 `DiagnoseRemoteDoctorError` 向 `stderr` 附加 `[overstand] hint:` 诊断（不污染 `stdout`，内部捕获探测不重复追加）。
    - **会话级本地/远端并发路由**：通过 `overstand up --remote [<alias>]`（或在无本地 KVM 的机器上显式设置 `--default` / `OVERSTAND_HOST`）启动远端沙箱时，本机在 `$OVERSTAND_HOME/remote-routes/routes.json` 记录当前会话（`SessionKey` + 进程祖先链 + 本地目录）到目标远端实例的路由绑定。后续该会话执行 `ssh overstand`（`overstand dial`）、`overstand stop`、`overstand archive`、`overstand logs`、`overstand down`（及未传 `-H` 的单实例 `overstand remote stop/archive/logs/down`）自动按会话路由至对应远端实例（多主机无 `--default` 且无法唯一确定时 Fail-Closed 保守报错，不隐式切换主机），而本机其他终端会话可同时并行运行本地沙箱互不干扰。远端在 `$OVERSTAND_HOME/events.jsonl` 维护轻量销毁/异常退出审计记录，配合客户端 `remote list` 借道校准、`not found` 即时摘除与冲突时按需远端探测剪枝，自动清理过期 `routes.json` 条目。
    - **端到端加密内层 SSH 与按 `client_id` 清理边界**：启动时通过 `--authorized-key` 将本机 Ed25519 公钥直接注入 Guest `/root/.ssh/authorized_keys`，内层 SSH 在“本机 ↔ Guest `sshd`”之间端到端加密。所有由客户端创建的远端沙箱与快照槽位均标记 `OVERSTAND_CLIENT_ID`，客户端侧 `remote stop --all`、`remote archive --all`、`remote down --all`、`remote workspace rm`、`remote purge` 及隐式实例解析严格限制在本客户端资源范围内，绝不跨界操作远端服务端二进制、基础镜像、模板或其他客户端/宿主机本地沙箱。
 

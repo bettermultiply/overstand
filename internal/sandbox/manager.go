@@ -99,6 +99,7 @@ type InstanceState struct {
 	VirtiofsdPID       int                    `json:"virtiofsd_pid"`
 	CHPID              int                    `json:"ch_pid"`
 	NetPID             int                    `json:"net_pid,omitempty"`
+	ReadOnlyMounts     []ReadOnlyMount        `json:"read_only_mounts,omitempty"`
 	CreatedAt          time.Time              `json:"created_at"`
 	LastActiveAt       *time.Time             `json:"last_active_at,omitempty"`
 	StoppedAt          *time.Time             `json:"stopped_at,omitempty"`
@@ -134,8 +135,11 @@ type UpOptions struct {
 	Template         string
 	ClientID            string          // optional remote client ID (defaults to OVERSTAND_CLIENT_ID)
 	Session             *SessionContext // optional override (defaults to CurrentSessionContext())
-	ExtraAuthorizedKeys []string        // optional extra SSH public keys authorized inside the guest
-	Recreate         bool
+	ExtraAuthorizedKeys   []string        // optional extra SSH public keys authorized inside the guest
+	Mounts                []string        // optional read-only host data directory mounts (--mount)
+	EnforceMountAllowlist bool            // enforce $OVERSTAND_HOME/mounts.json (also auto-enabled when ClientID or WorkspaceSlot is set)
+	RequireVirtiofsd      bool            // internal: preflight requires virtiofsd even when WorkDir is "none"
+	Recreate              bool
 	CPUs             int
 	MemoryMiB        int64
 	NetMode          string // "user" (default) or "none"
@@ -393,6 +397,12 @@ func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error
 		clientID = ""
 	}
 
+	enforceAllowlist := opts.EnforceMountAllowlist || clientID != "" || slot != ""
+	resolvedMounts, err := m.ResolveReadOnlyMounts(opts.Mounts, enforceAllowlist)
+	if err != nil {
+		return nil, err
+	}
+
 	idleStopNorm, err := NormalizeIdlePolicy(opts.IdleStop)
 	if err != nil {
 		return nil, fmt.Errorf("--idle-stop: %w", err)
@@ -452,6 +462,14 @@ func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error
 	// Reuse running sandbox or wake stopped/archived sandbox when bound to the same WorkDir and --recreate is false.
 	if existing, err := m.LoadState(name); err == nil {
 		if !opts.Recreate && SameLogicalWorkspace(existing.WorkDir, absWorkDir) {
+			if len(opts.Mounts) > 0 && !ReadOnlyMountsEqual(existing.ReadOnlyMounts, resolvedMounts) {
+				return nil, fmt.Errorf(
+					"sandbox %q already exists with read-only mounts [%s], which differs from requested --mount [%s]; pass --recreate to rebuild the sandbox with the new mounts",
+					existing.Name,
+					formatReadOnlyMountsBrief(existing.ReadOnlyMounts),
+					formatReadOnlyMountsBrief(resolvedMounts),
+				)
+			}
 			_ = m.EnsureSSHConfig(opts.OverstandBin)
 			wakeWorkDir := absWorkDir
 			if mirrorDir != "" {
@@ -544,6 +562,7 @@ func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error
 	if mountless {
 		preflightOpts.WorkDir = WorkDirNone
 	}
+	preflightOpts.RequireVirtiofsd = len(resolvedMounts) > 0
 	if err := m.preflightUpError(preflightOpts); err != nil {
 		return nil, err
 	}
@@ -612,6 +631,7 @@ func (m *Manager) Up(ctx context.Context, opts UpOptions) (*InstanceState, error
 			VirtiofsdLog:       filepath.Join(instDir, "virtiofsd.log"),
 			CHLog:              filepath.Join(instDir, "cloud-hypervisor.log"),
 			NetLog:             filepath.Join(instDir, "net-daemon.log"),
+			ReadOnlyMounts:     resolvedMounts,
 			CreatedAt:          now,
 			LastActiveAt:       &now,
 		}
@@ -823,6 +843,7 @@ func (m *Manager) stopProcessesHard(ctx context.Context, st *InstanceState) {
 	terminatePID(st.CHPID, 2*time.Second)
 	terminatePID(st.NetPID, 1*time.Second)
 	terminatePID(st.VirtiofsdPID, 1*time.Second)
+	terminateReadOnlyMountDaemons(st, 1*time.Second)
 }
 
 func (m *Manager) teardownState(ctx context.Context, st *InstanceState, cleanSSH bool) error {
@@ -921,9 +942,13 @@ func (m *Manager) ListAt(ctx context.Context, now time.Time) ([]InstanceStatus, 
 						Source:   "process-exit",
 						Detail:   fmt.Sprintf("cloud-hypervisor pid %d exited unexpectedly", deadPID),
 					})
+					terminatePID(cur.NetPID, 200*time.Millisecond)
+					terminatePID(cur.VirtiofsdPID, 200*time.Millisecond)
+					terminateReadOnlyMountDaemons(cur, 200*time.Millisecond)
 					cur.CHPID = 0
 					cur.VirtiofsdPID = 0
 					cur.NetPID = 0
+					clearReadOnlyMountPIDs(cur)
 					stoppedNow := now.UTC()
 					cur.StoppedAt = &stoppedNow
 					_ = m.saveState(cur)

@@ -108,6 +108,9 @@ func runRemote(ctx context.Context, args []string) error {
 	case "workspace", "ws":
 		return runRemoteWorkspace(ctx, cfgPath, rest)
 
+	case "mount":
+		return runRemoteMount(ctx, cfgPath, rest)
+
 	case "purge", "clean":
 		return runRemotePurge(ctx, cfgPath, rest)
 
@@ -762,6 +765,62 @@ By default, 'list' and 'rm' operate on slots created by this client (client_id).
 	}))
 }
 
+func runRemoteMount(ctx context.Context, cfgPath string, args []string) error {
+	hostSel, rest, err := extractRemoteHostFlag(args)
+	if err != nil {
+		return err
+	}
+	if len(rest) == 0 || rest[0] == "-h" || rest[0] == "--help" || rest[0] == "help" {
+		fmt.Fprintf(os.Stdout, `Usage:
+  overstand remote mount list [-H <alias>] [--json]
+
+Inspect read-only host data directories allowed for '--mount' on a remote Linux KVM host.
+
+Security:
+  - Modifying the remote mount allowlist ('allow' / 'rm') is intentionally NOT supported from
+    client machines; an administrator must run 'overstand mount allow <alias> <host-dir>' or
+    'overstand mount rm <alias>' directly on the remote KVM host.
+`)
+		return nil
+	}
+
+	sub := rest[0]
+	subRest := rest[1:]
+	switch sub {
+	case "list", "ls":
+		fs := flag.NewFlagSet("remote mount list", flag.ContinueOnError)
+		fs.SetOutput(os.Stdout)
+		asJSON := fs.Bool("json", false, "Output structured JSON")
+		fs.Usage = func() {
+			fmt.Fprintln(fs.Output(), "Usage: overstand remote mount list [-H <alias>] [--json]")
+		}
+		if err := fs.Parse(reorderFlagsFirst(subRest, map[string]bool{"--json": true, "-json": true, "-h": true, "--help": true})); err != nil {
+			return err
+		}
+		target, err := remote.ResolveExplicitTarget(cfgPath, hostSel)
+		if err != nil {
+			return err
+		}
+		fwdArgs := []string{"mount", "list"}
+		if *asJSON {
+			fwdArgs = append(fwdArgs, "--json")
+		}
+		return propagateExitErr(remote.RunCommand(ctx, remote.ExecOptions{
+			Target: *target,
+			Env:    remote.ForwardEnv(target.ClientID),
+			Args:   fwdArgs,
+			Stdout: os.Stdout,
+			Stderr: os.Stderr,
+		}))
+
+	case "allow", "add", "set", "rm", "remove", "delete":
+		return fmt.Errorf("remote mount %q is intentionally disabled for security: clients and agents cannot modify the remote host's mount allowlist; an administrator must run `overstand mount %s ...` directly on the remote KVM host", sub, sub)
+
+	default:
+		return fmt.Errorf("unknown remote mount subcommand %q (only read-only 'list' is supported remotely; 'allow' and 'rm' must be run directly on the KVM host)", sub)
+	}
+}
+
 func runRemotePurge(ctx context.Context, cfgPath string, args []string) error {
 	hostSel, rest, err := extractRemoteHostFlag(args)
 	if err != nil {
@@ -906,9 +965,10 @@ func printRemoteUsage(w io.Writer) {
   overstand remote logs [-H <alias>] [<name>]
   overstand remote down [-H <alias>] [<name> | --all]
 
-  # 3. Manage remote templates & synced workspace snapshot environments
+  # 3. Manage remote templates, workspace snapshots & inspect allowed read-only mounts
   overstand remote template <list|build|save|rm> [-H <alias>] ...
   overstand remote workspace <list|rm|prune> [-H <alias>] ...
+  overstand remote mount list [-H <alias>] [--json]
 
   # 4. One-shot purge of this client's remote sandboxes & workspace snapshots
   overstand remote purge [-H <alias>] [--dry-run] [--json]
@@ -1261,6 +1321,7 @@ type parsedRemoteUpArgs struct {
 	noSync       bool
 	syncAll      bool
 	excludes     []string
+	mounts       []string
 	passThrough  []string
 }
 
@@ -1301,6 +1362,23 @@ func parseRemoteUpArgs(args []string) parsedRemoteUpArgs {
 			if v := strings.TrimSpace(strings.TrimPrefix(a, "-exclude=")); v != "" {
 				out.excludes = append(out.excludes, v)
 			}
+		case a == "--mount" || a == "-mount":
+			out.passThrough = append(out.passThrough, a)
+			if i+1 < len(args) {
+				i++
+				out.mounts = append(out.mounts, args[i])
+				out.passThrough = append(out.passThrough, args[i])
+			} else {
+				out.mounts = append(out.mounts, "")
+			}
+		case strings.HasPrefix(a, "--mount="):
+			v := strings.TrimPrefix(a, "--mount=")
+			out.mounts = append(out.mounts, v)
+			out.passThrough = append(out.passThrough, a)
+		case strings.HasPrefix(a, "-mount="):
+			v := strings.TrimPrefix(a, "-mount=")
+			out.mounts = append(out.mounts, v)
+			out.passThrough = append(out.passThrough, a)
 		case a == "--work-dir" || a == "-work-dir":
 			if i+1 < len(args) {
 				i++
@@ -1328,12 +1406,18 @@ func parseRemoteUpArgs(args []string) parsedRemoteUpArgs {
 }
 
 func runRemoteUp(ctx context.Context, mgr *sandbox.Manager, target remote.Target, args []string) error {
+	parsed := parseRemoteUpArgs(args)
+	if len(parsed.mounts) > 0 {
+		if err := sandbox.PreValidateMountFlags(parsed.mounts, true); err != nil {
+			return err
+		}
+	}
+
 	localPubKey, err := remote.EnsureLocalClientSSH(mgr, "")
 	if err != nil {
 		return fmt.Errorf("prepare local client SSH config/key: %w", err)
 	}
 
-	parsed := parseRemoteUpArgs(args)
 	fwdArgs := append([]string{"up"}, parsed.passThrough...)
 
 	canonLocalDir := ""
