@@ -12,7 +12,7 @@ This skill defines **how** to use `overstand` when you or the user choose to run
 ## Semantics & Usage Contract
 
 1. **Strict directory-first Fail-Closed routing (zero-name, never cross-routes repos)**:
-   - Start a local sandbox with `overstand up`, or start a remote sandbox on a configured KVM server with `overstand up --remote [<alias>]` (or bare `overstand up` if a `--default` remote host is configured).
+   - Start a local sandbox with `overstand up`, or start a remote sandbox on a configured KVM server with `overstand up --remote [<alias>]` (or bare `overstand up` if a `--default` remote host is configured). Pass `--json` for structured `UpResult` output on `stdout`, or `-q` / `--quiet` to suppress the routine success summary on `stdout` (`--json` and `-q`/`--quiet` are mutually exclusive and fail closed if combined; errors, hot-sync conflict lists, large-file warnings, and restart process-reset notices always go to `stderr`).
    - Routing is strictly directory-first and Fail-Closed (can fail, never cross-routes to another repo):
      1. Explicit name (`<name>.overstand`, `--name`, `OVERSTAND_INSTANCE`) matches strictly by exact name.
      2. Otherwise, `overstand` matches the current directory (`cwd`) longest-prefix against existing bound workspaces, using session identity (`OVERSTAND_SESSION`, `T3CODE_THREAD_ID`, `ANTIGRAVITY_CONVERSATION_ID`, `PI_SESSION_ID`, `CODEX_THREAD_ID`, `CLAUDE_CODE_SESSION_ID`, etc.) or process ancestry to disambiguate concurrent sandboxes in the same repository.
@@ -50,6 +50,8 @@ This skill defines **how** to use `overstand` when you or the user choose to run
 ```bash
 # 1. Start, wake, or reuse your session's sandbox (local by default, or --remote [<alias>])
 overstand up
+overstand up --json
+overstand up -q
 overstand up --remote
 overstand up --remote lab --image go -p 8080:8080
 overstand up --remote lab --mount corpus,logs

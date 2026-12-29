@@ -86,7 +86,9 @@ func AnnotateRouteStatuses(routes []SessionRoute) []RouteStatus {
 	return out
 }
 
-// ParseUpSandboxName extracts `<name>` from `overstand up` stdout lines such as:
+// ParseUpSandboxName extracts `<name>` from legacy plain-text `overstand up` stdout
+// lines (preserved for backward compatibility with older remote binaries that do not
+// emit structured UpResult JSON) such as:
 //   - `Sandbox "<name>" is ready!`
 //   - `Sandbox "<name>" already running ...`
 //   - `Sandbox "<name>" restarted from ...`
