@@ -21,6 +21,8 @@ const (
 	DefaultCtrlVsockPort uint32 = 2225
 	// DefaultSyncVsockPort is the guest AF_VSOCK port handling live workspace hot-sync into OverlayFS upperdir.
 	DefaultSyncVsockPort uint32 = 2226
+	// DefaultExportVsockPort is the guest AF_VSOCK port handling read-only pull export of guest paths.
+	DefaultExportVsockPort uint32 = 2227
 )
 
 type closeWriter interface {

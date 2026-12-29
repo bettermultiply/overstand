@@ -26,6 +26,7 @@ func main() {
 		fwdPort    = flag.Uint("fwd-port", uint(cfg.FwdVsockPort), "AF_VSOCK port for host-to-guest port forwarding")
 		ctrlPort   = flag.Uint("ctrl-port", uint(cfg.CtrlVsockPort), "AF_VSOCK port for lifecycle control (graceful poweroff)")
 		syncPort   = flag.Uint("sync-port", uint(cfg.SyncVsockPort), "AF_VSOCK port for live workspace hot-sync")
+		exportPort = flag.Uint("export-port", uint(cfg.ExportVsockPort), "AF_VSOCK port for read-only host pull export")
 		netMode    = flag.String("net", cfg.NetMode, "Guest network mode (user | none)")
 		sshdFlag   = flag.String("sshd-addr", cfg.SSHDAddr, "Local sshd TCP address to forward to")
 		tagFlag    = flag.String("workspace-tag", cfg.WorkspaceTag, "virtio-fs tag for read-only host workspace (or 'none')")
@@ -38,6 +39,7 @@ func main() {
 	cfg.FwdVsockPort = uint32(*fwdPort)
 	cfg.CtrlVsockPort = uint32(*ctrlPort)
 	cfg.SyncVsockPort = uint32(*syncPort)
+	cfg.ExportVsockPort = uint32(*exportPort)
 	cfg.NetMode = *netMode
 	cfg.SSHDAddr = *sshdFlag
 	cfg.WorkspaceTag = *tagFlag
@@ -109,6 +111,15 @@ func main() {
 			log.Printf("warning: failed to start workspace hot-sync vsock on port %d: %v", cfg.SyncVsockPort, err)
 		} else {
 			defer syncCloser.Close()
+		}
+	}
+
+	if cfg.ExportVsockPort > 0 {
+		exportCloser, err := guest.ServeExport(cfg.ExportVsockPort)
+		if err != nil {
+			log.Printf("warning: failed to start read-only export vsock on port %d: %v", cfg.ExportVsockPort, err)
+		} else {
+			defer exportCloser.Close()
 		}
 	}
 

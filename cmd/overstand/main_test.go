@@ -886,3 +886,165 @@ func TestRemoteShowAnnotatesStaleMissingWorkDirRoutes(t *testing.T) {
 	}
 }
 
+func TestExportCLISecurityAllowlistAndRemoteZeroDetour(t *testing.T) {
+	tmp := t.TempDir()
+	stateRoot := filepath.Join(tmp, "state")
+	exportDir := filepath.Join(tmp, "exports")
+	if err := os.MkdirAll(exportDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OVERSTAND_HOME", stateRoot)
+	t.Setenv("OVERSTAND_CLIENT_ID", "")
+
+	// 1. Local admin allow with defaults and custom quotas.
+	if err := runExport(context.Background(), []string{"allow", "results", exportDir}); err != nil {
+		t.Fatalf("runExport allow defaults: %v", err)
+	}
+	if err := runExport(context.Background(), []string{"allow", "small", exportDir, "--max-size", "10MiB", "--max-files", "200", "--max-total-size", "50MiB"}); err != nil {
+		t.Fatalf("runExport allow custom: %v", err)
+	}
+
+	// Reject invalid quotas (<= 0 and max-size > max-total-size).
+	for _, bad := range [][]string{
+		{"allow", "bad1", exportDir, "--max-size", "0"},
+		{"allow", "bad2", exportDir, "--max-files", "0"},
+		{"allow", "bad3", exportDir, "--max-total-size", "-5MiB"},
+		{"allow", "bad4", exportDir, "--max-size", "100MiB", "--max-total-size", "50MiB"},
+	} {
+		if err := runExport(context.Background(), bad); err == nil {
+			t.Fatalf("expected runExport(%v) to fail on invalid quota", bad)
+		}
+	}
+
+	// 2. Host-local export admin commands MUST reject --remote / -R / -H (before or after verb).
+	for _, badArgs := range [][]string{
+		{"allow", "--remote", "x", exportDir},
+		{"--remote", "srv", "allow", "x", exportDir},
+		{"allow", "-R", "x", exportDir},
+		{"rm", "-H", "srv", "results"},
+		{"list", "--remote"},
+		{"-H", "srv", "list"},
+	} {
+		if err := runExport(context.Background(), badArgs); err == nil {
+			t.Fatalf("expected runExport(%v) to reject remote flag", badArgs)
+		}
+	}
+
+	// 3. OVERSTAND_CLIENT_ID blocks allow/rm while still allowing read-only list.
+	t.Setenv("OVERSTAND_CLIENT_ID", "cid-remote-agent")
+	if err := runExport(context.Background(), []string{"allow", "evil", exportDir}); err == nil {
+		t.Fatal("expected runExport allow to fail closed when OVERSTAND_CLIENT_ID is set")
+	}
+	if err := runExport(context.Background(), []string{"rm", "results"}); err == nil {
+		t.Fatal("expected runExport rm to fail closed when OVERSTAND_CLIENT_ID is set")
+	}
+	if err := runExport(context.Background(), []string{"list", "--json"}); err != nil {
+		t.Fatalf("expected read-only runExport list to succeed with OVERSTAND_CLIENT_ID: %v", err)
+	}
+	t.Setenv("OVERSTAND_CLIENT_ID", "")
+
+	// 4. Configure a --default remote host + mock SSH:
+	//    - export allow/list/rm MUST NEVER be forwarded by maybeForwardRemote!
+	//    - remote export allow/rm MUST fail closed client-side WITHOUT invoking SSH!
+	//    - remote export list & remote export <guest-path> <alias>/<subpath> execute directly on remote KVM host!
+	cfgPath := filepath.Join(tmp, "config.json")
+	cfg := &remote.Config{ClientID: "cid-laptop"}
+	if err := cfg.AddOrUpdateHost("srv", "dev@kvm-srv", "overstand", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := remote.SaveConfig(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	sshLog := filepath.Join(tmp, "ssh.log")
+	mockSSH := filepath.Join(tmp, "mock-ssh.py")
+	script := "#!/usr/bin/env python3\n" +
+		"import json, sys\n" +
+		"cmd = sys.argv[-1]\n" +
+		"with open(" + fmt.Sprintf("%q", sshLog) + ", 'a') as f:\n" +
+		"    f.write(cmd + '\\n')\n" +
+		"if \"'list'\" in cmd:\n" +
+		"    print('[]')\n" +
+		"else:\n" +
+		"    print(json.dumps({'instance': 'sb1', 'guest_path': '/workspace/out', 'alias': 'results', 'destination_path': '/srv/exports/run1', 'bytes': 104857600}))\n"
+	if err := os.WriteFile(mockSSH, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OVERSTAND_CONFIG", cfgPath)
+	t.Setenv("OVERSTAND_SSH_BIN", mockSSH)
+	t.Setenv("OVERSTAND_HOST", "")
+
+	// 4a. maybeForwardRemote MUST keep export admin commands strictly local even with --default set.
+	for _, adminArgs := range [][]string{
+		{"allow", "x", exportDir},
+		{"--remote", "srv", "allow", "x", exportDir},
+		{"list", "--json"},
+		{"rm", "results"},
+	} {
+		handled, err := maybeForwardRemote(context.Background(), "export", adminArgs)
+		if handled || err != nil {
+			t.Fatalf("expected maybeForwardRemote(export, %v) to stay strictly local, got handled=%v err=%v", adminArgs, handled, err)
+		}
+	}
+
+	// 4b. Forbidden `overstand remote export allow/rm` MUST fail closed BEFORE invoking SSH.
+	for _, forbidden := range [][]string{
+		{"export", "allow", "-H", "srv", "results", "/etc"},
+		{"export", "rm", "-H", "srv", "results"},
+		{"export", "delete", "results"},
+		{"export", "add", "results", "/tmp"},
+		// Client-side pre-validation rejects pseudo-fs and traversal BEFORE invoking SSH.
+		{"export", "-H", "srv", "/proc/self/environ", "results/leak"},
+		{"export", "-H", "srv", "/workspace/out", "results/../escape"},
+	} {
+		if err := runRemote(context.Background(), forbidden); err == nil {
+			t.Fatalf("expected runRemote(%v) to fail closed", forbidden)
+		}
+	}
+	if _, err := os.Stat(sshLog); !os.IsNotExist(err) {
+		t.Fatalf("forbidden remote export write / invalid-path commands must never invoke ssh")
+	}
+
+	// 4c. Read-only `overstand remote export list -H srv --json` forwards over SSH.
+	if err := runRemote(context.Background(), []string{"export", "list", "-H", "srv", "--json"}); err != nil {
+		t.Fatalf("runRemote export list: %v", err)
+	}
+
+	// 4d. `overstand remote export -H srv --name sb1 /workspace/out results/run1 --json`
+	//     dispatches `overstand export` directly onto the remote KVM host (zero data transits local client).
+	origOut := os.Stdout
+	r, w, _ := os.Pipe()
+	os.Stdout = w
+	remErr := runRemote(context.Background(), []string{"export", "-H", "srv", "--name", "sb1", "/workspace/out", "results/run1", "--json"})
+	_ = w.Close()
+	os.Stdout = origOut
+	if remErr != nil {
+		t.Fatalf("runRemote export pull: %v", remErr)
+	}
+	var outBuf bytes.Buffer
+	_, _ = outBuf.ReadFrom(r)
+	if !strings.Contains(outBuf.String(), `"/srv/exports/run1"`) {
+		t.Fatalf("expected concise JSON summary from remote KVM host, got:\n%s", outBuf.String())
+	}
+
+	logged, err := os.ReadFile(sshLog)
+	if err != nil {
+		t.Fatalf("read ssh log: %v", err)
+	}
+	logStr := string(logged)
+	if !strings.Contains(logStr, "'export' 'list' '--json'") {
+		t.Fatalf("expected forwarded read-only export list --json, got:\n%s", logStr)
+	}
+	if !strings.Contains(logStr, "'export' '--name' 'sb1' '--json' '/workspace/out' 'results/run1'") {
+		t.Fatalf("expected remote KVM host to execute export directly over local vsock, got:\n%s", logStr)
+	}
+
+	// 5. Clean local rm.
+	if err := runExport(context.Background(), []string{"rm", "results"}); err != nil {
+		t.Fatalf("runExport rm results: %v", err)
+	}
+	if err := runExport(context.Background(), []string{"rm", "small"}); err != nil {
+		t.Fatalf("runExport rm small: %v", err)
+	}
+}
+

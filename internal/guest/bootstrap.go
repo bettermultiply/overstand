@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bettermultiply/overstand/internal/exportproto"
 	"github.com/bettermultiply/overstand/internal/netstack"
 	"github.com/bettermultiply/overstand/internal/syncproto"
 	"github.com/bettermultiply/overstand/internal/vsock"
@@ -52,6 +53,7 @@ type Config struct {
 	FwdVsockPort     uint32
 	CtrlVsockPort    uint32
 	SyncVsockPort    uint32
+	ExportVsockPort  uint32
 	NetMode          string // "user" (default) or "none"
 	SSHDAddr         string
 	AuthorizedKey    string
@@ -73,6 +75,7 @@ func DefaultConfig() Config {
 		FwdVsockPort:     vsock.DefaultFwdVsockPort,
 		CtrlVsockPort:    vsock.DefaultCtrlVsockPort,
 		SyncVsockPort:    vsock.DefaultSyncVsockPort,
+		ExportVsockPort:  vsock.DefaultExportVsockPort,
 		NetMode:          "user",
 		SSHDAddr:         "127.0.0.1:22",
 		HostROMount:      "/mnt/host-ro",
@@ -116,6 +119,11 @@ func ParseKernelCmdline(cmdline string) Config {
 			v := strings.TrimPrefix(token, "overstand.sync_port=")
 			if p, err := strconv.ParseUint(v, 10, 32); err == nil && p > 0 {
 				cfg.SyncVsockPort = uint32(p)
+			}
+		case strings.HasPrefix(token, "overstand.export_port="):
+			v := strings.TrimPrefix(token, "overstand.export_port=")
+			if p, err := strconv.ParseUint(v, 10, 32); err == nil && p > 0 {
+				cfg.ExportVsockPort = uint32(p)
 			}
 		case strings.HasPrefix(token, "overstand.net="):
 			v := strings.TrimPrefix(token, "overstand.net=")
@@ -437,6 +445,28 @@ func ServeWorkspaceSync(syncPort uint32, workspaceDir, lowerDir, manifestPath st
 		LowerDir:     lowerDir,
 		ManifestPath: manifestPath,
 	}
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go srv.HandleConn(conn)
+		}
+	}()
+	return ln, nil
+}
+
+// ServeExport listens on AF_VSOCK exportPort for read-only host pull-export requests.
+func ServeExport(exportPort uint32) (io.Closer, error) {
+	if exportPort == 0 {
+		exportPort = vsock.DefaultExportVsockPort
+	}
+	ln, err := vsock.ListenAFVsock(exportPort)
+	if err != nil {
+		return nil, err
+	}
+	srv := &exportproto.Server{}
 	go func() {
 		for {
 			conn, err := ln.Accept()
