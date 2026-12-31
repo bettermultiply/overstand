@@ -886,6 +886,8 @@ func TestRemoteTemplateSaveRemovesLocalRoute(t *testing.T) {
 	stateRoot := filepath.Join(tmp, "state")
 	t.Setenv("OVERSTAND_HOME", stateRoot)
 	t.Setenv("OVERSTAND_SSH_CONFIG", filepath.Join(tmp, "ssh_config"))
+	t.Setenv("OVERSTAND_SESSION", "sess-1")
+	t.Setenv("OVERSTAND_INSTANCE", "")
 
 	target := remote.Target{Alias: "lab", Host: "dev@kvm-lab", RemoteBin: "overstand", ClientID: "cid-1"}
 	if err := remote.UpsertSessionRoute(stateRoot, remote.SessionRoute{
@@ -905,8 +907,10 @@ func TestRemoteTemplateSaveRemovesLocalRoute(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	sshLog := filepath.Join(tmp, "ssh.log")
 	mockSSH := filepath.Join(tmp, "mock-ssh.sh")
 	script := `#!/bin/sh
+echo "$@" >> ` + fmt.Sprintf("%q", sshLog) + `
 echo 'Saved template "tpl1" (/srv/templates/tpl1/rootfs.raw)'
 echo '  Source      : sandbox "builder-vm" stopped and removed (no ` + "`overstand down`" + ` needed)'
 exit 0
@@ -933,6 +937,13 @@ exit 0
 	}
 	if !strings.Contains(stdoutBuf.String(), `sandbox "builder-vm" stopped and removed`) {
 		t.Fatalf("expected stdout pass-through, got:\n%s", stdoutBuf.String())
+	}
+	sshLogged, err := os.ReadFile(sshLog)
+	if err != nil {
+		t.Fatalf("read ssh log: %v", err)
+	}
+	if !strings.Contains(string(sshLogged), "'template' 'save' 'builder-vm' '--as' 'tpl1' '--stop'") {
+		t.Fatalf("expected resolved instance name forwarded to remote template save, got:\n%s", string(sshLogged))
 	}
 
 	routes, err := remote.ListRoutes(stateRoot)

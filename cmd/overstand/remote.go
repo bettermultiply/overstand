@@ -745,16 +745,33 @@ func runRemoteTemplateForTarget(ctx context.Context, target remote.Target, rest 
 	}
 	fwdArgs := append([]string{"template"}, rest...)
 	if rest[0] == "save" && !wantsHelp(rest[1:]) {
+		saveArgs := append([]string(nil), rest[1:]...)
+		explicitInst := parseSavedTemplateSourceInstance("", saveArgs)
+		if explicitInst == "" {
+			explicitInst = strings.TrimSuffix(strings.TrimSpace(os.Getenv("OVERSTAND_INSTANCE")), "."+sandbox.CanonicalSSHHost)
+		}
+		if explicitInst == "" {
+			mgr, mgrErr := sandbox.NewDefaultManager()
+			if mgrErr != nil {
+				return mgrErr
+			}
+			resolvedInst, routeErr := remote.ResolveInstanceOnHost(mgr, target, "", nil)
+			if routeErr != nil {
+				return routeErr
+			}
+			saveArgs = append([]string{resolvedInst}, saveArgs...)
+		}
+		saveFwdArgs := append([]string{"template", "save"}, saveArgs...)
 		var stdoutBuf bytes.Buffer
 		err := remote.RunCommand(ctx, remote.ExecOptions{
 			Target: target,
 			Env:    env,
-			Args:   fwdArgs,
+			Args:   saveFwdArgs,
 			Stdout: io.MultiWriter(os.Stdout, &stdoutBuf),
 			Stderr: os.Stderr,
 		})
 		if err == nil {
-			if srcName := parseSavedTemplateSourceInstance(stdoutBuf.String(), rest[1:]); srcName != "" {
+			if srcName := parseSavedTemplateSourceInstance(stdoutBuf.String(), saveArgs); srcName != "" {
 				if mgr, mgrErr := sandbox.NewDefaultManager(); mgrErr == nil {
 					_ = remote.RemoveRoutes(mgr.StateRoot, func(r remote.SessionRoute) bool {
 						return r.Host == target.Host && r.RemoteInstance == srcName
