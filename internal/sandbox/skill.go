@@ -39,6 +39,7 @@ func SupportedSkillTargets(homeDir, projectDir string) []SkillTarget {
 			{Name: "codex", DisplayName: "Codex CLI", SkillPath: filepath.Join(projectDir, ".codex", "skills", "overstand", "SKILL.md")},
 			{Name: "opencode", DisplayName: "OpenCode", SkillPath: filepath.Join(projectDir, ".opencode", "skills", "overstand", "SKILL.md")},
 			{Name: "gemini", DisplayName: "Gemini CLI", SkillPath: filepath.Join(projectDir, ".gemini", "skills", "overstand", "SKILL.md")},
+			{Name: "antigravity", DisplayName: "Antigravity", SkillPath: filepath.Join(projectDir, ".agents", "skills", "overstand", "SKILL.md")},
 		}
 	}
 	return []SkillTarget{
@@ -84,6 +85,13 @@ func SupportedSkillTargets(homeDir, projectDir string) []SkillTarget {
 			DetectDir:   filepath.Join(homeDir, ".gemini"),
 			DetectBin:   "gemini",
 		},
+		{
+			Name:        "antigravity",
+			DisplayName: "Antigravity",
+			SkillPath:   filepath.Join(homeDir, ".gemini", "config", "skills", "overstand", "SKILL.md"),
+			DetectDir:   filepath.Join(homeDir, ".gemini", "config"),
+			DetectBin:   "agy",
+		},
 	}
 }
 
@@ -95,6 +103,9 @@ func ResolveSkillTarget(name, homeDir, projectDir string) (SkillTarget, error) {
 	}
 	if key == "gemini-cli" {
 		key = "gemini"
+	}
+	if key == "agy" {
+		key = "antigravity"
 	}
 	all := SupportedSkillTargets(homeDir, projectDir)
 	for _, t := range all {

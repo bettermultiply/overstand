@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -20,12 +21,19 @@ func TestSyncWorkspaceWithMockSSHAndRsync(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(localRepo, "hello.txt"), []byte("hi"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(localRepo, ".gitignore"), []byte("/assets/*\n!/assets/policy/\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(localRepo, ".overstandignore"), []byte(".git\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 
 	rsyncLog := filepath.Join(tmp, "rsync.args")
+	rsyncFilterCopy := filepath.Join(tmp, "rsync.filter.rules")
 	rsyncCount := filepath.Join(tmp, "rsync.count")
 	stateFile := filepath.Join(tmp, "remote-mirror.json")
 	mockRsync := filepath.Join(tmp, "mock-rsync.py")
-	rsyncScript := "#!/usr/bin/env python3\nimport os, sys\nwith open(" + reprString(rsyncLog) + ", 'w') as f:\n    f.write('\\n'.join(sys.argv[1:]))\ncnt = 0\nif os.path.exists(" + reprString(rsyncCount) + "):\n    cnt = int(open(" + reprString(rsyncCount) + ").read().strip() or '0')\nwith open(" + reprString(rsyncCount) + ", 'w') as f:\n    f.write(str(cnt + 1))\n"
+	rsyncScript := "#!/usr/bin/env python3\nimport os, shutil, sys\nwith open(" + reprString(rsyncLog) + ", 'w') as f:\n    f.write('\\n'.join(sys.argv[1:]))\nfor a in sys.argv[1:]:\n    if a.startswith('--filter=merge '):\n        shutil.copyfile(a[len('--filter=merge '):], " + reprString(rsyncFilterCopy) + ")\ncnt = 0\nif os.path.exists(" + reprString(rsyncCount) + "):\n    cnt = int(open(" + reprString(rsyncCount) + ").read().strip() or '0')\nwith open(" + reprString(rsyncCount) + ", 'w') as f:\n    f.write(str(cnt + 1))\n"
 	if err := os.WriteFile(mockRsync, []byte(rsyncScript), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -94,11 +102,19 @@ sys.exit(1)
 	if !strings.Contains(argsStr, "dev@server:/srv/overstand/workspaces/repo-1234567890ab/mirror/") {
 		t.Fatalf("expected mirror destination in rsync args, got:\n%s", argsStr)
 	}
-	if !strings.Contains(argsStr, "--filter=:- .gitignore") {
-		t.Fatalf("expected .gitignore filter by default, got:\n%s", argsStr)
+	if !strings.Contains(argsStr, "--filter=merge ") {
+		t.Fatalf("expected merged ignore filter by default, got:\n%s", argsStr)
 	}
-	if !strings.Contains(argsStr, "--filter=:- .overstandignore") {
-		t.Fatalf("expected .overstandignore filter by default, got:\n%s", argsStr)
+	if strings.Contains(argsStr, "--filter=:- .gitignore") || strings.Contains(argsStr, "--filter=:- .overstandignore") {
+		t.Fatalf("expected legacy exclude-only rsync filters to be replaced by merge filter, got:\n%s", argsStr)
+	}
+	filterContent, err := os.ReadFile(rsyncFilterCopy)
+	if err != nil {
+		t.Fatalf("read copied rsync filter file: %v", err)
+	}
+	wantFilter := "- .git\n+ /assets/policy/\n- /assets/*\n"
+	if string(filterContent) != wantFilter {
+		t.Fatalf("rsync filter content mismatch:\ngot:\n%s\nwant:\n%s", string(filterContent), wantFilter)
 	}
 	if strings.Contains(argsStr, "--info=progress2") || strings.Contains(argsStr, "--progress") {
 		t.Fatalf("expected no progress flags for non-TTY writer, got:\n%s", argsStr)
@@ -217,7 +233,7 @@ sys.exit(1)
 		t.Fatal(err)
 	}
 	argsStr := string(logged)
-	if strings.Contains(argsStr, "--filter=:- .gitignore") || strings.Contains(argsStr, "--filter=:- .overstandignore") {
+	if strings.Contains(argsStr, "--filter=merge ") || strings.Contains(argsStr, "--filter=:- .gitignore") || strings.Contains(argsStr, "--filter=:- .overstandignore") {
 		t.Fatalf("expected ignore filters omitted with SyncAll, got:\n%s", argsStr)
 	}
 	for _, want := range []string{
@@ -434,4 +450,136 @@ sys.exit(1)
 
 func reprString(s string) string {
 	return `"` + strings.ReplaceAll(s, `\`, `\\`) + `"`
+}
+
+func TestBuildRsyncFilterRulesRealRsyncNegation(t *testing.T) {
+	rsyncBin, err := exec.LookPath("rsync")
+	if err != nil {
+		t.Skip("rsync not installed")
+	}
+
+	tmp := t.TempDir()
+	src := filepath.Join(tmp, "src")
+	dst := filepath.Join(tmp, "dst")
+	mustWrite := func(rel, content string) {
+		p := filepath.Join(src, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	mustWrite(".gitignore", strings.Join([]string{
+		"/target/",
+		"assets/policy/**/.state/",
+		"/assets/*",
+		"!/assets/policy/",
+		"/assets/policy/*",
+		"!/assets/policy/coding/",
+		"!/assets/policy/tomasullm/",
+		"*.log",
+		"!keep.log",
+	}, "\n")+"\n")
+	mustWrite(".overstandignore", ".git\n.env\n")
+	mustWrite("sub/.gitignore", "*.tmp\n!keep.tmp\n")
+
+	// Files that MUST be synced:
+	mustWrite("src/main.rs", "fn main() {}\n")
+	mustWrite("assets/policy/coding/policy.yaml", "name: coding\n")
+	mustWrite("assets/policy/tomasullm/decisions.py", "pass\n")
+	mustWrite("keep.log", "keep\n")
+	mustWrite("sub/keep.tmp", "keep\n")
+	mustWrite("sub/deep/keep.tmp", "keep\n")
+
+	// Files that MUST be excluded:
+	mustWrite("target/debug/bin", "elf\n")
+	mustWrite("assets/secret.bin", "secret\n")
+	mustWrite("assets/policy/unlisted/policy.yaml", "ignored\n")
+	mustWrite("assets/policy/coding/.state/cache.json", "{}\n")
+	mustWrite("assets/policy/coding/sub/.state/cache.json", "{}\n")
+	mustWrite("drop.log", "drop\n")
+	mustWrite("sub/drop.tmp", "drop\n")
+	mustWrite("sub/deep/drop.tmp", "drop\n")
+	mustWrite(".git/HEAD", "ref: refs/heads/main\n")
+	mustWrite(".env", "SECRET=1\n")
+	mustWrite("assets/policy/tomasullm/cli_excluded.txt", "drop by -x\n")
+
+	// Pre-populate a previously synced excluded file in dst to verify --delete-excluded removes it.
+	if err := os.MkdirAll(filepath.Join(dst, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dst, ".git/HEAD"), []byte("stale\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	opts := InspectOptions{Excludes: []string{"assets/policy/tomasullm/cli_excluded.txt"}}
+	rules, err := BuildRsyncFilterRules(src, opts)
+	if err != nil {
+		t.Fatalf("BuildRsyncFilterRules: %v", err)
+	}
+	filterPath := filepath.Join(tmp, "filter.rules")
+	if err := os.WriteFile(filterPath, []byte(strings.Join(rules, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	args := []string{
+		"-a", "--delete", "--delete-excluded",
+		"--exclude=assets/policy/tomasullm/cli_excluded.txt",
+		"--filter=merge " + filterPath,
+		src + string(os.PathSeparator),
+		dst + string(os.PathSeparator),
+	}
+	if out, err := exec.Command(rsyncBin, args...).CombinedOutput(); err != nil {
+		t.Fatalf("real rsync failed: %v\noutput:\n%s\nrules:\n%s", err, string(out), strings.Join(rules, "\n"))
+	}
+
+	for _, want := range []string{
+		"src/main.rs",
+		"assets/policy/coding/policy.yaml",
+		"assets/policy/tomasullm/decisions.py",
+		"keep.log",
+		"sub/keep.tmp",
+		"sub/deep/keep.tmp",
+	} {
+		if _, err := os.Stat(filepath.Join(dst, want)); err != nil {
+			t.Errorf("expected %q to be synced, stat err: %v", want, err)
+		}
+	}
+	for _, forbidden := range []string{
+		"target/debug/bin",
+		"assets/secret.bin",
+		"assets/policy/unlisted/policy.yaml",
+		"assets/policy/coding/.state/cache.json",
+		"assets/policy/coding/sub/.state/cache.json",
+		"drop.log",
+		"sub/drop.tmp",
+		"sub/deep/drop.tmp",
+		".git/HEAD",
+		".env",
+		"assets/policy/tomasullm/cli_excluded.txt",
+	} {
+		if _, err := os.Stat(filepath.Join(dst, forbidden)); !os.IsNotExist(err) {
+			t.Errorf("expected %q to be excluded/deleted, stat err: %v", forbidden, err)
+		}
+	}
+
+	// Verify InspectWorkspaceLargeItems agrees with rsync on assets/policy/**/.state/ and negations.
+	items := InspectWorkspaceLargeItems(src, InspectOptions{
+		Excludes:      opts.Excludes,
+		FileThreshold: 1,
+		DirThreshold:  1 << 30,
+		MaxItems:      50,
+	})
+	seen := make(map[string]bool, len(items))
+	for _, it := range items {
+		seen[it.Path] = true
+	}
+	if !seen["assets/policy/coding/policy.yaml"] {
+		t.Errorf("expected inspector to include negated assets/policy/coding/policy.yaml, got %+v", items)
+	}
+	if seen["assets/policy/coding/.state/cache.json"] || seen["assets/policy/coding/sub/.state/cache.json"] {
+		t.Errorf("expected inspector to ignore assets/policy/**/.state/, got %+v", items)
+	}
 }

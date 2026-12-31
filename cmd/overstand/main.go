@@ -143,7 +143,7 @@ Commands (Local by default — use 'overstand remote ...' or 'up --remote' for r
   auth      Manage isolated local credential profiles for guest tmpfs injection (set|put|login|status|clear)
   exec      Run a command inside a sandbox with optional ephemeral tmpfs credential injection
   agent     Run concurrent in-sandbox pi sub-agents with ephemeral tmpfs auth (run [--remote])
-  skill     Install, list, or uninstall the overstand agent skill (pi|claude|codex|opencode|gemini|agents)
+  skill     Install, list, or uninstall the overstand agent skill (pi|claude|codex|opencode|gemini|antigravity|agents)
   uninstall Stop all local sandboxes and remove overstand from THIS machine
   version   Show overstand version
 
@@ -376,11 +376,16 @@ Examples:
 		return err
 	}
 
-	hasTemplates := false
+	var availableTemplates []string
 	if templates, _ := mgr.ListTemplates(); len(templates) > 0 {
-		hasTemplates = true
+		availableTemplates = make([]string, 0, len(templates))
+		for _, t := range templates {
+			if name := strings.TrimSpace(t.Name); name != "" {
+				availableTemplates = append(availableTemplates, name)
+			}
+		}
 	}
-	res := buildUpResult(st, selectedImage, hasTemplates)
+	res := buildUpResult(st, selectedImage, availableTemplates)
 	return emitUpOutput(os.Stdout, os.Stderr, res, *asJSON, isQuiet)
 }
 
@@ -388,7 +393,7 @@ Examples:
 type UpResult = remote.UpResult
 type UpMount = remote.UpMount
 
-func buildUpResult(st *sandbox.InstanceState, selectedImage string, hasTemplates bool) UpResult {
+func buildUpResult(st *sandbox.InstanceState, selectedImage string, availableTemplates []string) UpResult {
 	sourceLabel := "base image"
 	if st.Template != "" {
 		sourceLabel = fmt.Sprintf("template %q", st.Template)
@@ -436,7 +441,8 @@ func buildUpResult(st *sandbox.InstanceState, selectedImage string, hasTemplates
 		HotSynced:          st.HotSynced,
 		HotSyncUpdated:     st.HotSyncUpdated,
 		HotSyncDeleted:     st.HotSyncDeleted,
-		HasTemplates:       hasTemplates,
+		HasTemplates:       len(availableTemplates) > 0,
+		AvailableTemplates: availableTemplates,
 	}
 }
 
@@ -554,8 +560,12 @@ func renderUpHuman(w io.Writer, res UpResult) {
 		fmt.Fprintf(w, "  Ports    : %s\n", strings.Join(ps, ", "))
 	}
 
-	if res.RestartedFrom == "" && !res.HasTemplates {
-		fmt.Fprintf(w, "  Tip      : Build reusable images with `overstand template build -f templates/go.Overstandfile --as go`, then run `overstand up --image go`.\n")
+	if res.RestartedFrom == "" {
+		if !res.HasTemplates {
+			fmt.Fprintf(w, "  Tip      : Build reusable images with `overstand template build -f templates/go.Overstandfile --as go`, then run `overstand up --image go`.\n")
+		} else if sourceLabel == "base image" && len(res.AvailableTemplates) > 0 {
+			fmt.Fprintf(w, "  Tip      : Running minimal base image; available templates: %s (use `overstand up --image <name>` or `overstand up --recreate --image <name>`).\n", strings.Join(res.AvailableTemplates, ", "))
+		}
 	}
 }
 
@@ -1272,6 +1282,7 @@ func runTemplateSave(ctx context.Context, args []string) error {
   overstand template save [instance] --as <name> [flags]
 
 Snapshot a sandbox's rootfs disk into a reusable local template.
+The source sandbox is stopped and removed after saving (no separate 'overstand down' needed).
 
 Flags:
       --as <name>     Template name to save as (required)
@@ -1315,6 +1326,9 @@ Flags:
 	}
 
 	fmt.Printf("Saved template %q (%s)\n", meta.Name, meta.RootfsPath)
+	if meta.SourceInstance != "" {
+		fmt.Printf("  Source      : sandbox %q stopped and removed (no `overstand down` needed)\n", meta.SourceInstance)
+	}
 	fmt.Printf("  Use it once : overstand up --image %s\n", meta.Name)
 	fmt.Printf("  Make default: export OVERSTAND_IMAGE=%s\n", meta.Name)
 	return nil
@@ -1789,7 +1803,7 @@ func runSkill(args []string) error {
 			}
 		} else {
 			if fs.NArg() == 0 {
-				return fmt.Errorf("specify at least one agent target (pi, claude, codex, opencode, gemini, agents) or pass --all")
+				return fmt.Errorf("specify at least one agent target (pi, claude, codex, opencode, gemini, antigravity, agents) or pass --all")
 			}
 			for _, name := range fs.Args() {
 				t, err := sandbox.ResolveSkillTarget(name, homeDir, projectDir)
@@ -1916,8 +1930,9 @@ Targets:
   agents    ~/.agents/skills/overstand/SKILL.md
   claude    ~/.claude/skills/overstand/SKILL.md
   codex     ~/.codex/skills/overstand/SKILL.md
-  opencode  ~/.config/opencode/skills/overstand/SKILL.md (+ session plugin)
-  gemini    ~/.gemini/skills/overstand/SKILL.md
+  opencode     ~/.config/opencode/skills/overstand/SKILL.md (+ session plugin)
+  gemini       ~/.gemini/skills/overstand/SKILL.md
+  antigravity  ~/.gemini/config/skills/overstand/SKILL.md (alias: agy)
 
 Flags:
       --all       Target all detected agents (install) or all targets (uninstall)

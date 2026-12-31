@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"text/tabwriter"
@@ -698,6 +699,38 @@ routes here automatically when a --default remote host is configured; pass --loc
 	return runRemoteTemplateForTarget(ctx, *target, rest)
 }
 
+var savedTemplateSourceRe = regexp.MustCompile(`(?m)^\s*Source\s*:\s*sandbox "([^"]+)" stopped and removed\b`)
+
+// parseSavedTemplateSourceInstance determines which remote sandbox was stopped and removed
+// by `template save` so the client can immediately prune its local route. It prefers the
+// explicit `Source: sandbox "<name>" stopped and removed` line from remote stdout, and
+// falls back to an explicit positional instance argument for older remote binaries.
+func parseSavedTemplateSourceInstance(stdout string, saveArgs []string) string {
+	if m := savedTemplateSourceRe.FindStringSubmatch(stdout); len(m) >= 2 {
+		if name := strings.TrimSpace(m[1]); name != "" {
+			return name
+		}
+	}
+	for i := 0; i < len(saveArgs); i++ {
+		arg := saveArgs[i]
+		switch {
+		case arg == "--as" || arg == "-as" || arg == "--desc" || arg == "-desc":
+			i++
+		case strings.HasPrefix(arg, "--as=") || strings.HasPrefix(arg, "-as=") ||
+			strings.HasPrefix(arg, "--desc=") || strings.HasPrefix(arg, "-desc="):
+			continue
+		case arg == "--stop" || arg == "-stop" || arg == "--force" || arg == "-force" ||
+			arg == "-h" || arg == "--help":
+			continue
+		case strings.HasPrefix(arg, "-"):
+			continue
+		default:
+			return strings.TrimSuffix(strings.TrimSpace(arg), "."+sandbox.CanonicalSSHHost)
+		}
+	}
+	return ""
+}
+
 func runRemoteTemplateForTarget(ctx context.Context, target remote.Target, rest []string) error {
 	if len(rest) == 0 || rest[0] == "-h" || rest[0] == "--help" || rest[0] == "help" {
 		return runTemplate(ctx, rest)
@@ -711,6 +744,43 @@ func runRemoteTemplateForTarget(ctx context.Context, target remote.Target, rest 
 		return propagateExitErr(remote.RunRemoteTemplateBuild(ctx, target, env, recipePath, passThrough, os.Stdout, os.Stderr))
 	}
 	fwdArgs := append([]string{"template"}, rest...)
+	if rest[0] == "save" && !wantsHelp(rest[1:]) {
+		saveArgs := append([]string(nil), rest[1:]...)
+		explicitInst := parseSavedTemplateSourceInstance("", saveArgs)
+		if explicitInst == "" {
+			explicitInst = strings.TrimSuffix(strings.TrimSpace(os.Getenv("OVERSTAND_INSTANCE")), "."+sandbox.CanonicalSSHHost)
+		}
+		if explicitInst == "" {
+			mgr, mgrErr := sandbox.NewDefaultManager()
+			if mgrErr != nil {
+				return mgrErr
+			}
+			resolvedInst, routeErr := remote.ResolveInstanceOnHost(mgr, target, "", nil)
+			if routeErr != nil {
+				return routeErr
+			}
+			saveArgs = append([]string{resolvedInst}, saveArgs...)
+		}
+		saveFwdArgs := append([]string{"template", "save"}, saveArgs...)
+		var stdoutBuf bytes.Buffer
+		err := remote.RunCommand(ctx, remote.ExecOptions{
+			Target: target,
+			Env:    env,
+			Args:   saveFwdArgs,
+			Stdout: io.MultiWriter(os.Stdout, &stdoutBuf),
+			Stderr: os.Stderr,
+		})
+		if err == nil {
+			if srcName := parseSavedTemplateSourceInstance(stdoutBuf.String(), saveArgs); srcName != "" {
+				if mgr, mgrErr := sandbox.NewDefaultManager(); mgrErr == nil {
+					_ = remote.RemoveRoutes(mgr.StateRoot, func(r remote.SessionRoute) bool {
+						return r.Host == target.Host && r.RemoteInstance == srcName
+					})
+				}
+			}
+		}
+		return propagateExitErr(err)
+	}
 	return propagateExitErr(remote.RunCommand(ctx, remote.ExecOptions{
 		Target: target,
 		Env:    env,

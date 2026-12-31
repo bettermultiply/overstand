@@ -26,6 +26,7 @@ type TemplateMeta struct {
 	AllocatedBytes int64     `json:"allocated_bytes,omitempty"`
 	Description    string    `json:"description,omitempty"`
 	CreatedAt      time.Time `json:"created_at"`
+	SourceInstance string    `json:"-"` // transient: source sandbox removed during SaveTemplate
 }
 
 func populateTemplateDiskStats(meta *TemplateMeta) {
@@ -214,14 +215,15 @@ func (m *Manager) SaveTemplate(ctx context.Context, opts SaveTemplateOptions) (*
 	}
 
 	meta := &TemplateMeta{
-		Name:          tplName,
-		RootfsPath:    dstRootfs,
-		KernelPath:    st.KernelPath,
-		InitramfsPath: st.InitramfsPath,
-		DefaultCPUs:   st.CPUs,
-		DefaultMemMiB: st.MemoryMiB,
-		Description:   strings.TrimSpace(opts.Description),
-		CreatedAt:     time.Now().UTC(),
+		Name:           tplName,
+		RootfsPath:     dstRootfs,
+		KernelPath:     st.KernelPath,
+		InitramfsPath:  st.InitramfsPath,
+		DefaultCPUs:    st.CPUs,
+		DefaultMemMiB:  st.MemoryMiB,
+		Description:    strings.TrimSpace(opts.Description),
+		CreatedAt:      time.Now().UTC(),
+		SourceInstance: st.Name,
 	}
 	populateTemplateDiskStats(meta)
 
@@ -241,6 +243,12 @@ func (m *Manager) SaveTemplate(ctx context.Context, opts SaveTemplateOptions) (*
 	// Clean up the now-stopped source sandbox so no stale instance lingers.
 	_ = m.teardownState(ctx, st, false)
 	_ = os.Remove(m.lockFile(st.Name))
+	m.RecordAuditEvent(AuditEvent{
+		Instance: st.Name,
+		ClientID: st.ClientID,
+		Event:    "destroyed",
+		Source:   "template-save",
+	})
 
 	return meta, nil
 }
