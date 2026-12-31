@@ -156,6 +156,44 @@ func TestRenderUpHumanFromJSONAllScenarios(t *testing.T) {
 			wantAbsent: []string{`  Tip      :`, `  Ports    :`, `  Mount    :`},
 		},
 		{
+			name: "fresh base image sandbox with available templates prints non-blocking tip",
+			input: UpResult{
+				Name:               "myrepo-base",
+				SSHAlias:           "overstand",
+				DirectSSHAlias:     "myrepo-base.overstand",
+				WorkDir:            "/home/dev/myrepo",
+				SourceLabel:        "base image",
+				CPUs:               2,
+				MemoryMiB:          2048,
+				NetMode:            "user",
+				HasTemplates:       true,
+				AvailableTemplates: []string{"ascout", "go"},
+			},
+			wantSubstrings: []string{
+				`  Runtime  : base image (2 vCPU, 2048 MiB RAM, net=user)`,
+				"  Tip      : Running minimal base image; available templates: ascout, go (use `overstand up --image <name>` or `overstand up --recreate --image <name>`).",
+			},
+		},
+		{
+			name: "fresh template sandbox omits base-image tip even when available templates listed",
+			input: UpResult{
+				Name:               "myrepo-tpl",
+				SSHAlias:           "overstand",
+				DirectSSHAlias:     "myrepo-tpl.overstand",
+				WorkDir:            "/home/dev/myrepo",
+				SourceLabel:        `template "ascout"`,
+				CPUs:               8,
+				MemoryMiB:          16384,
+				NetMode:            "user",
+				HasTemplates:       true,
+				AvailableTemplates: []string{"ascout", "go"},
+			},
+			wantSubstrings: []string{
+				`  Runtime  : template "ascout" (8 vCPU, 16384 MiB RAM, net=user)`,
+			},
+			wantAbsent: []string{`  Tip      :`},
+		},
+		{
 			name: "reused already running sandbox",
 			input: UpResult{
 				Name:           "proj-1",
@@ -827,5 +865,81 @@ srv.serve_forever()
 	}
 	if !strings.Contains(stderr, "[overstand] notice:") || !strings.Contains(stderr, "restarted from stopped state") {
 		t.Fatalf("expected stopped restart notice on stderr in -q mode, got %q", stderr)
+	}
+}
+
+func TestRemoteTemplateSaveRemovesLocalRoute(t *testing.T) {
+	if got := parseSavedTemplateSourceInstance(
+		"Saved template \"ascout-20tasks\" (/srv/templates/ascout-20tasks/rootfs.raw)\n  Source      : sandbox \"builder-vm\" stopped and removed (no `overstand down` needed)\n",
+		[]string{"--as", "ascout-20tasks", "--stop"},
+	); got != "builder-vm" {
+		t.Fatalf("parseSavedTemplateSourceInstance(stdout) = %q, want %q", got, "builder-vm")
+	}
+	if got := parseSavedTemplateSourceInstance(
+		"Saved template \"ascout-20tasks\" (/srv/templates/ascout-20tasks/rootfs.raw)\n",
+		[]string{"--as", "ascout-20tasks", "legacy-builder.overstand", "--stop"},
+	); got != "legacy-builder" {
+		t.Fatalf("parseSavedTemplateSourceInstance(fallback) = %q, want %q", got, "legacy-builder")
+	}
+
+	tmp := t.TempDir()
+	stateRoot := filepath.Join(tmp, "state")
+	t.Setenv("OVERSTAND_HOME", stateRoot)
+	t.Setenv("OVERSTAND_SSH_CONFIG", filepath.Join(tmp, "ssh_config"))
+
+	target := remote.Target{Alias: "lab", Host: "dev@kvm-lab", RemoteBin: "overstand", ClientID: "cid-1"}
+	if err := remote.UpsertSessionRoute(stateRoot, remote.SessionRoute{
+		HostAlias:      "lab",
+		Host:           "dev@kvm-lab",
+		RemoteInstance: "builder-vm",
+		NormSessionKey: "sess-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := remote.UpsertSessionRoute(stateRoot, remote.SessionRoute{
+		HostAlias:      "lab",
+		Host:           "dev@kvm-lab",
+		RemoteInstance: "other-vm",
+		NormSessionKey: "sess-2",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	mockSSH := filepath.Join(tmp, "mock-ssh.sh")
+	script := `#!/bin/sh
+echo 'Saved template "tpl1" (/srv/templates/tpl1/rootfs.raw)'
+echo '  Source      : sandbox "builder-vm" stopped and removed (no ` + "`overstand down`" + ` needed)'
+exit 0
+`
+	if err := os.WriteFile(mockSSH, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OVERSTAND_SSH_BIN", mockSSH)
+
+	rOut, wOut, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	origOut := os.Stdout
+	os.Stdout = wOut
+	runErr := runRemoteTemplateForTarget(context.Background(), target, []string{"save", "--as", "tpl1", "--stop"})
+	_ = wOut.Close()
+	os.Stdout = origOut
+	var stdoutBuf bytes.Buffer
+	_, _ = stdoutBuf.ReadFrom(rOut)
+	_ = rOut.Close()
+	if runErr != nil {
+		t.Fatalf("runRemoteTemplateForTarget(save): %v", runErr)
+	}
+	if !strings.Contains(stdoutBuf.String(), `sandbox "builder-vm" stopped and removed`) {
+		t.Fatalf("expected stdout pass-through, got:\n%s", stdoutBuf.String())
+	}
+
+	routes, err := remote.ListRoutes(stateRoot)
+	if err != nil {
+		t.Fatalf("ListRoutes: %v", err)
+	}
+	if len(routes) != 1 || routes[0].RemoteInstance != "other-vm" {
+		t.Fatalf("expected only other-vm route to remain after template save, got: %+v", routes)
 	}
 }

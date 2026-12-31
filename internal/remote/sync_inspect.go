@@ -114,6 +114,23 @@ func matchIgnorePattern(pattern, target string) bool {
 	if pattern == target {
 		return true
 	}
+	if idx := strings.Index(pattern, "/**/"); idx >= 0 {
+		prefix := pattern[:idx]
+		suffix := pattern[idx+len("/**/"):]
+		if matchIgnorePattern(prefix+"/"+suffix, target) {
+			return true
+		}
+		if prefix == "" || strings.HasPrefix(target, prefix+"/") {
+			rem := target
+			if prefix != "" {
+				rem = strings.TrimPrefix(target, prefix+"/")
+			}
+			if matchIgnorePattern("**/"+suffix, rem) {
+				return true
+			}
+		}
+		return false
+	}
 	if strings.HasPrefix(pattern, "**/") {
 		rest := strings.TrimPrefix(pattern, "**/")
 		if matchIgnorePattern(rest, target) {
@@ -584,7 +601,7 @@ func ComputeWorkspaceFingerprint(rootDir string, opts InspectOptions) (string, b
 	})
 
 	h := sha256.New()
-	fmt.Fprintf(h, "v1\tsync_all=%v\n", opts.SyncAll)
+	fmt.Fprintf(h, "v2\tsync_all=%v\n", opts.SyncAll)
 	sortedExcludes := make([]string, 0, len(opts.Excludes))
 	for _, ex := range opts.Excludes {
 		if t := strings.TrimSpace(ex); t != "" {
@@ -599,4 +616,197 @@ func ComputeWorkspaceFingerprint(rootDir string, opts InspectOptions) (string, b
 		_, _ = io.WriteString(h, rec.line)
 	}
 	return hex.EncodeToString(h.Sum(nil)), true
+}
+
+func expandRsyncDoubleStar(pat string) []string {
+	var out []string
+	seen := make(map[string]bool)
+	var expand func(s string)
+	expand = func(s string) {
+		if idx := strings.Index(s, "/**/"); idx >= 0 {
+			zero := s[:idx] + "/" + s[idx+len("/**/"):]
+			expand(zero)
+			if !seen[s] {
+				seen[s] = true
+				out = append(out, s)
+			}
+			return
+		}
+		if !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	expand(pat)
+	return out
+}
+
+func formatIgnoreRuleForRsync(r ignoreRule) []string {
+	prefix := "- "
+	if r.negated {
+		prefix = "+ "
+	}
+	suffix := ""
+	if r.dirOnly {
+		suffix = "/"
+	}
+
+	var patterns []string
+	if r.baseRel == "" {
+		switch {
+		case strings.HasPrefix(r.pattern, "**/"):
+			rest := strings.TrimPrefix(r.pattern, "**/")
+			if !strings.Contains(rest, "/") {
+				patterns = []string{rest + suffix}
+			} else {
+				patterns = append(patterns, expandRsyncDoubleStar("/"+rest+suffix)...)
+				patterns = append(patterns, expandRsyncDoubleStar("/**/"+rest+suffix)...)
+			}
+		case r.anchored:
+			patterns = expandRsyncDoubleStar("/" + r.pattern + suffix)
+		default:
+			patterns = expandRsyncDoubleStar(r.pattern + suffix)
+		}
+	} else {
+		switch {
+		case strings.HasPrefix(r.pattern, "**/"):
+			rest := strings.TrimPrefix(r.pattern, "**/")
+			patterns = append(patterns, expandRsyncDoubleStar("/"+r.baseRel+"/"+rest+suffix)...)
+			patterns = append(patterns, expandRsyncDoubleStar("/"+r.baseRel+"/**/"+rest+suffix)...)
+		case r.anchored:
+			patterns = expandRsyncDoubleStar("/" + r.baseRel + "/" + r.pattern + suffix)
+		default:
+			patterns = append(patterns, expandRsyncDoubleStar("/"+r.baseRel+"/"+r.pattern+suffix)...)
+			patterns = append(patterns, expandRsyncDoubleStar("/"+r.baseRel+"/**/"+r.pattern+suffix)...)
+		}
+	}
+
+	lines := make([]string, 0, len(patterns))
+	seen := make(map[string]bool, len(patterns))
+	for _, pat := range patterns {
+		line := prefix + pat
+		if !seen[line] {
+			seen[line] = true
+			lines = append(lines, line)
+		}
+	}
+	return lines
+}
+
+// BuildRsyncFilterRules walks rootDir and translates all active `.gitignore` and
+// `.overstandignore` files (including Git `!pattern` negation rules and nested ignore files)
+// into ordered rsync `merge` filter lines (`+ <pattern>` / `- <pattern>`).
+//
+// Because Git evaluates ignore rules last-match-wins (with deeper directories and
+// `.overstandignore` overriding shallower/earlier rules) while rsync evaluates filter
+// rules first-match-wins, this function emits deeper directories first and reverses
+// rules within each directory so rsync matches Git's exact inclusion/exclusion semantics.
+func BuildRsyncFilterRules(rootDir string, opts InspectOptions) ([]string, error) {
+	if opts.SyncAll {
+		return nil, nil
+	}
+
+	excludeRules := buildExcludeRules(opts.Excludes)
+	dirRules := make(map[string][]ignoreRule)
+
+	var rootRules []ignoreRule
+	rootRules = append(rootRules, loadIgnoreFile(filepath.Join(rootDir, ".gitignore"), "")...)
+	rootRules = append(rootRules, loadIgnoreFile(filepath.Join(rootDir, ".overstandignore"), "")...)
+	if len(rootRules) > 0 {
+		dirRules[""] = rootRules
+	}
+
+	collectRules := func(relDir string) []ignoreRule {
+		var out []ignoreRule
+		out = append(out, dirRules[""]...)
+		if relDir == "" {
+			return out
+		}
+		parts := strings.Split(relDir, "/")
+		cur := ""
+		for _, p := range parts {
+			if cur == "" {
+				cur = p
+			} else {
+				cur = cur + "/" + p
+			}
+			if rs, ok := dirRules[cur]; ok {
+				out = append(out, rs...)
+			}
+		}
+		return out
+	}
+
+	err := filepath.WalkDir(rootDir, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return nil
+		}
+		if p == rootDir {
+			return nil
+		}
+		if !d.IsDir() || d.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
+
+		rel, relErr := filepath.Rel(rootDir, p)
+		if relErr != nil {
+			return nil
+		}
+		relSlash := filepath.ToSlash(rel)
+		if d.Name() == ".git" || strings.HasPrefix(relSlash, ".git/") {
+			return filepath.SkipDir
+		}
+
+		parentRel := path.Dir(relSlash)
+		if parentRel == "." {
+			parentRel = ""
+		}
+		if isExcludedByCLI(excludeRules, relSlash, true) {
+			return filepath.SkipDir
+		}
+		if isIgnoredByRules(collectRules(parentRel), relSlash, true) {
+			return filepath.SkipDir
+		}
+
+		var subRules []ignoreRule
+		subRules = append(subRules, loadIgnoreFile(filepath.Join(p, ".gitignore"), relSlash)...)
+		subRules = append(subRules, loadIgnoreFile(filepath.Join(p, ".overstandignore"), relSlash)...)
+		if len(subRules) > 0 {
+			dirRules[relSlash] = subRules
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(dirRules) == 0 {
+		return nil, nil
+	}
+
+	dirs := make([]string, 0, len(dirRules))
+	for dir := range dirRules {
+		dirs = append(dirs, dir)
+	}
+	dirDepth := func(d string) int {
+		if d == "" {
+			return 0
+		}
+		return strings.Count(d, "/") + 1
+	}
+	sort.Slice(dirs, func(i, j int) bool {
+		di, dj := dirDepth(dirs[i]), dirDepth(dirs[j])
+		if di != dj {
+			return di > dj
+		}
+		return dirs[i] < dirs[j]
+	})
+
+	var lines []string
+	for _, dir := range dirs {
+		rules := dirRules[dir]
+		for i := len(rules) - 1; i >= 0; i-- {
+			lines = append(lines, formatIgnoreRuleForRsync(rules[i])...)
+		}
+	}
+	return lines, nil
 }

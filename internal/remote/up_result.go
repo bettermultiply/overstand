@@ -40,6 +40,7 @@ type UpResult struct {
 	Host               string                 `json:"host,omitempty"`
 	HostAlias          string                 `json:"host_alias,omitempty"`
 	HasTemplates       bool                   `json:"has_templates"`
+	AvailableTemplates []string               `json:"available_templates,omitempty"`
 }
 
 // ParseUpResult attempts to unmarshal structured `overstand up --json` output into an UpResult.

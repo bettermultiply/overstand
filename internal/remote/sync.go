@@ -214,13 +214,36 @@ func SyncWorkspace(ctx context.Context, target Target, localDir string, opts Syn
 	warnLargeWorkspaceItems(outW, largeItems)
 
 	// 3. Run one-way incremental rsync directly into the remote mirror directory.
-	rsyncArgs := []string{"-az", "--delete", "-e", SSHRsyncCommandForTarget(target)}
-	if !opts.SyncAll {
-		rsyncArgs = append(rsyncArgs, "--filter=:- .gitignore", "--filter=:- .overstandignore")
-	}
+	rsyncArgs := []string{"-az", "--delete", "--delete-excluded", "-e", SSHRsyncCommandForTarget(target)}
 	for _, pat := range opts.Excludes {
 		if trimmed := strings.TrimSpace(pat); trimmed != "" {
 			rsyncArgs = append(rsyncArgs, "--exclude="+trimmed)
+		}
+	}
+	if !opts.SyncAll {
+		filterRules, filterErr := BuildRsyncFilterRules(absDir, InspectOptions{
+			SyncAll:  opts.SyncAll,
+			Excludes: opts.Excludes,
+		})
+		if filterErr != nil {
+			return "", false, fmt.Errorf("build rsync ignore filters: %w", filterErr)
+		}
+		if len(filterRules) > 0 {
+			filterFile, tmpErr := os.CreateTemp("", "overstand-rsync-filter-*.rules")
+			if tmpErr != nil {
+				return "", false, fmt.Errorf("create temp rsync filter file: %w", tmpErr)
+			}
+			filterPath := filterFile.Name()
+			defer os.Remove(filterPath)
+			_, writeErr := io.WriteString(filterFile, strings.Join(filterRules, "\n")+"\n")
+			closeErr := filterFile.Close()
+			if writeErr != nil {
+				return "", false, fmt.Errorf("write temp rsync filter file: %w", writeErr)
+			}
+			if closeErr != nil {
+				return "", false, fmt.Errorf("close temp rsync filter file: %w", closeErr)
+			}
+			rsyncArgs = append(rsyncArgs, "--filter=merge "+filterPath)
 		}
 	}
 
