@@ -53,8 +53,7 @@ Host %s
     ProxyCommand "%s" dial %%h --port %d
     ControlMaster no
     ControlPath none
-    ServerAliveInterval 15
-    ServerAliveCountMax 3
+    ServerAliveInterval 0
     StrictHostKeyChecking no
     UserKnownHostsFile /dev/null
     LogLevel ERROR

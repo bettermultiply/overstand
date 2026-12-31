@@ -16,6 +16,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/bettermultiply/overstand/internal/dialrelay"
 	"github.com/bettermultiply/overstand/internal/netstack"
 	"github.com/bettermultiply/overstand/internal/remote"
 	"github.com/bettermultiply/overstand/internal/sandbox"
@@ -98,6 +99,8 @@ func main() {
 		err = runExport(ctx, args)
 	case "dial":
 		err = runDial(ctx, args)
+	case "dial-relay":
+		err = runDialRelay(ctx, args)
 	case "net-daemon":
 		err = runNetDaemon(ctx, args)
 	case "version", "--version", "-v":
@@ -183,6 +186,8 @@ Key Environment Variables:
   OVERSTAND_IDLE_ARCHIVE  Stopped duration before stopped -> archived (default: 2h, or "off")
   OVERSTAND_HOST          Remote Linux KVM host over SSH (e.g. "dev@kvm-box", or "local" to disable)
   OVERSTAND_REMOTE_BIN    Remote overstand binary path (default: "overstand")
+  OVERSTAND_DIAL_RELAY    Enable transparent resumable remote dial relay (default: 1; set 0 to disable)
+  OVERSTAND_RELAY_TTL     Disconnect grace window for remote dial relay (default: 10m)
   OVERSTAND_AGENT_IMAGE   Default sandbox template for 'overstand agent run' (default: "pi")
   OVERSTAND_AGENT_AUTH_DIR Dedicated local pi credentials directory (default: ~/.config/overstand/credentials/pi)
 
@@ -1495,12 +1500,28 @@ func runDial(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("dial", flag.ContinueOnError)
 	port := fs.Uint("port", uint(vsock.DefaultSSHVsockPort), "Target guest AF_VSOCK port")
 	noWake := fs.Bool("no-wake", false, "Do not auto-wake a stopped or archived sandbox")
+	relayID := fs.String("relay", "", "Internal: serve or attach a resumable stream relay session ID")
+	attach := fs.Bool("attach", false, "Internal: attach to an existing --relay session socket")
+	relayTTL := fs.Duration("relay-ttl", dialrelay.DefaultDisconnectTTL, "Internal: disconnect grace TTL for --relay")
 	boolFlags := map[string]bool{
 		"--no-wake": true, "-no-wake": true,
+		"--attach": true, "-attach": true,
 		"-h": true, "--help": true,
 	}
 	if err := fs.Parse(reorderFlagsFirst(args, boolFlags)); err != nil {
 		return err
+	}
+
+	mgr, err := sandbox.NewDefaultManager()
+	if err != nil {
+		return err
+	}
+
+	if *attach {
+		if strings.TrimSpace(*relayID) == "" {
+			return fmt.Errorf("--attach requires --relay <id>")
+		}
+		return attachDialRelay(ctx, mgr, *relayID)
 	}
 
 	target := ""
@@ -1508,10 +1529,6 @@ func runDial(ctx context.Context, args []string) error {
 		target = fs.Arg(0)
 	}
 
-	mgr, err := sandbox.NewDefaultManager()
-	if err != nil {
-		return err
-	}
 	st, err := mgr.ResolveInstance(ctx, sandbox.ResolveOptions{
 		ExplicitTarget: target,
 		EnvInstance:    os.Getenv("OVERSTAND_INSTANCE"),
@@ -1532,6 +1549,13 @@ func runDial(ctx context.Context, args []string) error {
 		if st.RestartedFrom != "" {
 			fmt.Fprintf(os.Stderr, "[overstand] notice: %s\n", sandbox.RestartNoticeText(st.Name, st.RestartedFrom))
 		}
+	}
+
+	if strings.TrimSpace(*relayID) != "" {
+		return startAndBridgeDialRelay(ctx, mgr, st, uint32(*port), *relayTTL, *noWake, *relayID)
+	}
+
+	if !*noWake {
 		releaseLease, leaseErr := mgr.AcquireSessionLease(st.Name)
 		if leaseErr == nil {
 			defer releaseLease()

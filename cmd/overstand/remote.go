@@ -1283,6 +1283,9 @@ func maybeForwardRemote(ctx context.Context, cmd string, args []string) (bool, e
 	isDefaultFollowCmd := false
 	switch cmd {
 	case "up", "dial", "stop", "archive", "down", "logs", "env":
+		if cmd == "dial" && (hasFlag(args, "--attach", "-attach", "--relay", "-relay") || hasFlagPrefix(args, "--relay=", "-relay=")) {
+			return false, nil
+		}
 	case "export":
 		// Host-local export allowlist admin commands (allow/list/rm) are strictly locked
 		// to the local machine and NEVER forwarded by --default / OVERSTAND_HOST.
@@ -1392,7 +1395,7 @@ func maybeForwardRemote(ctx context.Context, cmd string, args []string) (bool, e
 	case "dial":
 		env := forwardLifecycleEnv(*target, explicitInst, false)
 		var stderrBuf bytes.Buffer
-		err = remote.DialBridge(ctx, *target, env, sf.cleanedArgs, os.Stdin, os.Stdout, io.MultiWriter(os.Stderr, &stderrBuf))
+		err = remote.DialBridgeResumable(ctx, *target, env, sf.cleanedArgs, os.Stdin, os.Stdout, io.MultiWriter(os.Stderr, &stderrBuf))
 		if err != nil && !sf.explicitRemote {
 			evictStaleRouteIfNotFound(mgr, *target, explicitInst, err, stderrBuf.String())
 		}
@@ -1469,6 +1472,20 @@ func hasFlag(args []string, names ...string) bool {
 		}
 		for _, n := range names {
 			if a == n {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasFlagPrefix(args []string, prefixes ...string) bool {
+	for _, a := range args {
+		if a == "--" {
+			return false
+		}
+		for _, p := range prefixes {
+			if strings.HasPrefix(a, p) {
 				return true
 			}
 		}

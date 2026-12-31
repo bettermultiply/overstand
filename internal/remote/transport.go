@@ -141,14 +141,37 @@ func SSHMuxArgs(host string) []string {
 
 // SSHMuxArgsForTarget returns ControlMaster flags keyed by host and optional port.
 func SSHMuxArgsForTarget(target Target) []string {
-	key := strings.TrimSpace(target.Host)
+	key := sshMuxHostKey(target)
 	if key == "" {
 		return nil
+	}
+	return SSHMuxArgs(key)
+}
+
+func sshMuxHostKey(target Target) string {
+	key := strings.TrimSpace(target.Host)
+	if key == "" {
+		return ""
 	}
 	if target.Port > 0 {
 		key = fmt.Sprintf("%s:%d", key, target.Port)
 	}
-	return SSHMuxArgs(key)
+	return key
+}
+
+// ClearSSHMuxSocket removes any existing outer OpenSSH ControlMaster socket for target.
+// Used when recovering from a dropped VPN/network link so subsequent SSH connections
+// do not stall on a zombie mux master waiting for ServerAlive timeout.
+func ClearSSHMuxSocket(target Target) {
+	key := sshMuxHostKey(target)
+	if key == "" {
+		return
+	}
+	sockPath, err := sshMuxSocketPath(key)
+	if err != nil || sockPath == "" {
+		return
+	}
+	_ = os.Remove(sockPath)
 }
 
 // SSHRsyncCommand formats the `-e` remote shell command passed to rsync, reusing
