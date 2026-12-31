@@ -184,7 +184,7 @@ RUN apt-get update && \
 
 ```bash
 overstand skill install pi        # 安装到 ~/.pi/agent/skills/overstand/SKILL.md
-overstand skill install --all     # 自动探测本机已装的 Agent（pi/claude/codex/opencode/gemini）
+overstand skill install --all     # 自动探测本机已装的 Agent（pi/claude/codex/opencode/gemini/antigravity）
 overstand skill list              # 查看安装状态
 ```
 

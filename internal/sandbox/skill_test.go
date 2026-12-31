@@ -82,4 +82,36 @@ func TestSkillInstallListUninstall(t *testing.T) {
 	if _, err := InstallSkill(projPi); err != nil {
 		t.Fatalf("InstallSkill(project pi): %v", err)
 	}
+
+	// Antigravity (and `agy` alias) user-global + auto-detect + project-local
+	if err := os.MkdirAll(filepath.Join(home, ".gemini", "config"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	agyTarget, err := ResolveSkillTarget("agy", home, "")
+	if err != nil {
+		t.Fatalf("ResolveSkillTarget(agy): %v", err)
+	}
+	wantAgyPath := filepath.Join(home, ".gemini", "config", "skills", "overstand", "SKILL.md")
+	if agyTarget.Name != "antigravity" || agyTarget.SkillPath != wantAgyPath {
+		t.Fatalf("unexpected antigravity target: %+v (want path %s)", agyTarget, wantAgyPath)
+	}
+	if _, err := InstallSkill(agyTarget); err != nil {
+		t.Fatalf("InstallSkill(antigravity): %v", err)
+	}
+	var agyOK bool
+	for _, st := range ListSkillStatuses(home, "") {
+		if st.Target.Name == "antigravity" && st.SkillInstalled && st.AgentDetected {
+			agyOK = true
+		}
+	}
+	if !agyOK {
+		t.Fatalf("expected antigravity to be detected and installed")
+	}
+	projAgy, err := ResolveSkillTarget("antigravity", home, proj)
+	if err != nil {
+		t.Fatalf("ResolveSkillTarget(antigravity, project): %v", err)
+	}
+	if projAgy.SkillPath != filepath.Join(proj, ".agents", "skills", "overstand", "SKILL.md") {
+		t.Fatalf("unexpected project antigravity path: %s", projAgy.SkillPath)
+	}
 }

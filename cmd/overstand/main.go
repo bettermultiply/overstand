@@ -143,7 +143,7 @@ Commands (Local by default — use 'overstand remote ...' or 'up --remote' for r
   auth      Manage isolated local credential profiles for guest tmpfs injection (set|put|login|status|clear)
   exec      Run a command inside a sandbox with optional ephemeral tmpfs credential injection
   agent     Run concurrent in-sandbox pi sub-agents with ephemeral tmpfs auth (run [--remote])
-  skill     Install, list, or uninstall the overstand agent skill (pi|claude|codex|opencode|gemini|agents)
+  skill     Install, list, or uninstall the overstand agent skill (pi|claude|codex|opencode|gemini|antigravity|agents)
   uninstall Stop all local sandboxes and remove overstand from THIS machine
   version   Show overstand version
 
@@ -1803,7 +1803,7 @@ func runSkill(args []string) error {
 			}
 		} else {
 			if fs.NArg() == 0 {
-				return fmt.Errorf("specify at least one agent target (pi, claude, codex, opencode, gemini, agents) or pass --all")
+				return fmt.Errorf("specify at least one agent target (pi, claude, codex, opencode, gemini, antigravity, agents) or pass --all")
 			}
 			for _, name := range fs.Args() {
 				t, err := sandbox.ResolveSkillTarget(name, homeDir, projectDir)
@@ -1930,8 +1930,9 @@ Targets:
   agents    ~/.agents/skills/overstand/SKILL.md
   claude    ~/.claude/skills/overstand/SKILL.md
   codex     ~/.codex/skills/overstand/SKILL.md
-  opencode  ~/.config/opencode/skills/overstand/SKILL.md (+ session plugin)
-  gemini    ~/.gemini/skills/overstand/SKILL.md
+  opencode     ~/.config/opencode/skills/overstand/SKILL.md (+ session plugin)
+  gemini       ~/.gemini/skills/overstand/SKILL.md
+  antigravity  ~/.gemini/config/skills/overstand/SKILL.md (alias: agy)
 
 Flags:
       --all       Target all detected agents (install) or all targets (uninstall)
